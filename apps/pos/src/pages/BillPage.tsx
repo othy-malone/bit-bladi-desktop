@@ -182,7 +182,7 @@ export function BillPage() {
   if (openBill.isPending || bill.isLoading) {
     return (
       <div className="min-h-screen bg-warm-white">
-        <StaffHeader />
+        <StaffHeader backTo="/tables" />
         <p className="p-6 text-neutral-500">Loading bill...</p>
       </div>
     );
@@ -192,7 +192,7 @@ export function BillPage() {
     const err = openBill.error ?? bill.error;
     return (
       <div className="min-h-screen bg-warm-white">
-        <StaffHeader />
+        <StaffHeader backTo="/tables" />
         <p className="p-6 text-red-700" role="alert">
           {err instanceof ApiError ? err.message : "Couldn't load this bill."}{" "}
           <button className="underline" onClick={() => navigate("/")}>
@@ -210,7 +210,7 @@ export function BillPage() {
 
   return (
     <div className="min-h-screen bg-warm-white">
-      <StaffHeader>
+      <StaffHeader backTo="/tables">
         <span className="text-neutral-400">/</span>
         <span className="font-medium text-neutral-700">Table {billData.tableNumber}</span>
         <StatusBadge status={billData.status} />

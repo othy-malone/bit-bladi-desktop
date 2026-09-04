@@ -195,7 +195,7 @@ export function TableOrderPage() {
   if (table.isLoading || menu.isLoading) {
     return (
       <div className="min-h-screen bg-warm-white">
-        <StaffHeader />
+        <StaffHeader backTo="/tables" />
         <p className="p-6 text-neutral-500">Loading table...</p>
       </div>
     );
@@ -204,7 +204,7 @@ export function TableOrderPage() {
   if (table.isError || !table.data) {
     return (
       <div className="min-h-screen bg-warm-white">
-        <StaffHeader />
+        <StaffHeader backTo="/tables" />
         <p className="p-6 text-red-700" role="alert">
           Couldn't load this table.{" "}
           <button className="underline" onClick={() => navigate("/")}>
@@ -219,7 +219,7 @@ export function TableOrderPage() {
 
   return (
     <div className="min-h-screen bg-warm-white">
-      <StaffHeader>
+      <StaffHeader backTo="/tables">
         <span className="text-neutral-400">/</span>
         <span className="font-medium text-neutral-700">Table {table.data.number}</span>
         <StatusBadge status={table.data.status} />

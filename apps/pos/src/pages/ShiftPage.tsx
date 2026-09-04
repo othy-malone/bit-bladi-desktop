@@ -44,7 +44,7 @@ export function ShiftPage() {
 
   return (
     <div className="min-h-screen bg-warm-white">
-      <StaffHeader />
+      <StaffHeader backTo="/tables" />
       <main className="mx-auto max-w-xl px-4 py-6">
         <h1 className="mb-4 text-lg font-semibold text-neutral-800">My Shift</h1>
 
