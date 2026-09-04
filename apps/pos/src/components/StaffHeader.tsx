@@ -37,7 +37,21 @@ export function StaffHeader({ children, backTo }: { children?: ReactNode; backTo
         <span>
           {user?.name} · {user?.role}
         </span>
-        <Button variant="ghost" onClick={() => logout()}>
+        <Button
+          variant="ghost"
+          onClick={() => {
+            // This is a shared terminal — a different person likely logs in
+            // next. Navigate to a clean /login *before* clearing the
+            // session, so RequireAuth never gets a chance to stash this
+            // page as `state.from` (that "return to where you were" is
+            // still correct for an involuntary session expiry — see
+            // LoginPage's canReturnToPath — just not for an explicit log
+            // out, where the next login should always land on that
+            // person's own role home, not the previous person's page).
+            navigate("/login", { replace: true });
+            logout();
+          }}
+        >
           Log out
         </Button>
       </div>
