@@ -1,6 +1,6 @@
 {
   "$schema": "../../../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "bit-bladi-pos",
+  "productName": "Bit Bladi POS",
   "version": "0.1.0",
   "identifier": "com.bitbladi.pos",
   "build": {

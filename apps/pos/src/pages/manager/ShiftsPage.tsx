@@ -5,7 +5,9 @@ import type { ShiftDto } from "@bit-bladi/types";
 import { ManagerLayout } from "../../components/ManagerLayout";
 import { useAuth } from "../../lib/AuthContext";
 import { ApiError } from "../../lib/apiClient";
-import { openShiftReportPdf } from "../../lib/receiptPdf";
+import { fetchShiftReportPdf } from "../../lib/receiptPdf";
+import { usePdfPreview } from "../../lib/usePdfPreview";
+import { PdfPreviewOverlay } from "../../components/PdfPreviewOverlay";
 import {
   useOverrideCloseShiftMutation,
   useShiftBalanceForOverrideQuery,
@@ -56,6 +58,7 @@ export function ShiftsPage() {
 
 function ShiftRow({ shift, accessToken }: { shift: ShiftDto; accessToken: string | null }) {
   const [showOverride, setShowOverride] = useState(false);
+  const pdfPreview = usePdfPreview();
 
   return (
     <div className="rounded-lg border border-soft-sage bg-white p-4">
@@ -86,7 +89,11 @@ function ShiftRow({ shift, accessToken }: { shift: ShiftDto; accessToken: string
           <Button
             variant="secondary"
             className="mt-2"
-            onClick={() => accessToken && openShiftReportPdf(shift.id, accessToken)}
+            onClick={async () => {
+              if (!accessToken) return;
+              const url = await fetchShiftReportPdf(shift.id, accessToken);
+              pdfPreview.open(url, "Shift Report");
+            }}
           >
             View Report PDF
           </Button>
@@ -100,6 +107,9 @@ function ShiftRow({ shift, accessToken }: { shift: ShiftDto; accessToken: string
           </button>
           {showOverride && <OverrideCloseForm shift={shift} onDone={() => setShowOverride(false)} />}
         </div>
+      )}
+      {pdfPreview.preview && (
+        <PdfPreviewOverlay url={pdfPreview.preview.url} title={pdfPreview.preview.title} onBack={pdfPreview.close} />
       )}
     </div>
   );

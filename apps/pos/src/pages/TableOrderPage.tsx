@@ -10,7 +10,9 @@ import { useCreateOrderMutation, useMenuQuery, useRetryKotPrintMutation, useTabl
 import { useRequestCancellationMutation } from "../lib/managerQueries";
 import { cartReducer } from "../lib/cartReducer";
 import { ApiError } from "../lib/apiClient";
-import { printBillPdf } from "../lib/receiptPdf";
+import { fetchBillPdf } from "../lib/receiptPdf";
+import { usePdfPreview } from "../lib/usePdfPreview";
+import { PdfPreviewOverlay } from "../components/PdfPreviewOverlay";
 
 const NON_CANCELLABLE_STATUSES = new Set(["CANCEL_REQUESTED", "CANCELLED", "VOIDED", "PAID"]);
 const ALL_CATEGORIES = "all";
@@ -107,15 +109,17 @@ function PrintBillControl({ tableId }: { tableId: string }) {
   const queryClient = useQueryClient();
   const [state, setState] = useState<"idle" | "printing" | "error">("idle");
   const [error, setError] = useState<string | null>(null);
+  const pdfPreview = usePdfPreview();
 
   async function handlePrint() {
     if (!accessToken) return;
     setState("printing");
     setError(null);
     try {
-      await printBillPdf(tableId, accessToken);
+      const url = await fetchBillPdf(tableId, accessToken);
       await queryClient.invalidateQueries({ queryKey: ["tables", tableId] });
       setState("idle");
+      pdfPreview.open(url, "Bill Preview");
     } catch (err) {
       setState("error");
       setError(err instanceof ApiError ? err.message : "Couldn't print the bill.");
@@ -131,6 +135,9 @@ function PrintBillControl({ tableId }: { tableId: string }) {
         <p className="mt-2 text-sm text-red-700" role="alert">
           {error}
         </p>
+      )}
+      {pdfPreview.preview && (
+        <PdfPreviewOverlay url={pdfPreview.preview.url} title={pdfPreview.preview.title} onBack={pdfPreview.close} />
       )}
     </div>
   );

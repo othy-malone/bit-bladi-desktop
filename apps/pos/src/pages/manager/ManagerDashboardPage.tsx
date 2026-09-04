@@ -3,7 +3,9 @@ import { formatMoney } from "@bit-bladi/types";
 import { Button } from "@bit-bladi/ui";
 import { ManagerLayout } from "../../components/ManagerLayout";
 import { useAuth } from "../../lib/AuthContext";
-import { openBusinessDayPdf } from "../../lib/receiptPdf";
+import { fetchBusinessDayPdf } from "../../lib/receiptPdf";
+import { usePdfPreview } from "../../lib/usePdfPreview";
+import { PdfPreviewOverlay } from "../../components/PdfPreviewOverlay";
 import { useCloseBusinessDayMutation, useCurrentBusinessDayQuery, useOpenBusinessDayMutation } from "../../lib/managerQueries";
 import { useDailySummaryQuery } from "../../lib/queries";
 
@@ -23,6 +25,7 @@ export function ManagerDashboardPage() {
   const openDay = useOpenBusinessDayMutation();
   const closeDay = useCloseBusinessDayMutation();
   const [justClosedId, setJustClosedId] = useState<string | null>(null);
+  const pdfPreview = usePdfPreview();
 
   return (
     <ManagerLayout>
@@ -57,7 +60,11 @@ export function ManagerDashboardPage() {
             <span>Business day closed.</span>
             <button
               className="underline"
-              onClick={() => accessToken && openBusinessDayPdf(justClosedId, accessToken)}
+              onClick={async () => {
+                if (!accessToken) return;
+                const url = await fetchBusinessDayPdf(justClosedId, accessToken);
+                pdfPreview.open(url, "Business Day Report");
+              }}
             >
               Download Report PDF
             </button>
@@ -121,6 +128,9 @@ export function ManagerDashboardPage() {
             )}
           </div>
         </>
+      )}
+      {pdfPreview.preview && (
+        <PdfPreviewOverlay url={pdfPreview.preview.url} title={pdfPreview.preview.title} onBack={pdfPreview.close} />
       )}
     </ManagerLayout>
   );

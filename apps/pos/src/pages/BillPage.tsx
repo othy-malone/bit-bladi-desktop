@@ -11,7 +11,9 @@ import { Button, StatusBadge } from "@bit-bladi/ui";
 import { StaffHeader } from "../components/StaffHeader";
 import { useAuth } from "../lib/AuthContext";
 import { ApiError } from "../lib/apiClient";
-import { openReceiptPdf } from "../lib/receiptPdf";
+import { fetchReceiptPdf } from "../lib/receiptPdf";
+import { usePdfPreview } from "../lib/usePdfPreview";
+import { PdfPreviewOverlay } from "../components/PdfPreviewOverlay";
 import {
   useBillQuery,
   useOpenBillMutation,
@@ -124,6 +126,7 @@ export function BillPage() {
   const bill = useBillQuery(billId);
   const recordPayment = useRecordPaymentMutation();
   const printReceipt = usePrintReceiptMutation();
+  const pdfPreview = usePdfPreview();
 
   const [selectedOptionKey, setSelectedOptionKey] = useState<string>("CASH");
   const selectedOption = PAYMENT_OPTIONS.find((o) => o.key === selectedOptionKey)!;
@@ -320,7 +323,11 @@ export function BillPage() {
                     <div className="flex gap-3">
                       <button
                         className="underline"
-                        onClick={() => accessToken && openReceiptPdf(payment.receipt!.id, accessToken)}
+                        onClick={async () => {
+                          if (!accessToken) return;
+                          const url = await fetchReceiptPdf(payment.receipt!.id, accessToken);
+                          pdfPreview.open(url, "Receipt");
+                        }}
                       >
                         PDF
                       </button>
@@ -419,6 +426,9 @@ export function BillPage() {
           </div>
         )}
       </main>
+      {pdfPreview.preview && (
+        <PdfPreviewOverlay url={pdfPreview.preview.url} title={pdfPreview.preview.title} onBack={pdfPreview.close} />
+      )}
     </div>
   );
 }

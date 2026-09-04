@@ -5,7 +5,9 @@ import { formatMoney } from "@bit-bladi/types";
 import { StaffHeader } from "../components/StaffHeader";
 import { ApiError } from "../lib/apiClient";
 import { useAuth } from "../lib/AuthContext";
-import { openShiftReportPdf } from "../lib/receiptPdf";
+import { fetchShiftReportPdf } from "../lib/receiptPdf";
+import { usePdfPreview } from "../lib/usePdfPreview";
+import { PdfPreviewOverlay } from "../components/PdfPreviewOverlay";
 import {
   useCloseShiftMutation,
   useMyShiftQuery,
@@ -218,6 +220,7 @@ function ClosedShiftPanel({
 }) {
   const report = useShiftReportQuery(shiftId);
   const printReport = usePrintShiftReportMutation();
+  const pdfPreview = usePdfPreview();
   const data = report.data;
 
   return (
@@ -261,7 +264,11 @@ function ClosedShiftPanel({
         </Button>
         <Button
           variant="secondary"
-          onClick={() => accessToken && openShiftReportPdf(shiftId, accessToken)}
+          onClick={async () => {
+            if (!accessToken) return;
+            const url = await fetchShiftReportPdf(shiftId, accessToken);
+            pdfPreview.open(url, "Shift Report");
+          }}
           disabled={!data || !accessToken}
         >
           View PDF
@@ -271,6 +278,9 @@ function ClosedShiftPanel({
       <button className="mt-4 text-sm text-sage-green underline" onClick={onStartNewShift}>
         Start a new shift →
       </button>
+      {pdfPreview.preview && (
+        <PdfPreviewOverlay url={pdfPreview.preview.url} title={pdfPreview.preview.title} onBack={pdfPreview.close} />
+      )}
     </div>
   );
 }
