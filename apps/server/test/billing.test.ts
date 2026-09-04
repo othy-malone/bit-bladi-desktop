@@ -1,0 +1,453 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import bcrypt from "bcryptjs";
+import request from "supertest";
+import { createApp } from "../src/app.js";
+import { prisma } from "../src/lib/prisma.js";
+
+const app = createApp();
+
+const WAITER = { email: "billing-waiter@bitbladi.dev", pin: "1301" };
+const CASHIER = { email: "billing-cashier@bitbladi.dev", pin: "1302" };
+const MANAGER = { email: "billing-manager@bitbladi.dev", pin: "1304" };
+
+let waiterToken: string;
+let cashierToken: string;
+let managerToken: string;
+let chickenId: string;
+
+async function createTable(number: string) {
+  const table = await prisma.restaurantTable.create({ data: { number, capacity: 4 } });
+  return table.id;
+}
+
+async function sendOrder(tableId: string, quantity: number) {
+  const res = await request(app)
+    .post("/api/v1/orders")
+    .set("Authorization", `Bearer ${waiterToken}`)
+    .send({ tableId, items: [{ menuItemId: chickenId, quantity }] });
+  return res.body.data;
+}
+
+async function openBill(tableId: string) {
+  const res = await request(app)
+    .post("/api/v1/bills")
+    .set("Authorization", `Bearer ${cashierToken}`)
+    .send({ tableId });
+  return res;
+}
+
+/** Payment is gated on the waiter's pre-payment bill having been printed — see paymentService.recordPayment. */
+async function printBill(tableId: string) {
+  return request(app)
+    .post(`/api/v1/tables/${tableId}/bill/print`)
+    .set("Authorization", `Bearer ${waiterToken}`);
+}
+
+async function pay(
+  billId: string,
+  amount: number,
+  methodCode = "CASH",
+  idempotencyKey?: string,
+  reference?: string
+) {
+  return request(app)
+    .post("/api/v1/payments")
+    .set("Authorization", `Bearer ${cashierToken}`)
+    .send({
+      billId,
+      amount,
+      methodCode,
+      idempotencyKey,
+      reference: reference ?? (methodCode === "MPESA" ? "TEST-MPESA-REF" : undefined),
+    });
+}
+
+beforeAll(async () => {
+  // The "no printer configured" test below assumes a clean slate, but the
+  // test.db is shared across all test files in a run — another file may
+  // have already created one (see kitchen.test.ts for the same fix).
+  await prisma.printer.deleteMany({});
+
+  const waiterPinHash = await bcrypt.hash(WAITER.pin, 10);
+  const cashierPinHash = await bcrypt.hash(CASHIER.pin, 10);
+  const managerPinHash = await bcrypt.hash(MANAGER.pin, 10);
+  const ownerPinHash = await bcrypt.hash("1303", 10);
+  await prisma.user.create({
+    data: { name: "Billing Waiter", email: WAITER.email, pinHash: waiterPinHash, role: "WAITER" },
+  });
+  await prisma.user.create({
+    data: { name: "Billing Cashier", email: CASHIER.email, pinHash: cashierPinHash, role: "CASHIER" },
+  });
+  await prisma.user.create({
+    data: { name: "Billing Manager", email: MANAGER.email, pinHash: managerPinHash, role: "MANAGER" },
+  });
+  const owner = await prisma.user.create({
+    data: { name: "Billing Owner", email: "billing-owner@bitbladi.dev", pinHash: ownerPinHash, role: "OWNER" },
+  });
+  await prisma.businessDay.create({ data: { openedById: owner.id } });
+
+  const category = await prisma.category.create({ data: { name: "Billing Test Category" } });
+  const chicken = await prisma.menuItem.create({
+    data: { categoryId: category.id, name: "Billing Chicken", price: 500 },
+  });
+  chickenId = chicken.id;
+
+  for (const [code, label] of [
+    ["CASH", "Cash"],
+    ["MPESA", "M-Pesa"],
+    ["CARD", "Card"],
+  ] as const) {
+    await prisma.paymentMethod.upsert({ where: { code }, update: {}, create: { code, label } });
+  }
+
+  await prisma.counter.upsert({
+    where: { key: "order_number" },
+    update: {},
+    create: { key: "order_number", value: 20000 },
+  });
+  await prisma.counter.upsert({
+    where: { key: "receipt_number" },
+    update: {},
+    create: { key: "receipt_number", value: 30000 },
+  });
+  await prisma.counter.upsert({
+    where: { key: "bill_number" },
+    update: {},
+    create: { key: "bill_number", value: 0 },
+  });
+
+  waiterToken = (await request(app).post("/api/v1/auth/login").send(WAITER)).body.data.accessToken;
+  cashierToken = (await request(app).post("/api/v1/auth/login").send(CASHIER)).body.data.accessToken;
+  managerToken = (await request(app).post("/api/v1/auth/login").send(MANAGER)).body.data.accessToken;
+});
+
+afterAll(async () => {
+  await prisma.$disconnect();
+});
+
+describe("POST /api/v1/bills", () => {
+  it("rejects a waiter (billing is cashier/manager/owner only)", async () => {
+    const tableId = await createTable("BILL-RBAC");
+    const res = await request(app)
+      .post("/api/v1/bills")
+      .set("Authorization", `Bearer ${waiterToken}`)
+      .send({ tableId });
+    expect(res.status).toBe(403);
+  });
+
+  it("rejects a table with no open orders", async () => {
+    const tableId = await createTable("BILL-EMPTY");
+    const res = await openBill(tableId);
+    expect(res.status).toBe(409);
+  });
+
+  it("rejects opening a bill for a table whose only order was cancelled — nothing is actually owed", async () => {
+    // Regression: the session stays open after its one order is cancelled,
+    // but there's no real, standing order a waiter placed — opening a bill
+    // here used to silently create a $0 bill with no orders on it, which
+    // then showed up as a "pending bill" nobody ever actually placed.
+    const tableId = await createTable("BILL-CANCELLED-ONLY");
+    const created = await sendOrder(tableId, 1);
+
+    const cancelled = await request(app)
+      .post(`/api/v1/orders/${created.order.id}/cancel-request`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ reason: "Customer changed their mind" });
+    expect(cancelled.status).toBe(201);
+
+    const res = await openBill(tableId);
+    expect(res.status).toBe(409);
+
+    const bills = await prisma.bill.findMany({ where: { tableSession: { tableId } } });
+    expect(bills).toHaveLength(0);
+  });
+
+  it("voids a bill that was already opened once its only order gets cancelled — it must not linger as an unpayable OPEN bill", async () => {
+    // Regression (the actual bug reported): a cashier opens the bill screen
+    // while the order is still active (a real Bill row is created), then a
+    // manager cancels that order. The table frees up correctly, but the
+    // Bill itself was never touched — left OPEN with a $0 balance it can
+    // never be paid off (recordPayment refuses both zero and positive
+    // amounts once balance <= 0), so it showed up forever as a "pending
+    // bill" that nobody could resolve, for an order the waiter no longer
+    // has standing.
+    const tableId = await createTable("BILL-VOID-ON-CANCEL");
+    const created = await sendOrder(tableId, 1);
+    const bill = (await openBill(tableId)).body.data.bill;
+    expect(bill.status).toBe("OPEN");
+    expect(bill.total).toBe("500");
+
+    const cancelled = await request(app)
+      .post(`/api/v1/orders/${created.order.id}/cancel-request`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ reason: "Customer left" });
+    expect(cancelled.status).toBe(201);
+
+    const voided = await prisma.bill.findUniqueOrThrow({ where: { id: bill.id } });
+    expect(voided.status).toBe("VOIDED");
+    expect(voided.total.toString()).toBe("0");
+
+    const table = await request(app).get(`/api/v1/tables/${tableId}`).set("Authorization", `Bearer ${cashierToken}`);
+    expect(table.body.data.status).toBe("AVAILABLE");
+
+    // A voided bill can never be paid, even if someone tries directly.
+    const payAttempt = await pay(bill.id, 100, "CASH");
+    expect(payAttempt.status).toBe(409);
+  });
+
+  it("opens a bill covering the table's order and is idempotent on repeat calls", async () => {
+    const tableId = await createTable("BILL-01");
+    await sendOrder(tableId, 2);
+
+    const first = await openBill(tableId);
+    expect(first.status).toBe(201);
+    expect(first.body.data.bill.total).toBe("1000");
+    expect(first.body.data.bill.orders).toHaveLength(1);
+
+    const second = await openBill(tableId);
+    expect(second.body.data.bill.id).toBe(first.body.data.bill.id);
+    expect(second.body.data.bill.orders).toHaveLength(1);
+
+    // A second round sent after the bill was opened gets folded in (§12 "combine orders").
+    await sendOrder(tableId, 1);
+    const third = await openBill(tableId);
+    expect(third.body.data.bill.id).toBe(first.body.data.bill.id);
+    expect(third.body.data.bill.orders).toHaveLength(2);
+    expect(third.body.data.bill.total).toBe("1500");
+  });
+
+  it("creates exactly one bill when two requests race to open it concurrently", async () => {
+    // Regression test: this used to create two separate OPEN bills for the
+    // same session (found via manual testing — React StrictMode
+    // double-invoking the "open bill" effect on mount raced two real
+    // requests). Bill.tableSessionId is now unique and the service falls
+    // back to the winner's row on conflict.
+    const tableId = await createTable("BILL-RACE");
+    await sendOrder(tableId, 1);
+
+    const [a, b] = await Promise.all([openBill(tableId), openBill(tableId)]);
+    expect(a.status).toBe(201);
+    expect(b.status).toBe(201);
+    expect(a.body.data.bill.id).toBe(b.body.data.bill.id);
+
+    const table = await prisma.restaurantTable.findUniqueOrThrow({ where: { id: tableId } });
+    const session = await prisma.tableSession.findFirstOrThrow({
+      where: { tableId: table.id, closedAt: null },
+    });
+    const bills = await prisma.bill.findMany({ where: { tableSessionId: session.id } });
+    expect(bills).toHaveLength(1);
+  });
+});
+
+describe("POST /api/v1/payments — full settlement", () => {
+  it("rejects settling a bill before the waiter has printed it, then accepts it once printed", async () => {
+    const tableId = await createTable("BILL-NOPRINT-01");
+    await sendOrder(tableId, 1);
+    const bill = (await openBill(tableId)).body.data.bill;
+
+    const before = await pay(bill.id, 500, "CASH");
+    expect(before.status).toBe(409);
+
+    await printBill(tableId);
+
+    const after = await pay(bill.id, 500, "CASH");
+    expect(after.status).toBe(201);
+    expect(after.body.data.bill.status).toBe("PAID");
+  });
+
+  it("settles the bill, frees the table, and creates a print-failed receipt (no printer configured)", async () => {
+    const tableId = await createTable("BILL-PAY-01");
+    await sendOrder(tableId, 1);
+    const bill = (await openBill(tableId)).body.data.bill;
+    await printBill(tableId);
+
+    const res = await pay(bill.id, 500, "CASH");
+    expect(res.status).toBe(201);
+    expect(res.body.data.bill.status).toBe("PAID");
+    expect(res.body.data.bill.balance).toBe("0");
+    expect(res.body.data.table.status).toBe("AVAILABLE");
+    expect(res.body.data.table.activeSession).toBeNull();
+    expect(res.body.data.change).toBe("0");
+    expect(res.body.data.receipt.printedAt).toBeNull();
+    expect(res.body.data.receipt.printFailedAt).not.toBeNull();
+  });
+
+  it("rejects paying an already-settled bill", async () => {
+    const tableId = await createTable("BILL-PAY-02");
+    await sendOrder(tableId, 1);
+    const bill = (await openBill(tableId)).body.data.bill;
+    await printBill(tableId);
+    await pay(bill.id, 500, "CASH");
+
+    const again = await pay(bill.id, 500, "CASH");
+    expect(again.status).toBe(409);
+  });
+
+  it("computes change on overpayment", async () => {
+    const tableId = await createTable("BILL-PAY-03");
+    await sendOrder(tableId, 1);
+    const bill = (await openBill(tableId)).body.data.bill;
+    await printBill(tableId);
+
+    const res = await pay(bill.id, 600, "CASH");
+    expect(res.status).toBe(201);
+    expect(res.body.data.change).toBe("100");
+    expect(res.body.data.bill.status).toBe("PAID");
+  });
+
+  it("rejects an M-Pesa payment with no reference/transaction code", async () => {
+    const tableId = await createTable("BILL-MPESA-NOREF");
+    await sendOrder(tableId, 1);
+    const bill = (await openBill(tableId)).body.data.bill;
+
+    const res = await request(app)
+      .post("/api/v1/payments")
+      .set("Authorization", `Bearer ${cashierToken}`)
+      .send({ billId: bill.id, amount: 500, methodCode: "MPESA" }); // no reference on purpose
+    expect(res.status).toBe(400);
+  });
+
+  it("accepts an M-Pesa payment once a reference is supplied, and records it on the payment", async () => {
+    const tableId = await createTable("BILL-MPESA-REF");
+    await sendOrder(tableId, 1);
+    const bill = (await openBill(tableId)).body.data.bill;
+    await printBill(tableId);
+
+    const res = await pay(bill.id, 500, "MPESA", undefined, "QA1B2C3D4E");
+    expect(res.status).toBe(201);
+    expect(res.body.data.payment.reference).toBe("QA1B2C3D4E");
+  });
+
+  it("is idempotent when the same idempotencyKey is replayed", async () => {
+    const tableId = await createTable("BILL-PAY-04");
+    await sendOrder(tableId, 1);
+    const bill = (await openBill(tableId)).body.data.bill;
+    await printBill(tableId);
+
+    const key = `test-key-${tableId}`;
+    const first = await pay(bill.id, 500, "CASH", key);
+    const replay = await pay(bill.id, 500, "CASH", key);
+
+    expect(first.status).toBe(201);
+    expect(replay.status).toBe(201);
+    expect(replay.body.data.payment.id).toBe(first.body.data.payment.id);
+
+    const payments = await prisma.payment.findMany({ where: { billId: bill.id } });
+    expect(payments).toHaveLength(1);
+  });
+});
+
+describe("POST /api/v1/payments — partial settlement", () => {
+  it("moves orders to PARTIALLY_PAID and keeps the table occupied until fully paid", async () => {
+    const tableId = await createTable("BILL-PARTIAL-01");
+    await sendOrder(tableId, 2); // total 1000
+    const bill = (await openBill(tableId)).body.data.bill;
+    await printBill(tableId);
+
+    const firstPayment = await pay(bill.id, 400, "CASH");
+    expect(firstPayment.status).toBe(201);
+    expect(firstPayment.body.data.bill.status).toBe("OPEN");
+    expect(firstPayment.body.data.bill.balance).toBe("600");
+    expect(firstPayment.body.data.table.status).toBe("OCCUPIED");
+    expect(firstPayment.body.data.bill.orders[0].status).toBe("PARTIALLY_PAID");
+
+    const secondPayment = await pay(bill.id, 600, "MPESA");
+    expect(secondPayment.status).toBe(201);
+    expect(secondPayment.body.data.bill.status).toBe("PAID");
+    expect(secondPayment.body.data.bill.balance).toBe("0");
+    expect(secondPayment.body.data.table.status).toBe("AVAILABLE");
+    expect(secondPayment.body.data.bill.payments).toHaveLength(2);
+  });
+});
+
+describe("Receipts", () => {
+  it("serves a PDF for a receipt", async () => {
+    const tableId = await createTable("BILL-RECEIPT-01");
+    await sendOrder(tableId, 1);
+    const bill = (await openBill(tableId)).body.data.bill;
+    await printBill(tableId);
+    const paymentRes = await pay(bill.id, 500, "CASH");
+    const receiptId = paymentRes.body.data.receipt.id;
+
+    const pdf = await request(app)
+      .get(`/api/v1/receipts/${receiptId}/pdf`)
+      .set("Authorization", `Bearer ${cashierToken}`);
+    expect(pdf.status).toBe(200);
+    expect(pdf.headers["content-type"]).toContain("application/pdf");
+  });
+
+  it("marks a receipt printed once a printer exists, then reprints on a second call", async () => {
+    await prisma.printer.upsert({
+      where: { id: "test-receipt-printer" },
+      update: {},
+      create: { id: "test-receipt-printer", name: "Front Desk", type: "RECEIPT", ip: "192.168.1.60" },
+    });
+
+    const tableId = await createTable("BILL-RECEIPT-02");
+    await sendOrder(tableId, 1);
+    const bill = (await openBill(tableId)).body.data.bill;
+    await printBill(tableId);
+    const paymentRes = await pay(bill.id, 500, "CASH");
+    const receiptId = paymentRes.body.data.receipt.id;
+
+    expect(paymentRes.body.data.receipt.printedAt).not.toBeNull();
+
+    const reprint = await request(app)
+      .post(`/api/v1/receipts/${receiptId}/print`)
+      .set("Authorization", `Bearer ${cashierToken}`);
+    expect(reprint.status).toBe(200);
+    expect(reprint.body.data.reprintCount).toBe(1);
+  });
+});
+
+describe("POST /api/v1/tables/:id/bill/print — waiter's pre-payment bill", () => {
+  it("rejects printing before any order has been sent (no open session yet)", async () => {
+    const tableId = await createTable("BILL-PREBILL-EMPTY");
+    const res = await request(app)
+      .post(`/api/v1/tables/${tableId}/bill/print`)
+      .set("Authorization", `Bearer ${waiterToken}`);
+    expect(res.status).toBe(404);
+  });
+
+  it("prints the bill once and records who printed it, then blocks a second print", async () => {
+    const tableId = await createTable("BILL-PREBILL-01");
+    await sendOrder(tableId, 2);
+
+    const first = await request(app)
+      .post(`/api/v1/tables/${tableId}/bill/print`)
+      .set("Authorization", `Bearer ${waiterToken}`);
+    expect(first.status).toBe(200);
+    expect(first.headers["content-type"]).toContain("application/pdf");
+
+    const table = await request(app).get(`/api/v1/tables/${tableId}`).set("Authorization", `Bearer ${waiterToken}`);
+    expect(table.body.data.activeSession.billPrintedAt).not.toBeNull();
+    expect(table.body.data.activeSession.billPrintedByName).toBe("Billing Waiter");
+
+    const second = await request(app)
+      .post(`/api/v1/tables/${tableId}/bill/print`)
+      .set("Authorization", `Bearer ${waiterToken}`);
+    expect(second.status).toBe(409);
+  });
+});
+
+describe("GET /api/v1/reports/daily — cashier can see today's sales", () => {
+  it("lets a cashier view the daily summary, but not a waiter", async () => {
+    const cashierRes = await request(app)
+      .get("/api/v1/reports/daily")
+      .set("Authorization", `Bearer ${cashierToken}`);
+    expect(cashierRes.status).toBe(200);
+    expect(cashierRes.body.data.totalSales).toBeDefined();
+
+    const waiterRes = await request(app)
+      .get("/api/v1/reports/daily")
+      .set("Authorization", `Bearer ${waiterToken}`);
+    expect(waiterRes.status).toBe(403);
+  });
+
+  it("still keeps the other reports (staff/products/cancellations) manager/owner-only", async () => {
+    const res = await request(app)
+      .get("/api/v1/reports/staff")
+      .set("Authorization", `Bearer ${cashierToken}`);
+    expect(res.status).toBe(403);
+  });
+});

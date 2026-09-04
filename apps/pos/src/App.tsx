@@ -1,0 +1,183 @@
+import { lazy, Suspense } from "react";
+import type { ReactNode } from "react";
+import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
+import { AuthProvider } from "./lib/AuthContext";
+import { RequireAuth } from "./components/RequireAuth";
+import { RoleHome } from "./components/RoleHome";
+import { LoginPage } from "./pages/LoginPage";
+
+// Route-level code splitting (§44): a waiter never loads the manager
+// screens' code, a manager never loads the kitchen screen's, etc. — each
+// role only downloads the chunk it actually uses.
+const TablesPage = lazy(() => import("./pages/TablesPage").then((m) => ({ default: m.TablesPage })));
+const TableOrderPage = lazy(() =>
+  import("./pages/TableOrderPage").then((m) => ({ default: m.TableOrderPage }))
+);
+const BillPage = lazy(() => import("./pages/BillPage").then((m) => ({ default: m.BillPage })));
+const ManagerDashboardPage = lazy(() =>
+  import("./pages/manager/ManagerDashboardPage").then((m) => ({ default: m.ManagerDashboardPage }))
+);
+const MenuManagementPage = lazy(() =>
+  import("./pages/manager/MenuManagementPage").then((m) => ({ default: m.MenuManagementPage }))
+);
+const UserManagementPage = lazy(() =>
+  import("./pages/manager/UserManagementPage").then((m) => ({ default: m.UserManagementPage }))
+);
+const CancellationsPage = lazy(() =>
+  import("./pages/manager/CancellationsPage").then((m) => ({ default: m.CancellationsPage }))
+);
+const ReportsPage = lazy(() =>
+  import("./pages/manager/ReportsPage").then((m) => ({ default: m.ReportsPage }))
+);
+const AuditLogPage = lazy(() =>
+  import("./pages/manager/AuditLogPage").then((m) => ({ default: m.AuditLogPage }))
+);
+const PrinterSettingsPage = lazy(() =>
+  import("./pages/manager/PrinterSettingsPage").then((m) => ({ default: m.PrinterSettingsPage }))
+);
+const ShiftPage = lazy(() => import("./pages/ShiftPage").then((m) => ({ default: m.ShiftPage })));
+const SalesTodayPage = lazy(() =>
+  import("./pages/SalesTodayPage").then((m) => ({ default: m.SalesTodayPage }))
+);
+const ManagerShiftsPage = lazy(() =>
+  import("./pages/manager/ShiftsPage").then((m) => ({ default: m.ShiftsPage }))
+);
+
+function RouteLoading() {
+  return <div className="flex min-h-screen items-center justify-center bg-warm-white text-neutral-500">Loading...</div>;
+}
+
+function Protected({ children }: { children: ReactNode }) {
+  return (
+    <RequireAuth>
+      <Suspense fallback={<RouteLoading />}>{children}</Suspense>
+    </RequireAuth>
+  );
+}
+
+export function App() {
+  return (
+    <AuthProvider>
+      <BrowserRouter>
+        <Routes>
+          <Route path="/login" element={<LoginPage />} />
+          <Route
+            path="/"
+            element={
+              <Protected>
+                <RoleHome />
+              </Protected>
+            }
+          />
+          <Route
+            path="/tables"
+            element={
+              <Protected>
+                <TablesPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/tables/:id"
+            element={
+              <Protected>
+                <TableOrderPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/bills/:id"
+            element={
+              <Protected>
+                <BillPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/manager"
+            element={
+              <Protected>
+                <ManagerDashboardPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/manager/menu"
+            element={
+              <Protected>
+                <MenuManagementPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/manager/users"
+            element={
+              <Protected>
+                <UserManagementPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/manager/cancellations"
+            element={
+              <Protected>
+                <CancellationsPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/manager/reports"
+            element={
+              <Protected>
+                <ReportsPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/manager/audit"
+            element={
+              <Protected>
+                <AuditLogPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/manager/printer"
+            element={
+              <Protected>
+                <PrinterSettingsPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/manager/shifts"
+            element={
+              <Protected>
+                <ManagerShiftsPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/shift"
+            element={
+              <Protected>
+                <ShiftPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/sales-today"
+            element={
+              <Protected>
+                <SalesTodayPage />
+              </Protected>
+            }
+          />
+          {/* Unmatched paths (stale bookmark, typo) previously rendered a blank
+              page — route them home, where auth state decides login vs. role home. */}
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </BrowserRouter>
+    </AuthProvider>
+  );
+}

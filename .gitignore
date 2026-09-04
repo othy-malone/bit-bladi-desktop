@@ -1,0 +1,39 @@
+node_modules/
+dist/
+build/
+.env
+.env.local
+*.local
+
+# Prisma / SQLite dev database
+prisma/dev.db
+prisma/dev.db-journal
+prisma/*.db
+prisma/*.db-journal
+
+# Local DB backups (scripts/backup-db.mjs)
+backups/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Editor
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Tauri
+apps/pos/src-tauri/target/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Visual Studio local cache
+.vs/
+
+# Test / coverage
+coverage/
+e2e/test-results/
+e2e/playwright-report/

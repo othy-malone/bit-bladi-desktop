@@ -1,0 +1,503 @@
+// Bit Bladi — database schema.
+//
+// Local dev uses SQLite (see .env.example) so the project runs with zero
+// external services. Production targets PostgreSQL: swap `provider` below
+// to "postgresql", point DATABASE_URL at a real instance, and re-run
+// `prisma migrate dev` to generate a fresh Postgres-native migration.
+//
+// IMPORTANT — enums: SQLite has no native enum type, so status/role/type
+// fields below are declared as String and constrained only at the
+// application layer (see packages/types for the canonical value unions and
+// packages/validation for the Zod schemas that enforce them on every
+// request). When migrating to Postgres, convert these String fields back
+// to real Prisma `enum` types (the value sets are documented next to each
+// field) so the database itself enforces the constraint natively.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ── Users & Auth ─────────────────────────────────────────────────────────
+
+model User {
+  id           String   @id @default(uuid())
+  name         String
+  email        String   @unique
+  pinHash      String   // staff sign in with a PIN, not a password — see authService.loginWithPin
+  role         String   // OWNER | MANAGER | CASHIER | WAITER — no kitchen account exists (§7: kitchen only ever receives a printed KOT)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  waiterOrders           Order[]                @relation("OrderWaiter")
+  cashierBills           Bill[]                 @relation("BillCashier")
+  openedSessions         TableSession[]         @relation("SessionOpenedBy")
+  billPrintedSessions    TableSession[]         @relation("SessionBillPrintedBy")
+  discountsApplied       Discount[]             @relation("DiscountAppliedBy")
+  discountsApproved      Discount[]             @relation("DiscountApprovedBy")
+  cancellationsRequested CancellationRequest[]  @relation("CancellationRequestedBy")
+  cancellationsDecided   CancellationRequest[]  @relation("CancellationDecidedBy")
+  businessDaysOpened     BusinessDay[]          @relation("BusinessDayOpenedBy")
+  businessDaysClosed     BusinessDay[]          @relation("BusinessDayClosedBy")
+  paymentsTaken          Payment[]              @relation("PaymentCashier")
+  paymentsVoided         Payment[]              @relation("PaymentVoidedBy")
+  shiftsAsCashier        CashierShift[]         @relation("ShiftCashier")
+  shiftsClosed           CashierShift[]         @relation("ShiftClosedBy")
+  shiftsOverridden       CashierShift[]         @relation("ShiftOverrideBy")
+  inventoryTransactions  InventoryTransaction[]
+  auditLogs              AuditLog[]
+  refreshTokens          RefreshToken[]
+
+  @@index([role])
+}
+
+model RefreshToken {
+  id        String    @id @default(uuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id])
+  tokenHash String    @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+}
+
+// ── Restaurant settings (singleton) ──────────────────────────────────────
+
+model RestaurantSettings {
+  id      String @id @default("default")
+  name    String @default("Bit Bladi")
+  phone   String @default("")
+  address String @default("")
+  hours   String @default("{}") // JSON string: { mon: "10:00-22:00", ... }
+  socials String @default("{}") // JSON string: { instagram: "...", facebook: "..." }
+}
+
+// ── Tables ────────────────────────────────────────────────────────────
+
+model RestaurantTable {
+  id        String         @id @default(uuid())
+  number    String         @unique
+  capacity  Int
+  status    String         @default("AVAILABLE") // AVAILABLE | OCCUPIED | RESERVED | NEEDS_ATTENTION
+  notes     String?
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
+  sessions  TableSession[]
+}
+
+model TableSession {
+  id               String          @id @default(uuid())
+  tableId          String
+  table            RestaurantTable @relation(fields: [tableId], references: [id])
+  openedAt         DateTime        @default(now())
+  closedAt         DateTime?
+  openedById       String
+  openedBy         User            @relation("SessionOpenedBy", fields: [openedById], references: [id])
+  // The waiter's pre-payment bill printout. First print is silent; any
+  // print after that is a reprint and requires the waiter to confirm on
+  // screen first (§11) — mirrors Receipt.reprintCount below.
+  billPrintedAt     DateTime?
+  billPrintedById   String?
+  billPrintedBy     User?           @relation("SessionBillPrintedBy", fields: [billPrintedById], references: [id])
+  billReprintCount  Int             @default(0)
+  orders           Order[]
+  bills            Bill[]
+
+  @@index([tableId])
+  @@index([closedAt])
+}
+
+// ── Menu ─────────────────────────────────────────────────────────────
+
+model Category {
+  id        String     @id @default(uuid())
+  name      String     @unique
+  sortOrder Int        @default(0)
+  isActive  Boolean    @default(true)
+  menuItems MenuItem[]
+}
+
+model MenuItem {
+  id          String   @id @default(uuid())
+  categoryId  String
+  category    Category @relation(fields: [categoryId], references: [id])
+  name        String
+  description String?
+  price       Decimal
+  imageUrl    String?
+  isAvailable Boolean  @default(true)
+  taxRate     Decimal?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  modifiers  MenuItemModifier[]
+  orderItems OrderItem[]
+
+  @@unique([categoryId, name])
+  @@index([categoryId])
+}
+
+model Modifier {
+  id         String              @id @default(uuid())
+  name       String
+  priceDelta Decimal             @default(0)
+  menuItems  MenuItemModifier[]
+}
+
+model MenuItemModifier {
+  menuItemId String
+  modifierId String
+  menuItem   MenuItem @relation(fields: [menuItemId], references: [id])
+  modifier   Modifier @relation(fields: [modifierId], references: [id])
+
+  @@id([menuItemId, modifierId])
+}
+
+// ── Orders ───────────────────────────────────────────────────────────
+
+model Order {
+  id             String       @id @default(uuid())
+  orderNumber    Int          @unique
+  tableSessionId String
+  tableSession   TableSession @relation(fields: [tableSessionId], references: [id])
+  waiterId       String
+  waiter         User         @relation("OrderWaiter", fields: [waiterId], references: [id])
+  status         String       @default("DRAFT")
+  // DRAFT | SUBMITTED | PREPARING | READY | SERVED | PARTIALLY_PAID | PAID
+  // | CANCEL_REQUESTED | CANCELLED | VOIDED
+  subtotal      Decimal     @default(0)
+  discountTotal Decimal     @default(0)
+  taxTotal      Decimal     @default(0)
+  total         Decimal     @default(0)
+  businessDayId String
+  businessDay   BusinessDay @relation(fields: [businessDayId], references: [id])
+  notes         String?
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  items                OrderItem[]
+  kitchenOrder         KitchenOrder?
+  billOrders           BillOrder[]
+  discounts            Discount[]
+  cancellationRequests CancellationRequest[]
+
+  @@index([status])
+  @@index([businessDayId])
+  @@index([tableSessionId])
+}
+
+model OrderItem {
+  id            String   @id @default(uuid())
+  orderId       String
+  order         Order    @relation(fields: [orderId], references: [id])
+  menuItemId    String
+  menuItem      MenuItem @relation(fields: [menuItemId], references: [id])
+  nameSnapshot  String
+  priceSnapshot Decimal
+  quantity      Int
+  notes         String?
+
+  modifiers OrderItemModifier[]
+
+  @@index([orderId])
+}
+
+model OrderItemModifier {
+  id                 String    @id @default(uuid())
+  orderItemId        String
+  orderItem          OrderItem @relation(fields: [orderItemId], references: [id])
+  modifierId         String
+  nameSnapshot       String
+  priceDeltaSnapshot Decimal
+
+  @@index([orderItemId])
+}
+
+// ── Kitchen ──────────────────────────────────────────────────────────
+
+// The kitchen has no screen or login (§7) — this record exists purely to
+// generate and track the printed KOT. `status` is retained for future
+// expansion but nothing in the current app ever transitions it past NEW.
+model KitchenOrder {
+  id            String    @id @default(uuid())
+  orderId       String    @unique
+  order         Order     @relation(fields: [orderId], references: [id])
+  status        String    @default("NEW") // NEW | PREPARING | READY
+  printedAt     DateTime?
+  printFailedAt DateTime?
+  createdAt     DateTime  @default(now())
+
+  items KitchenOrderItem[]
+}
+
+model KitchenOrderItem {
+  id             String       @id @default(uuid())
+  kitchenOrderId String
+  kitchenOrder   KitchenOrder @relation(fields: [kitchenOrderId], references: [id])
+  name           String
+  quantity       Int
+  notes          String?
+}
+
+// ── Billing & Payments ───────────────────────────────────────────────
+// A Bill aggregates one-or-more Orders from the same TableSession so the
+// cashier can combine rounds of food into a single settlement (§12).
+
+model Bill {
+  id             String       @id @default(uuid())
+  billNumber     Int          @unique // sequential, cashier-facing "Bill #"
+  tableSessionId String       @unique // one bill per session, ever — paying it off closes the session
+  tableSession   TableSession @relation(fields: [tableSessionId], references: [id])
+  cashierId      String
+  cashier        User         @relation("BillCashier", fields: [cashierId], references: [id])
+  status         String       @default("OPEN") // OPEN | PAID
+  total          Decimal      @default(0)
+  createdAt      DateTime     @default(now())
+
+  orders   BillOrder[]
+  payments Payment[]
+
+  @@index([status])
+}
+
+model BillOrder {
+  billId  String
+  orderId String
+  bill    Bill  @relation(fields: [billId], references: [id])
+  order   Order @relation(fields: [orderId], references: [id])
+
+  @@id([billId, orderId])
+}
+
+model PaymentMethod {
+  id        String    @id @default(uuid())
+  code      String    @unique // CASH | MPESA | CARD
+  label     String
+  isEnabled Boolean   @default(true)
+  payments  Payment[]
+}
+
+model Payment {
+  id             String        @id @default(uuid())
+  billId         String
+  bill           Bill          @relation(fields: [billId], references: [id])
+  methodId       String
+  method         PaymentMethod @relation(fields: [methodId], references: [id])
+  amount         Decimal
+  change         Decimal       @default(0)
+  // Which specific button the cashier tapped within a method — e.g. "M-Pesa
+  // Paybill" vs "M-Pesa Pochi la Biashara" — for reconciliation/receipt
+  // display only; methodCode (CASH|MPESA|CARD) is still what business-day
+  // reporting groups by, since all M-Pesa channels settle the same way.
+  channel        String?
+  reference      String? // external transaction code (e.g. M-Pesa confirmation code), required for M-Pesa channels
+  cashierId      String
+  cashier        User          @relation("PaymentCashier", fields: [cashierId], references: [id])
+  createdAt      DateTime      @default(now())
+  voidedAt       DateTime?
+  voidedById     String?
+  voidedBy       User?         @relation("PaymentVoidedBy", fields: [voidedById], references: [id])
+  idempotencyKey String?       @unique
+
+  receipt Receipt?
+
+  @@index([billId])
+}
+
+model Receipt {
+  id            String    @id @default(uuid())
+  paymentId     String    @unique
+  payment       Payment   @relation(fields: [paymentId], references: [id])
+  receiptNumber Int       @unique
+  printedAt     DateTime?
+  printFailedAt DateTime?
+  reprintCount  Int       @default(0)
+  createdAt     DateTime  @default(now())
+}
+
+// ── Discounts ────────────────────────────────────────────────────────
+
+model Discount {
+  id           String   @id @default(uuid())
+  orderId      String
+  order        Order    @relation(fields: [orderId], references: [id])
+  type         String   // PERCENTAGE | FIXED
+  value        Decimal
+  reason       String
+  appliedById  String
+  appliedBy    User     @relation("DiscountAppliedBy", fields: [appliedById], references: [id])
+  approvedById String?
+  approvedBy   User?    @relation("DiscountApprovedBy", fields: [approvedById], references: [id])
+  createdAt    DateTime @default(now())
+
+  @@index([orderId])
+}
+
+// ── Cancellations ────────────────────────────────────────────────────
+
+model CancellationRequest {
+  id             String    @id @default(uuid())
+  orderId        String
+  order          Order     @relation(fields: [orderId], references: [id])
+  requestedById  String
+  requestedBy    User      @relation("CancellationRequestedBy", fields: [requestedById], references: [id])
+  reason         String
+  status         String    @default("PENDING") // PENDING | APPROVED | REJECTED
+  previousStatus String // the order's status at request time, restored if rejected
+  approvedById   String?
+  decidedBy      User?     @relation("CancellationDecidedBy", fields: [approvedById], references: [id])
+  decidedAt      DateTime?
+  createdAt      DateTime  @default(now())
+
+  @@index([orderId])
+  @@index([status])
+}
+
+// ── Business Day ─────────────────────────────────────────────────────
+
+model BusinessDay {
+  id         String    @id @default(uuid())
+  openedAt   DateTime  @default(now())
+  closedAt   DateTime?
+  openedById String
+  openedBy   User      @relation("BusinessDayOpenedBy", fields: [openedById], references: [id])
+  closedById String?
+  closedBy   User?     @relation("BusinessDayClosedBy", fields: [closedById], references: [id])
+  isClosed   Boolean   @default(false)
+  cashTotal  Decimal?
+  mpesaTotal Decimal?
+  cardTotal  Decimal?
+  grandTotal Decimal?
+
+  orders        Order[]
+  cashierShifts CashierShift[]
+
+  @@index([isClosed])
+}
+
+// ── Cashier Shifts ───────────────────────────────────────────────────
+// A cashier-owned accounting period nested inside the open BusinessDay
+// (§ cashier-balancing). Multiple cashiers can each run their own
+// concurrent shift. A shift's financial activity is scoped by
+// (cashierId, [openedAt, closedAt-or-now]) against the existing
+// Bill/Payment tables — no FK added to either, since Bill.cashierId and
+// Payment.cashierId already identify whose activity it is; the shift
+// just gives that window a name, an opening float, and a close gate.
+model CashierShift {
+  id            String      @id @default(uuid())
+  shiftNumber   Int         @unique
+  businessDayId String
+  businessDay   BusinessDay @relation(fields: [businessDayId], references: [id])
+  cashierId     String
+  cashier       User        @relation("ShiftCashier", fields: [cashierId], references: [id])
+  openedAt      DateTime    @default(now())
+  openingCash   Decimal     @default(0)
+  status        String      @default("OPEN") // OPEN | CLOSED
+
+  closedAt       DateTime?
+  cashCounted    Decimal?
+  cashDifference Decimal?
+  closedById     String?
+  closedBy       User?      @relation("ShiftClosedBy", fields: [closedById], references: [id])
+
+  // A manager/owner may force a close over an unresolved balance or
+  // pending bills — always audited, never silent (§ security rule).
+  isOverride     Boolean   @default(false)
+  overrideReason String?
+  overrideById   String?
+  overrideBy     User?     @relation("ShiftOverrideBy", fields: [overrideById], references: [id])
+  overrideAt     DateTime?
+
+  // The final report can only ever be printed once the shift is CLOSED
+  // (enforced in shiftService, not just the UI) — these mirror the
+  // printedAt/printFailedAt pattern already used by Receipt/KitchenOrder.
+  reportPrintedAt     DateTime?
+  reportPrintFailedAt DateTime?
+
+  @@index([cashierId])
+  @@index([businessDayId])
+  @@index([status])
+}
+
+// ── Inventory (foundation only — ingredient-level recipes are future work) ─
+
+model InventoryItem {
+  id                String  @id @default(uuid())
+  name              String
+  unit              String
+  quantityOnHand    Decimal @default(0)
+  lowStockThreshold Decimal @default(0)
+
+  transactions InventoryTransaction[]
+}
+
+model InventoryTransaction {
+  id              String        @id @default(uuid())
+  inventoryItemId String
+  inventoryItem   InventoryItem @relation(fields: [inventoryItemId], references: [id])
+  type            String        // STOCK_IN | STOCK_OUT | ADJUSTMENT | WASTAGE
+  quantity        Decimal
+  note            String?
+  userId          String
+  user            User          @relation(fields: [userId], references: [id])
+  createdAt       DateTime      @default(now())
+
+  @@index([inventoryItemId])
+}
+
+// ── Printers ─────────────────────────────────────────────────────────
+// One physical printer can serve every document type ("ALL" — the current,
+// one-printer restaurant setup) or be dedicated to a single one (KOT or
+// RECEIPT) once a second printer is added later. PrinterService.ts looks up
+// "a printer assigned to KOT" as (type = KOT OR type = ALL), and the same
+// for RECEIPT — adding a second dedicated printer is then just inserting
+// another row with a specific type, no code change required.
+
+model Printer {
+  id        String   @id @default(uuid())
+  name      String
+  type      String   // KOT | RECEIPT | ALL
+  ip        String
+  port      Int      @default(9100)
+  isEnabled Boolean  @default(true)
+  createdAt DateTime @default(now())
+}
+
+// ── Sequential numbering ─────────────────────────────────────────────
+// Order numbers and receipt numbers are generated by atomically
+// incrementing these counter rows inside the same transaction as the
+// order/receipt creation (a single UPDATE ... SET value = value + 1 is
+// atomic on both SQLite and Postgres, so this is race-safe without
+// relying on a Postgres-only CREATE SEQUENCE).
+
+model Counter {
+  key   String @id
+  value Int    @default(0)
+}
+
+// ── Audit Log ────────────────────────────────────────────────────────
+
+model AuditLog {
+  id         String   @id @default(uuid())
+  userId     String?
+  user       User?    @relation(fields: [userId], references: [id])
+  action     String
+  entityType String
+  entityId   String
+  oldValue   String? // JSON string
+  newValue   String? // JSON string
+  ip         String?
+  userAgent  String?
+  createdAt  DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@index([createdAt])
+  @@index([userId])
+}

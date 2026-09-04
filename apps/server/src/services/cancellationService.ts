@@ -1,0 +1,234 @@
+import { prisma } from "../lib/prisma.js";
+import { AppError } from "../lib/AppError.js";
+import * as cancellationRepository from "../repositories/cancellationRepository.js";
+import { recordAuditLog } from "./auditService.js";
+import { emitBroadcast } from "../websocket/realtime.js";
+import { findOpenBillIdForOrder, recomputeBillTotal } from "./billService.js";
+import { toCancellationRequestDto, toTableDto } from "./mappers.js";
+import { findTableById } from "../repositories/tableRepository.js";
+import type { RequestCancellationInput } from "@bit-bladi/validation";
+import type { RequestContext } from "./authService.js";
+
+const NON_CANCELLABLE_STATUSES = ["PAID", "CANCELLED", "VOIDED", "CANCEL_REQUESTED"];
+
+/**
+ * A cancellation can leave a table session with nothing left to serve or
+ * bill — every order in it CANCELLED/VOIDED — which otherwise has no way
+ * to ever close: a zero-total bill can't be "paid" (recordPayment rejects
+ * both a zero amount and a positive one, since balance is already <= 0),
+ * so without this the table would stay OCCUPIED forever. Mirrors the
+ * "paying it off closes the session" rule Bill.tableSessionId's comment
+ * describes, for the cancellation-only case.
+ */
+async function freeTableIfSessionFullyResolved(orderId: string, actorId: string, ctx: RequestContext) {
+  const order = await prisma.order.findUniqueOrThrow({
+    where: { id: orderId },
+    select: { tableSessionId: true },
+  });
+
+  const remaining = await prisma.order.count({
+    where: { tableSessionId: order.tableSessionId, status: { notIn: ["CANCELLED", "VOIDED"] } },
+  });
+  if (remaining > 0) return;
+
+  const session = await prisma.tableSession.findUniqueOrThrow({
+    where: { id: order.tableSessionId },
+  });
+  if (session.closedAt) return;
+
+  await prisma.tableSession.update({ where: { id: session.id }, data: { closedAt: new Date() } });
+  const table = await prisma.restaurantTable.update({
+    where: { id: session.tableId },
+    data: { status: "AVAILABLE" },
+  });
+
+  await recordAuditLog({
+    userId: actorId,
+    action: "TABLE_SESSION_CLOSED",
+    entityType: "TableSession",
+    entityId: session.id,
+    newValue: { reason: "All orders cancelled or voided" },
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
+
+  // A bill may already have been opened against this session while its
+  // order was still active (e.g. a cashier opened the bill screen before
+  // the cancellation happened). Its total is now 0 with nothing left to
+  // charge — recordPayment refuses both a zero and a positive amount once
+  // balance <= 0, so left OPEN this bill could never be paid off, and it
+  // would keep showing up as a real "pending bill" nobody can resolve
+  // (§ cashier balancing). Void it instead of leaving it stuck.
+  const openBill = await prisma.bill.findFirst({ where: { tableSessionId: session.id, status: "OPEN" } });
+  if (openBill) {
+    await prisma.bill.update({ where: { id: openBill.id }, data: { status: "VOIDED" } });
+    await recordAuditLog({
+      userId: actorId,
+      action: "BILL_VOIDED",
+      entityType: "Bill",
+      entityId: openBill.id,
+      newValue: { reason: "All orders on this bill were cancelled — nothing was owed" },
+      ip: ctx.ip,
+      userAgent: ctx.userAgent,
+    });
+  }
+
+  const fullTable = await findTableById(table.id);
+  emitBroadcast("table.updated", toTableDto(fullTable!));
+}
+
+/**
+ * Cancellation is manager-side only (product decision, 2026-09-03) — only
+ * a MANAGER/OWNER can even call this (see ROLE_PERMISSIONS.REQUEST_CANCELLATION),
+ * so there's no one else left to "approve" it: the request is created and
+ * immediately auto-approved in the same call, cancelling the order in one
+ * click instead of the old two-step waiter-requests/manager-approves dance.
+ * Both audit events are still recorded for the same trail §17/§21 ask for.
+ */
+export async function requestCancellation(
+  orderId: string,
+  input: RequestCancellationInput,
+  requesterId: string,
+  ctx: RequestContext
+) {
+  const order = await prisma.order.findUnique({ where: { id: orderId } });
+  if (!order) {
+    throw AppError.notFound("Order not found");
+  }
+  if (NON_CANCELLABLE_STATUSES.includes(order.status)) {
+    throw AppError.conflict(`Order is already ${order.status.toLowerCase().replace("_", " ")}`);
+  }
+
+  const existingPending = await cancellationRepository.findPendingForOrder(orderId);
+  if (existingPending) {
+    throw AppError.conflict("A cancellation request is already pending for this order");
+  }
+
+  const now = new Date();
+  const [request] = await prisma.$transaction([
+    prisma.cancellationRequest.create({
+      data: {
+        orderId,
+        requestedById: requesterId,
+        reason: input.reason,
+        previousStatus: order.status,
+        status: "APPROVED",
+        approvedById: requesterId,
+        decidedAt: now,
+      },
+    }),
+    prisma.order.update({ where: { id: orderId }, data: { status: "CANCELLED" } }),
+  ]);
+
+  const billId = await findOpenBillIdForOrder(orderId);
+  if (billId) {
+    await recomputeBillTotal(billId);
+  }
+  await freeTableIfSessionFullyResolved(orderId, requesterId, ctx);
+
+  await recordAuditLog({
+    userId: requesterId,
+    action: "ORDER_CANCEL_REQUESTED",
+    entityType: "Order",
+    entityId: orderId,
+    newValue: { reason: input.reason },
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
+  await recordAuditLog({
+    userId: requesterId,
+    action: "ORDER_CANCEL_APPROVED",
+    entityType: "Order",
+    entityId: orderId,
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
+
+  const full = await cancellationRepository.findCancellationById(request.id);
+  const dto = toCancellationRequestDto(full!);
+  emitBroadcast("cancellation.approved", dto);
+  return dto;
+}
+
+export async function listPending() {
+  const requests = await cancellationRepository.findPendingRequests();
+  return requests.map(toCancellationRequestDto);
+}
+
+export async function listAll() {
+  const requests = await cancellationRepository.findAllCancellations();
+  return requests.map(toCancellationRequestDto);
+}
+
+export async function approve(id: string, managerId: string, ctx: RequestContext) {
+  const request = await cancellationRepository.findCancellationById(id);
+  if (!request) {
+    throw AppError.notFound("Cancellation request not found");
+  }
+  if (request.status !== "PENDING") {
+    throw AppError.conflict("This request has already been decided");
+  }
+
+  await prisma.$transaction([
+    prisma.cancellationRequest.update({
+      where: { id },
+      data: { status: "APPROVED", approvedById: managerId, decidedAt: new Date() },
+    }),
+    prisma.order.update({ where: { id: request.orderId }, data: { status: "CANCELLED" } }),
+  ]);
+
+  const billId = await findOpenBillIdForOrder(request.orderId);
+  if (billId) {
+    await recomputeBillTotal(billId);
+  }
+  await freeTableIfSessionFullyResolved(request.orderId, managerId, ctx);
+
+  await recordAuditLog({
+    userId: managerId,
+    action: "ORDER_CANCEL_APPROVED",
+    entityType: "Order",
+    entityId: request.orderId,
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
+
+  const updated = await cancellationRepository.findCancellationById(id);
+  const dto = toCancellationRequestDto(updated!);
+  emitBroadcast("cancellation.approved", dto);
+  return dto;
+}
+
+export async function reject(id: string, managerId: string, ctx: RequestContext) {
+  const request = await cancellationRepository.findCancellationById(id);
+  if (!request) {
+    throw AppError.notFound("Cancellation request not found");
+  }
+  if (request.status !== "PENDING") {
+    throw AppError.conflict("This request has already been decided");
+  }
+
+  // Restore whatever status the order actually had before the request (it
+  // may have been PREPARING or READY, not just SUBMITTED) — a rejected
+  // request must not regress kitchen/cashier progress.
+  await prisma.$transaction([
+    prisma.cancellationRequest.update({
+      where: { id },
+      data: { status: "REJECTED", approvedById: managerId, decidedAt: new Date() },
+    }),
+    prisma.order.update({ where: { id: request.orderId }, data: { status: request.previousStatus } }),
+  ]);
+
+  await recordAuditLog({
+    userId: managerId,
+    action: "ORDER_CANCEL_REJECTED",
+    entityType: "Order",
+    entityId: request.orderId,
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
+
+  const updated = await cancellationRepository.findCancellationById(id);
+  const dto = toCancellationRequestDto(updated!);
+  emitBroadcast("cancellation.rejected", dto);
+  return dto;
+}

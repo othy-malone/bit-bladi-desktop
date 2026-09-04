@@ -1,0 +1,40 @@
+import { Router } from "express";
+import authRoutes from "./auth.routes.js";
+import healthRoutes from "./health.routes.js";
+import tablesRoutes from "./tables.routes.js";
+import menuRoutes from "./menu.routes.js";
+import ordersRoutes from "./orders.routes.js";
+import kitchenRoutes from "./kitchen.routes.js";
+import billsRoutes from "./bills.routes.js";
+import paymentsRoutes from "./payments.routes.js";
+import receiptsRoutes from "./receipts.routes.js";
+import usersRoutes from "./users.routes.js";
+import cancellationRequestsRoutes from "./cancellationRequests.routes.js";
+import businessDaysRoutes from "./businessDays.routes.js";
+import reportsRoutes from "./reports.routes.js";
+import auditRoutes from "./audit.routes.js";
+import settingsRoutes from "./settings.routes.js";
+import printersRoutes from "./printers.routes.js";
+import shiftsRoutes from "./shifts.routes.js";
+
+const router = Router();
+
+router.use(healthRoutes);
+router.use("/auth", authRoutes);
+router.use("/tables", tablesRoutes);
+router.use("/menu", menuRoutes);
+router.use("/orders", ordersRoutes);
+router.use("/kitchen", kitchenRoutes);
+router.use("/bills", billsRoutes);
+router.use("/payments", paymentsRoutes);
+router.use("/receipts", receiptsRoutes);
+router.use("/users", usersRoutes);
+router.use("/cancellation-requests", cancellationRequestsRoutes);
+router.use("/business-days", businessDaysRoutes);
+router.use("/reports", reportsRoutes);
+router.use("/audit", auditRoutes);
+router.use("/settings", settingsRoutes);
+router.use("/printers", printersRoutes);
+router.use("/shifts", shiftsRoutes);
+
+export default router;
