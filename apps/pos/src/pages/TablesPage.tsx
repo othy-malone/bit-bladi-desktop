@@ -61,10 +61,15 @@ export function TablesPage() {
   const { user } = useAuth();
   const isCashierView = user?.role === "CASHIER";
   const canSearchOrder = user?.role === "CASHIER" || user?.role === "MANAGER" || user?.role === "OWNER";
+  // For WAITER/CASHIER this is their own role home (RoleHome) — nothing to
+  // go back to. For MANAGER/OWNER it's a screen reached via ManagerLayout's
+  // "Tables" tab, but this route renders outside ManagerLayout (no tab bar
+  // here), so without this they'd have no way back to the dashboard at all.
+  const isManagerView = user?.role === "MANAGER" || user?.role === "OWNER";
 
   return (
     <div className="min-h-screen bg-warm-white">
-      <StaffHeader />
+      <StaffHeader backTo={isManagerView ? "/manager" : undefined} />
       <main className="mx-auto max-w-3xl px-4 py-6">
         <div className="mb-4 flex items-center justify-between">
           <h1 className="text-lg font-semibold text-neutral-800">
