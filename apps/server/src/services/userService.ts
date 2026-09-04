@@ -3,6 +3,7 @@ import { AppError } from "../lib/AppError.js";
 import * as userRepository from "../repositories/userRepository.js";
 import { isPinTaken } from "./pinAuth.js";
 import { recordAuditLog } from "./auditService.js";
+import { revokeAllUserRefreshTokens } from "../repositories/refreshTokenRepository.js";
 import { toPublicUser } from "./userMapper.js";
 import type { CreateUserInput, UpdateUserInput } from "@bit-bladi/validation";
 import type { RequestContext } from "./authService.js";
@@ -83,6 +84,15 @@ export async function updateUser(
   }
 
   const updated = await userRepository.updateUser(id, data);
+
+  // A deactivated user must lose access immediately, not just at their next
+  // login attempt — an outstanding refresh token would otherwise keep
+  // minting fresh access tokens until it naturally expires (see also the
+  // isActive check in authService.refresh, which is the load-bearing fix;
+  // this makes the effect immediate instead of lazy).
+  if (existing.isActive && input.isActive === false) {
+    await revokeAllUserRefreshTokens(id);
+  }
 
   await recordAuditLog({
     userId: actor.id,

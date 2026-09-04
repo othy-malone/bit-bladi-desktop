@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { formatMoney } from "@bit-bladi/types";
 import { Button, StatusBadge } from "@bit-bladi/ui";
 import { ManagerLayout } from "../../components/ManagerLayout";
@@ -7,6 +8,32 @@ import {
   useProductReportQuery,
   useStaffReportQuery,
 } from "../../lib/managerQueries";
+
+/** Loading/error take priority over the empty-data message, so a failed or in-flight report can't look identical to a genuinely empty one. */
+function SectionBody({
+  isLoading,
+  isError,
+  isEmpty,
+  emptyMessage,
+  children,
+}: {
+  isLoading: boolean;
+  isError: boolean;
+  isEmpty: boolean;
+  emptyMessage: string;
+  children: ReactNode;
+}) {
+  if (isLoading) return <p className="text-sm text-neutral-500">Loading...</p>;
+  if (isError) {
+    return (
+      <p className="rounded-lg bg-red-50 p-3 text-sm text-red-700" role="alert">
+        Couldn't load this report.
+      </p>
+    );
+  }
+  if (isEmpty) return <p className="text-sm text-neutral-500">{emptyMessage}</p>;
+  return <>{children}</>;
+}
 
 export function ReportsPage() {
   const products = useProductReportQuery();
@@ -25,7 +52,12 @@ export function ReportsPage() {
 
       <section className="mb-6 rounded-lg border border-soft-sage bg-white p-4">
         <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">Product Report</h2>
-        {products.data?.length ? (
+        <SectionBody
+          isLoading={products.isLoading}
+          isError={products.isError}
+          isEmpty={!products.data?.length}
+          emptyMessage="No sales yet today."
+        >
           <table className="w-full text-sm">
             <thead>
               <tr className="text-left text-neutral-500">
@@ -35,7 +67,7 @@ export function ReportsPage() {
               </tr>
             </thead>
             <tbody>
-              {products.data.map((row) => (
+              {products.data?.map((row) => (
                 <tr key={row.name} className="border-t border-soft-sage/60">
                   <td className="py-1">{row.name}</td>
                   <td className="py-1 text-right">{row.quantitySold}</td>
@@ -44,14 +76,17 @@ export function ReportsPage() {
               ))}
             </tbody>
           </table>
-        ) : (
-          <p className="text-sm text-neutral-500">No sales yet today.</p>
-        )}
+        </SectionBody>
       </section>
 
       <section className="mb-6 rounded-lg border border-soft-sage bg-white p-4">
         <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">Staff Report</h2>
-        {staff.data?.length ? (
+        <SectionBody
+          isLoading={staff.isLoading}
+          isError={staff.isError}
+          isEmpty={!staff.data?.length}
+          emptyMessage="No activity yet today."
+        >
           <table className="w-full text-sm">
             <thead>
               <tr className="text-left text-neutral-500">
@@ -62,7 +97,7 @@ export function ReportsPage() {
               </tr>
             </thead>
             <tbody>
-              {staff.data.map((row) => (
+              {staff.data?.map((row) => (
                 <tr key={`${row.role}-${row.userId}`} className="border-t border-soft-sage/60">
                   <td className="py-1">{row.name}</td>
                   <td className="py-1">{row.role}</td>
@@ -72,16 +107,19 @@ export function ReportsPage() {
               ))}
             </tbody>
           </table>
-        ) : (
-          <p className="text-sm text-neutral-500">No activity yet today.</p>
-        )}
+        </SectionBody>
       </section>
 
       <section className="mb-6 rounded-lg border border-soft-sage bg-white p-4">
         <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">Payment Report</h2>
-        {payments.data?.length ? (
+        <SectionBody
+          isLoading={payments.isLoading}
+          isError={payments.isError}
+          isEmpty={!payments.data?.length}
+          emptyMessage="No payments yet today."
+        >
           <ul className="text-sm">
-            {payments.data.map((row) => (
+            {payments.data?.map((row) => (
               <li key={row.methodCode} className="flex justify-between border-t border-soft-sage/60 py-1">
                 <span>
                   {row.methodCode} ({row.count})
@@ -90,18 +128,21 @@ export function ReportsPage() {
               </li>
             ))}
           </ul>
-        ) : (
-          <p className="text-sm text-neutral-500">No payments yet today.</p>
-        )}
+        </SectionBody>
       </section>
 
       <section className="rounded-lg border border-soft-sage bg-white p-4">
         <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">
           Cancellation Report
         </h2>
-        {cancellations.data?.length ? (
+        <SectionBody
+          isLoading={cancellations.isLoading}
+          isError={cancellations.isError}
+          isEmpty={!cancellations.data?.length}
+          emptyMessage="No cancellation requests recorded."
+        >
           <div className="space-y-2 text-sm">
-            {cancellations.data.map((row, i) => (
+            {cancellations.data?.map((row, i) => (
               <div key={i} className="border-t border-soft-sage/60 pt-2 first:border-0 first:pt-0">
                 <div className="flex items-center justify-between">
                   <span>
@@ -116,9 +157,7 @@ export function ReportsPage() {
               </div>
             ))}
           </div>
-        ) : (
-          <p className="text-sm text-neutral-500">No cancellation requests recorded.</p>
-        )}
+        </SectionBody>
       </section>
     </ManagerLayout>
   );

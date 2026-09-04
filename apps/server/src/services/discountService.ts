@@ -16,34 +16,53 @@ export async function applyDiscount(
   managerId: string,
   ctx: RequestContext
 ) {
-  const order = await prisma.order.findUnique({ where: { id: orderId } });
-  if (!order) {
-    throw AppError.notFound("Order not found");
-  }
-  if (NON_DISCOUNTABLE_STATUSES.includes(order.status)) {
-    throw AppError.conflict(`Cannot discount an order that is already ${order.status.toLowerCase()}`);
-  }
+  const { discount, previousTotal, newTotal } = await prisma.$transaction(async (tx) => {
+    const current = await tx.order.findUnique({ where: { id: orderId } });
+    if (!current) {
+      throw AppError.notFound("Order not found");
+    }
+    if (NON_DISCOUNTABLE_STATUSES.includes(current.status)) {
+      throw AppError.conflict(`Cannot discount an order that is already ${current.status.toLowerCase()}`);
+    }
 
-  const subtotal = Number(order.subtotal);
-  const discountAmount = calculateDiscountAmount(input.type, input.value, subtotal);
-  const newDiscountTotal = Number(order.discountTotal) + discountAmount;
-  const newTotal = Math.max(0, subtotal + Number(order.taxTotal) - newDiscountTotal);
+    const subtotal = Number(current.subtotal);
+    const taxTotal = Number(current.taxTotal);
+    const discountAmount = calculateDiscountAmount(input.type, input.value, subtotal);
 
-  const discount = await prisma.discount.create({
-    data: {
-      orderId,
-      type: input.type,
-      value: input.value,
-      reason: input.reason,
-      appliedById: managerId,
-      approvedById: managerId,
-    },
-    include: { appliedBy: true },
-  });
+    // Atomic increment (same pattern as the Counter-based sequence
+    // numbers elsewhere in this codebase) so two concurrent discounts on
+    // the same order can never clobber each other's effect on
+    // discountTotal — the database does the addition, not a
+    // read-then-write in application code. discountTotal is then capped
+    // at subtotal+tax so cumulative discounts can never exceed what's
+    // actually owed (the customer-facing `total` was already floored at
+    // 0 before this fix, but discountTotal itself wasn't capped, which
+    // corrupted discount-total reporting).
+    const incremented = await tx.order.update({
+      where: { id: orderId },
+      data: { discountTotal: { increment: discountAmount } },
+    });
+    const cappedDiscountTotal = Math.min(subtotal + taxTotal, Number(incremented.discountTotal));
+    const newTotal = Math.max(0, subtotal + taxTotal - cappedDiscountTotal);
 
-  await prisma.order.update({
-    where: { id: orderId },
-    data: { discountTotal: newDiscountTotal, total: newTotal },
+    await tx.order.update({
+      where: { id: orderId },
+      data: { discountTotal: cappedDiscountTotal, total: newTotal },
+    });
+
+    const discount = await tx.discount.create({
+      data: {
+        orderId,
+        type: input.type,
+        value: input.value,
+        reason: input.reason,
+        appliedById: managerId,
+        approvedById: managerId,
+      },
+      include: { appliedBy: true },
+    });
+
+    return { discount, previousTotal: current.total.toString(), newTotal };
   });
 
   const billId = await findOpenBillIdForOrder(orderId);
@@ -56,7 +75,7 @@ export async function applyDiscount(
     action: "DISCOUNT_APPLIED",
     entityType: "Order",
     entityId: orderId,
-    oldValue: { total: order.total.toString() },
+    oldValue: { total: previousTotal },
     newValue: { type: input.type, value: input.value, newTotal: newTotal.toString() },
     ip: ctx.ip,
     userAgent: ctx.userAgent,

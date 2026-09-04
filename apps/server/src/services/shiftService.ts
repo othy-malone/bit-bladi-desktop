@@ -1,5 +1,6 @@
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../lib/prisma.js";
+import { isSqlite } from "../lib/env.js";
 import { AppError } from "../lib/AppError.js";
 import * as businessDayRepository from "../repositories/businessDayRepository.js";
 import { recordAuditLog } from "./auditService.js";
@@ -61,26 +62,38 @@ export async function open(cashierId: string, openingCash: number, ctx: RequestC
     throw AppError.conflict("No business day is currently open");
   }
 
-  const existing = await prisma.cashierShift.findFirst({ where: { cashierId, status: "OPEN" } });
-  if (existing) {
-    throw AppError.conflict("You already have an open shift");
-  }
+  // The existence check and the create both run inside one transaction —
+  // a double-click ("Start Shift" twice fast, plausible on a touch POS)
+  // can no longer create two OPEN shifts for the same cashier. On SQLite
+  // this fully closes the race (transactions serialize globally); on
+  // Postgres, Serializable makes the second transaction abort with a
+  // serialization failure instead of silently succeeding — a proper
+  // DB-level unique constraint (partial unique index on cashierId WHERE
+  // status='OPEN') would be a stronger, permanent fix but is a schema
+  // migration, left as a follow-up rather than done inline here.
+  const shift = await prisma.$transaction(
+    async (tx) => {
+      const existing = await tx.cashierShift.findFirst({ where: { cashierId, status: "OPEN" } });
+      if (existing) {
+        throw AppError.conflict("You already have an open shift");
+      }
 
-  const shift = await prisma.$transaction(async (tx) => {
-    const counter = await tx.counter.update({
-      where: { key: "shift_number" },
-      data: { value: { increment: 1 } },
-    });
-    return tx.cashierShift.create({
-      data: {
-        shiftNumber: counter.value,
-        businessDayId: day.id,
-        cashierId,
-        openingCash,
-      },
-      include: shiftInclude,
-    });
-  });
+      const counter = await tx.counter.update({
+        where: { key: "shift_number" },
+        data: { value: { increment: 1 } },
+      });
+      return tx.cashierShift.create({
+        data: {
+          shiftNumber: counter.value,
+          businessDayId: day.id,
+          cashierId,
+          openingCash,
+        },
+        include: shiftInclude,
+      });
+    },
+    isSqlite ? undefined : { isolationLevel: "Serializable" }
+  );
 
   await recordAuditLog({
     userId: cashierId,

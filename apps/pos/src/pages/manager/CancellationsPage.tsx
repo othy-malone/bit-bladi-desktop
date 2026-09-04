@@ -17,6 +17,11 @@ export function CancellationsPage() {
       <h1 className="mb-4 text-lg font-semibold text-neutral-800">Cancellations</h1>
 
       {cancellations.isLoading && <p className="text-neutral-500">Loading...</p>}
+      {cancellations.isError && (
+        <p className="rounded-lg bg-red-50 p-4 text-red-700" role="alert">
+          Couldn't load cancellations.
+        </p>
+      )}
       {cancellations.data && cancellations.data.length === 0 && (
         <p className="text-neutral-500">No orders have been cancelled.</p>
       )}

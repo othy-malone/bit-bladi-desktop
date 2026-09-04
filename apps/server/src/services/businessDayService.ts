@@ -1,4 +1,5 @@
 import { prisma } from "../lib/prisma.js";
+import { isSqlite } from "../lib/env.js";
 import { AppError } from "../lib/AppError.js";
 import * as businessDayRepository from "../repositories/businessDayRepository.js";
 import { recordAuditLog } from "./auditService.js";
@@ -21,12 +22,23 @@ export async function getById(id: string) {
 
 /** §19: exactly one business day may be open at a time — orders can't be taken without one (see orderService). */
 export async function open(ownerId: string, ctx: RequestContext) {
-  const existing = await businessDayRepository.findCurrent();
-  if (existing) {
-    throw AppError.conflict("A business day is already open");
-  }
-
-  const day = await businessDayRepository.create(ownerId);
+  // Check-then-create inside one transaction, same race guard as
+  // shiftService.open — a double-click can no longer open two business
+  // days at once. See that function's comment for the SQLite/Postgres
+  // isolation-level rationale.
+  const day = await prisma.$transaction(
+    async (tx) => {
+      const existing = await tx.businessDay.findFirst({ where: { isClosed: false } });
+      if (existing) {
+        throw AppError.conflict("A business day is already open");
+      }
+      return tx.businessDay.create({
+        data: { openedById: ownerId },
+        include: { openedBy: true, closedBy: true },
+      });
+    },
+    isSqlite ? undefined : { isolationLevel: "Serializable" }
+  );
   await recordAuditLog({
     userId: ownerId,
     action: "BUSINESS_DAY_OPENED",

@@ -177,6 +177,30 @@ describe("User management", () => {
     expect(res.status).toBe(200);
     expect(res.body.data.isActive).toBe(false);
   });
+
+  it("kills an already-issued refresh token the moment a manager deactivates that user, not just future logins", async () => {
+    const pinHash = await bcrypt.hash("1499", 10);
+    await prisma.user.create({
+      data: { name: "Soon Deactivated", email: "soon-deactivated@bitbladi.dev", pinHash, role: "WAITER" },
+    });
+    const login = await request(app).post("/api/v1/auth/login").send({ pin: "1499" });
+    expect(login.status).toBe(200);
+
+    const user = await prisma.user.findUniqueOrThrow({ where: { email: "soon-deactivated@bitbladi.dev" } });
+    const deactivate = await request(app)
+      .patch(`/api/v1/users/${user.id}`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ isActive: false });
+    expect(deactivate.status).toBe(200);
+
+    // The refresh token issued at login is still unexpired and unrevoked
+    // by any explicit logout — it must be rejected now that the user is
+    // inactive, not keep minting fresh access tokens.
+    const refreshRes = await request(app)
+      .post("/api/v1/auth/refresh")
+      .send({ refreshToken: login.body.data.refreshToken });
+    expect(refreshRes.status).toBe(401);
+  });
 });
 
 describe("Cancellation workflow (manager-side only, 2026-09-03)", () => {
@@ -259,6 +283,45 @@ describe("Discounts", () => {
     expect(res.status).toBe(201);
 
     const updated = await prisma.order.findUniqueOrThrow({ where: { id: order.id } });
+    expect(updated.total.toString()).toBe("0");
+  });
+
+  it("rejects a percentage discount over 100%", async () => {
+    const tableId = await createTable("MGR-DISCOUNT-03");
+    const order = await sendOrder(tableId);
+
+    const res = await request(app)
+      .post(`/api/v1/orders/${order.id}/discount`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ type: "PERCENTAGE", value: 500, reason: "Fat-fingered" });
+    expect(res.status).toBe(400);
+
+    const unchanged = await prisma.order.findUniqueOrThrow({ where: { id: order.id } });
+    expect(unchanged.total.toString()).toBe("500");
+  });
+
+  it("caps cumulative discountTotal at subtotal+tax when two discounts are applied to the same order", async () => {
+    const tableId = await createTable("MGR-DISCOUNT-04");
+    const order = await sendOrder(tableId); // subtotal/total 500
+
+    const first = await request(app)
+      .post(`/api/v1/orders/${order.id}/discount`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ type: "FIXED", value: 400, reason: "First discount" });
+    expect(first.status).toBe(201);
+
+    const second = await request(app)
+      .post(`/api/v1/orders/${order.id}/discount`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ type: "FIXED", value: 400, reason: "Second discount" });
+    expect(second.status).toBe(201);
+
+    // Each FIXED discount independently passes the min(value, subtotal)
+    // cap, so naively summing would give discountTotal=800 on a subtotal
+    // of 500 — the fix clamps the cumulative total at subtotal+tax (500)
+    // and floors the charged total at 0, never negative.
+    const updated = await prisma.order.findUniqueOrThrow({ where: { id: order.id } });
+    expect(updated.discountTotal.toString()).toBe("500");
     expect(updated.total.toString()).toBe("0");
   });
 });

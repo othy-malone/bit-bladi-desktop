@@ -51,6 +51,10 @@ export async function refresh(refreshToken: string) {
   if (!stored) {
     throw new AppError(401, "INVALID_REFRESH_TOKEN", "Session expired, please log in again");
   }
+  if (!stored.user.isActive) {
+    await revokeRefreshToken(stored.id);
+    throw new AppError(401, "INVALID_REFRESH_TOKEN", "Session expired, please log in again");
+  }
 
   // Rotate: revoke the used token and issue a new one, so a stolen refresh
   // token can only be replayed once before detection is possible.

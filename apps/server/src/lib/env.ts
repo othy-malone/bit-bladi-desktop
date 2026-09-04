@@ -26,3 +26,15 @@ if (!parsed.success) {
 export const env = parsed.data;
 
 export const corsOrigins = env.CORS_ORIGIN.split(",").map((origin) => origin.trim());
+
+/**
+ * SQLite (local dev/test) serializes all writes globally, so a plain
+ * `prisma.$transaction` is already race-safe there. Postgres (production
+ * target, see prisma/schema.prisma) defaults to Read Committed, which does
+ * NOT protect a read-check-then-write sequence from a concurrent
+ * transaction — callers that need that protection (payment settlement,
+ * shift/business-day open) should pass `{ isolationLevel: "Serializable" }`
+ * only when not on SQLite, since Prisma throws if you request an
+ * isolation level SQLite doesn't support.
+ */
+export const isSqlite = env.DATABASE_URL.startsWith("file:");

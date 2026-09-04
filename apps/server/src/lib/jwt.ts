@@ -8,15 +8,24 @@ export interface AccessTokenPayload {
   role: Role;
 }
 
+const JWT_ALGORITHM = "HS256" as const;
+
 export function signAccessToken(payload: AccessTokenPayload): string {
   // env.JWT_ACCESS_TTL is a free-form validated string (e.g. "15m"); jsonwebtoken's
   // types want its own narrower template-literal type, so this cast is safe.
-  const options: SignOptions = { expiresIn: env.JWT_ACCESS_TTL as SignOptions["expiresIn"] };
+  const options: SignOptions = {
+    expiresIn: env.JWT_ACCESS_TTL as SignOptions["expiresIn"],
+    algorithm: JWT_ALGORITHM,
+  };
   return jwt.sign(payload, env.JWT_ACCESS_SECRET, options);
 }
 
 export function verifyAccessToken(token: string): AccessTokenPayload {
-  return jwt.verify(token, env.JWT_ACCESS_SECRET) as AccessTokenPayload;
+  // Explicit algorithm allowlist (defense in depth) — without this,
+  // verification relies on jsonwebtoken's library default rather than
+  // pinning what this app actually signs with, which is more fragile
+  // against a future refactor than an explicit list.
+  return jwt.verify(token, env.JWT_ACCESS_SECRET, { algorithms: [JWT_ALGORITHM] }) as AccessTokenPayload;
 }
 
 /**

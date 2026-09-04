@@ -1,5 +1,6 @@
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../lib/prisma.js";
+import { isSqlite } from "../lib/env.js";
 import { AppError } from "../lib/AppError.js";
 import { recordAuditLog } from "./auditService.js";
 import { emitBroadcast } from "../websocket/realtime.js";
@@ -27,7 +28,8 @@ async function nextCounterValue(tx: Prisma.TransactionClient, key: string): Prom
  * same pattern as order/KOT creation.
  */
 export async function recordPayment(input: RecordPaymentInput, cashierId: string, ctx: RequestContext) {
-  const committed = await prisma.$transaction(async (tx) => {
+  const committed = await prisma.$transaction(
+    async (tx) => {
     if (input.idempotencyKey) {
       const existing = await tx.payment.findUnique({ where: { idempotencyKey: input.idempotencyKey } });
       if (existing) {
@@ -101,7 +103,14 @@ export async function recordPayment(input: RecordPaymentInput, cashierId: string
     }
 
     return { paymentId: payment.id, change: change.toString(), isNewlyFullyPaid, replayed: false };
-  });
+    },
+    // Read Committed (Postgres's default) lets two concurrent payments on
+    // the same bill both read a stale balance before either commits,
+    // risking a double-settlement race — Serializable closes that. Skipped
+    // on SQLite, which doesn't support setting an isolation level and
+    // already serializes all writes globally regardless.
+    isSqlite ? undefined : { isolationLevel: "Serializable" }
+  );
 
   const payment = await prisma.payment.findUniqueOrThrow({
     where: { id: committed.paymentId },

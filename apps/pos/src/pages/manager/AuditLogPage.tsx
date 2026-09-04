@@ -19,6 +19,11 @@ export function AuditLogPage() {
       <h1 className="mb-4 text-lg font-semibold text-neutral-800">Audit Log</h1>
 
       {page.isLoading && allItems.length === 0 && <p className="text-neutral-500">Loading audit log...</p>}
+      {page.isError && (
+        <p className="mb-3 rounded-lg bg-red-50 p-4 text-red-700" role="alert">
+          Couldn't load the audit log.
+        </p>
+      )}
 
       <div className="overflow-x-auto rounded-lg border border-soft-sage bg-white">
         <table className="w-full text-sm">

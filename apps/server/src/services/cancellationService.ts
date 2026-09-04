@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { prisma } from "../lib/prisma.js";
 import { AppError } from "../lib/AppError.js";
 import * as cancellationRepository from "../repositories/cancellationRepository.js";
@@ -169,13 +170,25 @@ export async function approve(id: string, managerId: string, ctx: RequestContext
     throw AppError.conflict("This request has already been decided");
   }
 
-  await prisma.$transaction([
-    prisma.cancellationRequest.update({
-      where: { id },
-      data: { status: "APPROVED", approvedById: managerId, decidedAt: new Date() },
-    }),
-    prisma.order.update({ where: { id: request.orderId }, data: { status: "CANCELLED" } }),
-  ]);
+  // Guard against a concurrent approve/reject on the same still-PENDING
+  // request racing this one: the WHERE also requires status: "PENDING", so
+  // if another decision won first this update matches zero rows and Prisma
+  // throws P2025, which we turn into the same conflict error the check
+  // above would have thrown had it run a moment later.
+  try {
+    await prisma.$transaction([
+      prisma.cancellationRequest.update({
+        where: { id, status: "PENDING" },
+        data: { status: "APPROVED", approvedById: managerId, decidedAt: new Date() },
+      }),
+      prisma.order.update({ where: { id: request.orderId }, data: { status: "CANCELLED" } }),
+    ]);
+  } catch (err) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2025") {
+      throw AppError.conflict("This request has already been decided");
+    }
+    throw err;
+  }
 
   const billId = await findOpenBillIdForOrder(request.orderId);
   if (billId) {
@@ -209,14 +222,23 @@ export async function reject(id: string, managerId: string, ctx: RequestContext)
 
   // Restore whatever status the order actually had before the request (it
   // may have been PREPARING or READY, not just SUBMITTED) — a rejected
-  // request must not regress kitchen/cashier progress.
-  await prisma.$transaction([
-    prisma.cancellationRequest.update({
-      where: { id },
-      data: { status: "REJECTED", approvedById: managerId, decidedAt: new Date() },
-    }),
-    prisma.order.update({ where: { id: request.orderId }, data: { status: request.previousStatus } }),
-  ]);
+  // request must not regress kitchen/cashier progress. Same race guard as
+  // approve() above: the WHERE requires status: "PENDING", so a concurrent
+  // decision that already won throws P2025 instead of double-deciding.
+  try {
+    await prisma.$transaction([
+      prisma.cancellationRequest.update({
+        where: { id, status: "PENDING" },
+        data: { status: "REJECTED", approvedById: managerId, decidedAt: new Date() },
+      }),
+      prisma.order.update({ where: { id: request.orderId }, data: { status: request.previousStatus } }),
+    ]);
+  } catch (err) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2025") {
+      throw AppError.conflict("This request has already been decided");
+    }
+    throw err;
+  }
 
   await recordAuditLog({
     userId: managerId,
