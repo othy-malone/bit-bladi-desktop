@@ -14,12 +14,7 @@ import { ApiError } from "../lib/apiClient";
 import { fetchReceiptPdf } from "../lib/receiptPdf";
 import { usePdfPreview } from "../lib/usePdfPreview";
 import { PdfPreviewOverlay } from "../components/PdfPreviewOverlay";
-import {
-  useBillQuery,
-  useOpenBillMutation,
-  usePrintReceiptMutation,
-  useRecordPaymentMutation,
-} from "../lib/queries";
+import { useBillQuery, useOpenBillMutation, useRecordPaymentMutation } from "../lib/queries";
 import { useApplyDiscountMutation } from "../lib/managerQueries";
 
 const METHOD_LABELS: Record<PaymentMethodCode, string> = {
@@ -125,7 +120,6 @@ export function BillPage() {
   const [billId, setBillId] = useState<string | null>(null);
   const bill = useBillQuery(billId);
   const recordPayment = useRecordPaymentMutation();
-  const printReceipt = usePrintReceiptMutation();
   const pdfPreview = usePdfPreview();
 
   const [selectedOptionKey, setSelectedOptionKey] = useState<string>("CASH");
@@ -328,13 +322,6 @@ export function BillPage() {
                           const url = await fetchReceiptPdf(payment.receipt!.id, accessToken);
                           pdfPreview.open(url, "Receipt");
                         }}
-                      >
-                        PDF
-                      </button>
-                      <button
-                        className="underline"
-                        onClick={() => printReceipt.mutate(payment.receipt!.id)}
-                        disabled={printReceipt.isPending}
                       >
                         Print
                       </button>
