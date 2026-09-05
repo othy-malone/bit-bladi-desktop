@@ -401,3 +401,91 @@ describe("Audit log", () => {
     expect(res.body.data.items.some((i: { action: string }) => i.action === "MENU_ITEM_CREATED")).toBe(true);
   });
 });
+
+describe("Table management (owner only)", () => {
+  it("rejects a manager and a waiter adding a table", async () => {
+    const managerRes = await request(app)
+      .post("/api/v1/tables")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ number: "MGR-DENIED-01", capacity: 4 });
+    expect(managerRes.status).toBe(403);
+
+    const waiterRes = await request(app)
+      .post("/api/v1/tables")
+      .set("Authorization", `Bearer ${waiterToken}`)
+      .send({ number: "MGR-DENIED-02", capacity: 4 });
+    expect(waiterRes.status).toBe(403);
+  });
+
+  it("lets an owner add a table, then it's visible on the staff grid", async () => {
+    const res = await request(app)
+      .post("/api/v1/tables")
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .send({ number: "MGR-NEW-01", capacity: 6 });
+    expect(res.status).toBe(201);
+    expect(res.body.data.isActive).toBe(true);
+
+    const grid = await request(app).get("/api/v1/tables").set("Authorization", `Bearer ${waiterToken}`);
+    expect(grid.body.data.some((t: { number: string }) => t.number === "MGR-NEW-01")).toBe(true);
+  });
+
+  it("rejects adding a table number that already exists", async () => {
+    const res = await request(app)
+      .post("/api/v1/tables")
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .send({ number: "MGR-NEW-01", capacity: 2 });
+    expect(res.status).toBe(409);
+  });
+
+  it("lets an owner remove a table, which hides it from the staff grid but keeps it (and its history) reachable directly", async () => {
+    const created = await request(app)
+      .post("/api/v1/tables")
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .send({ number: "MGR-REMOVE-01", capacity: 4 });
+    const tableId = created.body.data.id;
+
+    const removed = await request(app)
+      .patch(`/api/v1/tables/${tableId}`)
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .send({ isActive: false });
+    expect(removed.status).toBe(200);
+    expect(removed.body.data.isActive).toBe(false);
+
+    const grid = await request(app).get("/api/v1/tables").set("Authorization", `Bearer ${waiterToken}`);
+    expect(grid.body.data.some((t: { id: string }) => t.id === tableId)).toBe(false);
+
+    // Still directly reachable by id (a historical order could still reference it).
+    const direct = await request(app).get(`/api/v1/tables/${tableId}`).set("Authorization", `Bearer ${waiterToken}`);
+    expect(direct.status).toBe(200);
+    expect(direct.body.data.isActive).toBe(false);
+
+    const restored = await request(app)
+      .patch(`/api/v1/tables/${tableId}`)
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .send({ isActive: true });
+    expect(restored.body.data.isActive).toBe(true);
+    const gridAfterRestore = await request(app).get("/api/v1/tables").set("Authorization", `Bearer ${waiterToken}`);
+    expect(gridAfterRestore.body.data.some((t: { id: string }) => t.id === tableId)).toBe(true);
+  });
+
+  it("refuses to remove a table that is currently occupied", async () => {
+    // An earlier test in this file already closed the day's business day —
+    // sending an order requires one currently open.
+    await prisma.businessDay.updateMany({ where: { isClosed: false }, data: { isClosed: true, closedAt: new Date() } });
+    const owner = await prisma.user.findUniqueOrThrow({ where: { email: OWNER.email } });
+    await prisma.businessDay.create({ data: { openedById: owner.id } });
+
+    const created = await request(app)
+      .post("/api/v1/tables")
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .send({ number: "MGR-OCCUPIED-01", capacity: 4 });
+    const tableId = created.body.data.id;
+    await sendOrder(tableId);
+
+    const res = await request(app)
+      .patch(`/api/v1/tables/${tableId}`)
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .send({ isActive: false });
+    expect(res.status).toBe(409);
+  });
+});

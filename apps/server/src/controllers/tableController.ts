@@ -10,8 +10,23 @@ export async function listTablesHandler(_req: Request, res: Response) {
   res.json({ data: tables });
 }
 
+export async function listTablesForManagementHandler(_req: Request, res: Response) {
+  const tables = await tableService.listTablesForManagement();
+  res.json({ data: tables });
+}
+
 export async function getTableHandler(req: Request, res: Response) {
   const table = await tableService.getTable(req.params.id!);
+  res.json({ data: table });
+}
+
+export async function createTableHandler(req: Request, res: Response) {
+  const table = await tableService.createTable(req.body, req.user!.id, requestContext(req));
+  res.status(201).json({ data: table });
+}
+
+export async function updateTableHandler(req: Request, res: Response) {
+  const table = await tableService.updateTable(req.params.id!, req.body, req.user!.id, requestContext(req));
   res.json({ data: table });
 }
 

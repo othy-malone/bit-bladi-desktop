@@ -86,6 +86,12 @@ model RestaurantTable {
   number    String         @unique
   capacity  Int
   status    String         @default("AVAILABLE") // AVAILABLE | OCCUPIED | RESERVED | NEEDS_ATTENTION
+  // Owner "removes" a table by deactivating it, never a hard delete — a
+  // table can have historical orders/sessions/bills attached, so deleting
+  // the row would corrupt that financial history. Hidden from the staff
+  // floor grid once false; still visible (and reactivatable) in the
+  // owner's table management screen.
+  isActive  Boolean        @default(true)
   notes     String?
   createdAt DateTime       @default(now())
   updatedAt DateTime       @updatedAt

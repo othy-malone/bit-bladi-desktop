@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { NavLink } from "react-router-dom";
 import { StaffHeader } from "./StaffHeader";
+import { useAuth } from "../lib/AuthContext";
 
 const TABS = [
   { to: "/manager", label: "Dashboard", end: true },
@@ -12,14 +13,21 @@ const TABS = [
   { to: "/manager/printer", label: "Printer" },
   { to: "/manager/shifts", label: "Shifts" },
   { to: "/tables", label: "Tables" },
+  // Adding/removing tables (the floor plan) is owner-only (§ narrower than
+  // the other manager tabs) — hidden from a plain MANAGER; the backend
+  // enforces this too (ROLE_PERMISSIONS.MANAGE_TABLES), this is just UX.
+  { to: "/manager/tables", label: "Manage Tables", ownerOnly: true },
 ];
 
 export function ManagerLayout({ children }: { children: ReactNode }) {
+  const { user } = useAuth();
+  const visibleTabs = TABS.filter((tab) => !tab.ownerOnly || user?.role === "OWNER");
+
   return (
     <div className="min-h-screen bg-warm-white">
       <StaffHeader />
       <nav className="flex gap-1 overflow-x-auto border-b border-soft-sage bg-white px-4">
-        {TABS.map((tab) => (
+        {visibleTabs.map((tab) => (
           <NavLink
             key={tab.to}
             to={tab.to}

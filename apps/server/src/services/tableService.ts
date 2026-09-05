@@ -1,15 +1,22 @@
 import type { Response } from "express";
 import { prisma } from "../lib/prisma.js";
 import { AppError } from "../lib/AppError.js";
+import * as tableRepository from "../repositories/tableRepository.js";
 import { findAllTables, findTableById } from "../repositories/tableRepository.js";
 import { toTableDto } from "./mappers.js";
 import { recordAuditLog } from "./auditService.js";
 import { aggregateSessionLines } from "./receiptLines.js";
 import { streamPreBillPdf } from "../printing/PreBillPdf.js";
 import type { RequestContext } from "./authService.js";
+import type { CreateTableInput, UpdateTableInput } from "@bit-bladi/validation";
 
 export async function listTables() {
   const tables = await findAllTables();
+  return tables.map(toTableDto);
+}
+
+export async function listTablesForManagement() {
+  const tables = await tableRepository.findAllTablesForManagement();
   return tables.map(toTableDto);
 }
 
@@ -19,6 +26,60 @@ export async function getTable(id: string) {
     throw AppError.notFound("Table not found");
   }
   return toTableDto(table);
+}
+
+export async function createTable(input: CreateTableInput, actorId: string, ctx: RequestContext) {
+  const existing = await tableRepository.findTableByNumber(input.number);
+  if (existing) {
+    throw AppError.conflict(`Table ${input.number} already exists`);
+  }
+
+  const table = await tableRepository.createTable(input);
+
+  await recordAuditLog({
+    userId: actorId,
+    action: "TABLE_CREATED",
+    entityType: "RestaurantTable",
+    entityId: table.id,
+    newValue: input,
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
+
+  return toTableDto(table);
+}
+
+/**
+ * "Removing" a table is always a deactivation (isActive: false), never a
+ * delete — a table can have real order/session/bill history attached, and
+ * hard-deleting it would corrupt that (§ financial records are never
+ * simply deleted). A currently-occupied table can't be removed, so an
+ * active session/order is never silently orphaned.
+ */
+export async function updateTable(id: string, input: UpdateTableInput, actorId: string, ctx: RequestContext) {
+  const existing = await findTableById(id);
+  if (!existing) {
+    throw AppError.notFound("Table not found");
+  }
+  if (input.isActive === false && existing.status === "OCCUPIED") {
+    throw AppError.conflict("Cannot remove a table that is currently occupied");
+  }
+
+  const updated = await tableRepository.updateTable(id, input);
+
+  await recordAuditLog({
+    userId: actorId,
+    action:
+      input.isActive === false ? "TABLE_REMOVED" : input.isActive === true ? "TABLE_RESTORED" : "TABLE_UPDATED",
+    entityType: "RestaurantTable",
+    entityId: id,
+    oldValue: { capacity: existing.capacity, notes: existing.notes, isActive: existing.isActive },
+    newValue: input,
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
+
+  return toTableDto(updated);
 }
 
 /**

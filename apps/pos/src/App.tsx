@@ -42,6 +42,9 @@ const SalesTodayPage = lazy(() =>
 const ManagerShiftsPage = lazy(() =>
   import("./pages/manager/ShiftsPage").then((m) => ({ default: m.ShiftsPage }))
 );
+const TableManagementPage = lazy(() =>
+  import("./pages/manager/TableManagementPage").then((m) => ({ default: m.TableManagementPage }))
+);
 
 function RouteLoading() {
   return <div className="flex min-h-screen items-center justify-center bg-warm-white text-neutral-500">Loading...</div>;
@@ -154,6 +157,14 @@ export function App() {
             element={
               <Protected>
                 <ManagerShiftsPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/manager/tables"
+            element={
+              <Protected>
+                <TableManagementPage />
               </Protected>
             }
           />

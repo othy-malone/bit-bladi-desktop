@@ -104,6 +104,10 @@ export const ROLE_PERMISSIONS = {
   // Force-closing a shift that isn't balanced, or that still has pending
   // bills, is manager/owner-only and always requires a reason (§ security rule).
   OVERRIDE_SHIFT: ["OWNER", "MANAGER"],
+  // Owner-only, deliberately narrower than the other MANAGE_* permissions
+  // (which are OWNER+MANAGER) — adding/removing tables changes the
+  // restaurant's floor plan, not day-to-day operations.
+  MANAGE_TABLES: ["OWNER"],
 } as const satisfies Record<string, readonly Role[]>;
 
 export type Permission = keyof typeof ROLE_PERMISSIONS;

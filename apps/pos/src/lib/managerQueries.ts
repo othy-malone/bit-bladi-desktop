@@ -16,17 +16,20 @@ import type {
   ShiftBalanceDto,
   ShiftDto,
   StaffReportRow,
+  TableDto,
 } from "@bit-bladi/types";
 import type {
   ApplyDiscountInput,
   CreateCategoryInput,
   CreateMenuItemInput,
   CreatePrinterInput,
+  CreateTableInput,
   CreateUserInput,
   OverrideCloseShiftInput,
   RequestCancellationInput,
   UpdateMenuItemInput,
   UpdatePrinterInput,
+  UpdateTableInput,
   UpdateUserInput,
 } from "@bit-bladi/validation";
 import { apiRequest, type RequestOptions } from "./apiClient";
@@ -263,6 +266,36 @@ export function useUpdatePrinterMutation() {
     mutationFn: ({ id, input }: { id: string; input: UpdatePrinterInput }) =>
       request<PrinterDto>(`/printers/${id}`, { method: "PATCH", body: input }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["printers"] }),
+  });
+}
+
+// ── Table management (owner only — adding/removing tables) ──────────
+
+export function useTablesForManagementQuery() {
+  const request = useAuthedRequest();
+  return useQuery({ queryKey: ["tables", "manage"], queryFn: () => request<TableDto[]>("/tables/manage") });
+}
+
+export function useCreateTableMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: CreateTableInput) => request<TableDto>("/tables", { method: "POST", body: input }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["tables"] });
+    },
+  });
+}
+
+export function useUpdateTableMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, input }: { id: string; input: UpdateTableInput }) =>
+      request<TableDto>(`/tables/${id}`, { method: "PATCH", body: input }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["tables"] });
+    },
   });
 }
 

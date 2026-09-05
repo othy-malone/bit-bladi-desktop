@@ -114,6 +114,7 @@ export function toTableDto(table: TableWithRelations): TableDto {
     number: table.number,
     capacity: table.capacity,
     status: table.status as TableStatus,
+    isActive: table.isActive,
     notes: table.notes,
     activeSession: activeSession
       ? {

@@ -7,3 +7,4 @@ export * from "./cancellation.js";
 export * from "./discount.js";
 export * from "./printer.js";
 export * from "./shift.js";
+export * from "./table.js";

@@ -89,6 +89,7 @@ export interface TableDto {
   number: string;
   capacity: number;
   status: TableStatus;
+  isActive: boolean;
   notes: string | null;
   activeSession: {
     id: string;
