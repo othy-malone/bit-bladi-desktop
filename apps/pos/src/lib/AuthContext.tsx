@@ -100,6 +100,50 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [clearSession]);
 
+  // This is a shared terminal — closing the app must end the session, the
+  // same as an explicit Log out (see StaffHeader), not just hide the
+  // window. Without this, the stored refresh token survives a close and
+  // silently logs whoever opens the app back in next as the previous
+  // person — no PIN required. Tauri-only: isTauri() keeps the plain
+  // browser dev workflow (npm run dev in a regular tab) unaffected, where
+  // a closed tab persisting login is normal, expected web behavior.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+
+    import("@tauri-apps/api/core").then(({ isTauri }) => {
+      if (cancelled || !isTauri()) return;
+      return import("@tauri-apps/api/window");
+    }).then((mod) => {
+      if (cancelled || !mod) return;
+      mod.getCurrentWindow()
+        // No event.preventDefault() — the window closes immediately right
+        // after this returns; it never waits on the revoke request below.
+        .onCloseRequested(() => {
+          const storedRefreshToken = localStorage.getItem(REFRESH_TOKEN_KEY);
+          localStorage.removeItem(REFRESH_TOKEN_KEY);
+          if (storedRefreshToken) {
+            // Best-effort — keepalive so the revoke isn't aborted mid-flight
+            // by the window actually closing right after this fires.
+            apiRequest("/auth/logout", {
+              method: "POST",
+              body: { refreshToken: storedRefreshToken },
+              keepalive: true,
+            }).catch(() => undefined);
+          }
+        })
+        .then((fn) => {
+          if (cancelled) fn();
+          else unlisten = fn;
+        });
+    });
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
   return (
     <AuthContext.Provider value={{ user, accessToken, isLoading, login, logout, refreshUser }}>
       {children}
