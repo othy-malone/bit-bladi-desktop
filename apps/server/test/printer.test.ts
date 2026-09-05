@@ -169,11 +169,15 @@ describe("Additional items on an already-sent table", () => {
 });
 
 describe("GET /api/v1/orders/search", () => {
-  it("rejects a waiter (search is for whoever can settle payment)", async () => {
+  it("lets a waiter search too (a waiter can now settle payment directly, same as a cashier)", async () => {
+    const tableId = await createTable("PRINTER-SEARCH-WAITER-01");
+    const created = await sendOrder(tableId, 1);
+
     const res = await request(app)
-      .get("/api/v1/orders/search?orderNumber=1")
+      .get(`/api/v1/orders/search?orderNumber=${created.order.orderNumber}`)
       .set("Authorization", `Bearer ${waiterToken}`);
-    expect(res.status).toBe(403);
+    expect(res.status).toBe(200);
+    expect(res.body.data.tableId).toBe(tableId);
   });
 
   it("404s for an order number that doesn't exist", async () => {

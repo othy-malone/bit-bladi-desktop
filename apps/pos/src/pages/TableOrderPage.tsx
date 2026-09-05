@@ -272,9 +272,20 @@ export function TableOrderPage() {
               ))}
 
               {table.data.activeSession?.billPrintedAt ? (
-                <p className="text-xs text-neutral-500">
-                  Bill printed by {table.data.activeSession.billPrintedByName}
-                </p>
+                <div className="flex items-center justify-between">
+                  <p className="text-xs text-neutral-500">
+                    Bill printed by {table.data.activeSession.billPrintedByName}
+                  </p>
+                  {/* ROLE_PERMISSIONS.SETTLE_PAYMENT now includes WAITER — the
+                      customer can pay whoever's at the table, not only a
+                      cashier, once the bill's been printed for them. */}
+                  <button
+                    className="text-sm font-medium text-sage-green underline"
+                    onClick={() => navigate(`/bills/${id}`)}
+                  >
+                    Settle Bill →
+                  </button>
+                </div>
               ) : (
                 <PrintBillControl tableId={id!} />
               )}

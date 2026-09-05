@@ -126,13 +126,25 @@ afterAll(async () => {
 });
 
 describe("POST /api/v1/bills", () => {
-  it("rejects a waiter (billing is cashier/manager/owner only)", async () => {
+  it("lets a waiter open a bill and settle payment directly (a customer can pay whoever's at the table, not only a cashier)", async () => {
     const tableId = await createTable("BILL-RBAC");
-    const res = await request(app)
+    await sendOrder(tableId, 1);
+
+    const openRes = await request(app)
       .post("/api/v1/bills")
       .set("Authorization", `Bearer ${waiterToken}`)
       .send({ tableId });
-    expect(res.status).toBe(403);
+    expect(openRes.status).toBe(201);
+    const bill = openRes.body.data.bill;
+
+    await printBill(tableId);
+
+    const paymentRes = await request(app)
+      .post("/api/v1/payments")
+      .set("Authorization", `Bearer ${waiterToken}`)
+      .send({ billId: bill.id, amount: 500, methodCode: "CASH", idempotencyKey: `waiter-settle-${tableId}` });
+    expect(paymentRes.status).toBe(201);
+    expect(paymentRes.body.data.bill.status).toBe("PAID");
   });
 
   it("rejects a table with no open orders", async () => {

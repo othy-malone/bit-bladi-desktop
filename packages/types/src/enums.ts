@@ -73,7 +73,13 @@ export const ROLE_PERMISSIONS = {
   // Retrying a failed KOT print is done by whoever can create orders — there
   // is no kitchen screen/account to do it instead (§7, §9).
   RETRY_KOT_PRINT: ["OWNER", "MANAGER", "WAITER"],
-  SETTLE_PAYMENT: ["OWNER", "MANAGER", "CASHIER"],
+  // A waiter can also collect and record payment table-side, not only a
+  // cashier (product decision) — note this has a real accounting
+  // consequence: shiftService scopes a cashier's shift totals/expected-cash
+  // by Payment.cashierId, so a payment recorded by a WAITER (cashierId =
+  // that waiter's id) never counts toward any cashier's shift balance —
+  // only toward the day/business-day totals, which aren't shift-scoped.
+  SETTLE_PAYMENT: ["OWNER", "MANAGER", "CASHIER", "WAITER"],
   // Cancellation is manager-side only (product decision, 2026-09-03) —
   // waiters/cashiers can no longer request one; a manager cancels directly.
   REQUEST_CANCELLATION: ["OWNER", "MANAGER"],
