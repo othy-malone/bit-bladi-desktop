@@ -27,7 +27,7 @@ export function streamPreBillPdf(res: Response, input: PreBillPdfInput) {
 
   drawLogo(doc);
   doc.fontSize(14).text("BIT BLADI", { align: "center" });
-  doc.fontSize(8).text("South Sudanese Restaurant", { align: "center" });
+  doc.fontSize(8).text("S. Sudanese Restaurant", { align: "center" });
   doc.text(`Tel: ${RESTAURANT_PHONE}`, { align: "center" });
   doc.fontSize(10).text("BILL", { align: "center" });
   doc.moveDown();

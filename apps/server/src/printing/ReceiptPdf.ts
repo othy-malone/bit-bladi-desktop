@@ -35,7 +35,7 @@ export function streamReceiptPdf(res: Response, input: ReceiptPdfInput) {
   // font produces garbled glyphs, so the Arabic name is left to the plain-
   // text ticket log (PrinterService.ts) where no font rendering is involved.
   doc.fontSize(14).text("BIT BLADI", { align: "center" });
-  doc.fontSize(8).text("South Sudanese Restaurant", { align: "center" });
+  doc.fontSize(8).text("S. Sudanese Restaurant", { align: "center" });
   doc.text(`Tel: ${RESTAURANT_PHONE}`, { align: "center" });
   doc.moveDown();
 

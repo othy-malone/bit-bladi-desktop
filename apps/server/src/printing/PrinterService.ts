@@ -83,7 +83,7 @@ function formatReceiptTicket(input: ReceiptTicketInput): string {
   return [
     "BIT BLADI",
     "بت بلدي",
-    "South Sudanese Restaurant",
+    "S. Sudanese Restaurant",
     "Tel: 0798022831",
     "",
     `Table: ${input.tableNumber}`,
