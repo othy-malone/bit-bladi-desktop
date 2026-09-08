@@ -115,7 +115,7 @@ export async function recordPayment(input: RecordPaymentInput, cashierId: string
 
   const payment = await prisma.payment.findUniqueOrThrow({
     where: { id: committed.paymentId },
-    include: { method: true, cashier: true, receipt: true },
+    include: { method: true, cashier: true, receipt: true, voidedBy: true },
   });
   const bill = await billRepository.findBillById(payment.billId);
 
@@ -172,7 +172,7 @@ export async function recordPayment(input: RecordPaymentInput, cashierId: string
 
   const finalPayment = await prisma.payment.findUniqueOrThrow({
     where: { id: committed.paymentId },
-    include: { method: true, cashier: true, receipt: true },
+    include: { method: true, cashier: true, receipt: true, voidedBy: true },
   });
   const finalBill = await billRepository.findBillById(payment.billId);
   const table = await findTableById(finalBill!.tableSession.table.id);
@@ -192,4 +192,112 @@ export async function recordPayment(input: RecordPaymentInput, cashierId: string
     table: tableDto,
     change: committed.change,
   };
+}
+
+/**
+ * Reverses a mistakenly-recorded payment (wrong amount/method entered,
+ * duplicate, etc.) — Manager/Owner only (§ VOID_PAYMENT). Never deletes the
+ * row (same audit-trail rule as Expense/CashWithdrawal void); the receipt
+ * stays as an accurate record of what was actually printed at the time.
+ *
+ * The tricky part is reversing exactly what recordPayment did if this
+ * payment (alone or combined with others) had fully settled the bill: the
+ * bill goes back to OPEN, its orders back off PAID/PARTIALLY_PAID, and —
+ * only if the bill had actually been closed out — the table reopens
+ * (OCCUPIED) and the session's closedAt is cleared, so a corrected payment
+ * can be recorded and the normal settlement flow closes it out again on
+ * its own. This works regardless of *which* payment among several is
+ * voided, or whether it was the specific one that tipped the bill into
+ * PAID — the balance is always recomputed from every non-voided payment,
+ * not from "was this the completing one".
+ */
+export async function voidPayment(paymentId: string, reason: string, actor: { id: string }, ctx: RequestContext) {
+  const result = await withSerializableRetry(() =>
+    prisma.$transaction(
+      async (tx) => {
+        const payment = await tx.payment.findUnique({
+          where: { id: paymentId },
+          include: {
+            bill: { include: { payments: true, orders: true, tableSession: { include: { table: true } } } },
+          },
+        });
+        if (!payment) {
+          throw AppError.notFound("Payment not found");
+        }
+        if (payment.voidedAt) {
+          throw AppError.conflict("This payment is already voided");
+        }
+        const bill = payment.bill;
+        if (bill.status === "VOIDED") {
+          throw AppError.conflict("This bill was voided — there's no settlement to reverse a payment against");
+        }
+
+        const voided = await tx.payment.update({
+          where: { id: paymentId },
+          data: { voidedAt: new Date(), voidedById: actor.id, voidReason: reason },
+        });
+
+        const remainingPaid = bill.payments
+          .filter((p) => p.id !== paymentId && !p.voidedAt)
+          .reduce((sum, p) => sum + Number(p.amount), 0);
+        const balance = Number(bill.total) - remainingPaid;
+        const orderIds = bill.orders.map((bo) => bo.orderId);
+        const wasFullyPaid = bill.status === "PAID";
+        const stillFullyPaid = balance <= 0;
+
+        if (wasFullyPaid && !stillFullyPaid) {
+          await tx.bill.update({ where: { id: bill.id }, data: { status: "OPEN" } });
+          await tx.order.updateMany({
+            where: { id: { in: orderIds } },
+            data: { status: remainingPaid > 0 ? "PARTIALLY_PAID" : "SERVED" },
+          });
+          await tx.tableSession.update({ where: { id: bill.tableSessionId }, data: { closedAt: null } });
+          await tx.restaurantTable.update({
+            where: { id: bill.tableSession.table.id },
+            data: { status: "OCCUPIED" },
+          });
+        } else if (!wasFullyPaid) {
+          // Was already OPEN (a partial payment being corrected) — orders
+          // never left PARTIALLY_PAID/SERVED, only the paid-so-far figure
+          // changes, which every reader already derives from non-voided
+          // payments rather than a stored total.
+          await tx.order.updateMany({
+            where: { id: { in: orderIds } },
+            data: { status: remainingPaid > 0 ? "PARTIALLY_PAID" : "SERVED" },
+          });
+        }
+
+        return { voidedPaymentId: voided.id, reopened: wasFullyPaid && !stillFullyPaid };
+      },
+      isSqlite ? undefined : { isolationLevel: "Serializable" }
+    )
+  );
+
+  const finalPayment = await prisma.payment.findUniqueOrThrow({
+    where: { id: result.voidedPaymentId },
+    include: { method: true, cashier: true, receipt: true, voidedBy: true },
+  });
+  const finalBill = await billRepository.findBillById(finalPayment.billId);
+  const table = await findTableById(finalBill!.tableSession.table.id);
+
+  await recordAuditLog({
+    userId: actor.id,
+    action: "PAYMENT_VOIDED",
+    entityType: "Payment",
+    entityId: finalPayment.id,
+    oldValue: { amount: finalPayment.amount.toString(), methodCode: finalPayment.method.code },
+    newValue: { reason },
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
+
+  const billDto = toBillDto(finalBill!);
+  const tableDto = toTableDto(table!);
+
+  emitBroadcast("payment.voided", billDto);
+  if (result.reopened) {
+    emitBroadcast("table.updated", tableDto);
+  }
+
+  return { payment: toPaymentDto(finalPayment), bill: billDto, table: tableDto };
 }

@@ -603,6 +603,100 @@ describe("Bill reprint permission (§ product decision 2026-09-08: manager/owner
   });
 });
 
+describe("POST /api/v1/payments/:id/void", () => {
+  it("rejects a cashier or waiter voiding a payment — manager/owner only", async () => {
+    const tableId = await createTable("VOID-PAYMENT-RBAC-01");
+    await sendOrder(tableId, 1);
+    await printBill(tableId);
+    const bill = (await openBill(tableId)).body.data.bill;
+    const payment = (await pay(bill.id, Number(bill.total))).body.data.payment;
+
+    const cashierAttempt = await request(app)
+      .post(`/api/v1/payments/${payment.id}/void`)
+      .set("Authorization", `Bearer ${cashierToken}`)
+      .send({ reason: "Wrong amount entered" });
+    expect(cashierAttempt.status).toBe(403);
+
+    const waiterAttempt = await request(app)
+      .post(`/api/v1/payments/${payment.id}/void`)
+      .set("Authorization", `Bearer ${waiterToken}`)
+      .send({ reason: "Wrong amount entered" });
+    expect(waiterAttempt.status).toBe(403);
+  });
+
+  it("reverses a payment that had fully settled the bill — reopens the table and lets a corrected payment complete it", async () => {
+    const tableId = await createTable("VOID-PAYMENT-FULL-01");
+    await sendOrder(tableId, 1);
+    await printBill(tableId);
+    const bill = (await openBill(tableId)).body.data.bill;
+    const payment = (await pay(bill.id, Number(bill.total))).body.data.payment;
+
+    const settledTable = await request(app).get(`/api/v1/tables/${tableId}`).set("Authorization", `Bearer ${waiterToken}`);
+    expect(settledTable.body.data.status).toBe("AVAILABLE");
+
+    const voidRes = await request(app)
+      .post(`/api/v1/payments/${payment.id}/void`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ reason: "Cashier entered the wrong amount" });
+    expect(voidRes.status).toBe(200);
+    expect(voidRes.body.data.payment.voidedAt).not.toBeNull();
+    expect(voidRes.body.data.payment.voidReason).toBe("Cashier entered the wrong amount");
+    expect(voidRes.body.data.bill.status).toBe("OPEN");
+    expect(voidRes.body.data.table.status).toBe("OCCUPIED");
+
+    // The bill is genuinely unsettled again — a fresh payment must be able to complete it.
+    const reopenedTable = await request(app).get(`/api/v1/tables/${tableId}`).set("Authorization", `Bearer ${waiterToken}`);
+    expect(reopenedTable.body.data.status).toBe("OCCUPIED");
+    expect(reopenedTable.body.data.activeSession).not.toBeNull();
+
+    const correctedPayment = await pay(bill.id, Number(bill.total), "CASH", `void-correction-${bill.id}`);
+    expect(correctedPayment.status).toBe(201);
+
+    const finalTable = await request(app).get(`/api/v1/tables/${tableId}`).set("Authorization", `Bearer ${waiterToken}`);
+    expect(finalTable.body.data.status).toBe("AVAILABLE");
+  });
+
+  it("rejects voiding a payment that's already voided", async () => {
+    const tableId = await createTable("VOID-PAYMENT-DOUBLE-01");
+    await sendOrder(tableId, 1);
+    await printBill(tableId);
+    const bill = (await openBill(tableId)).body.data.bill;
+    const payment = (await pay(bill.id, Number(bill.total))).body.data.payment;
+
+    const firstVoid = await request(app)
+      .post(`/api/v1/payments/${payment.id}/void`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ reason: "First void" });
+    expect(firstVoid.status).toBe(200);
+
+    const secondVoid = await request(app)
+      .post(`/api/v1/payments/${payment.id}/void`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ reason: "Trying again" });
+    expect(secondVoid.status).toBe(409);
+  });
+
+  it("voiding one partial payment leaves the bill OPEN and the table untouched (it was never closed)", async () => {
+    const tableId = await createTable("VOID-PAYMENT-PARTIAL-01");
+    await sendOrder(tableId, 2);
+    await printBill(tableId);
+    const bill = (await openBill(tableId)).body.data.bill;
+    const total = Number(bill.total);
+    const partialPayment = (await pay(bill.id, Math.floor(total / 2))).body.data.payment;
+
+    const midTable = await request(app).get(`/api/v1/tables/${tableId}`).set("Authorization", `Bearer ${waiterToken}`);
+    expect(midTable.body.data.status).toBe("OCCUPIED");
+
+    const voidRes = await request(app)
+      .post(`/api/v1/payments/${partialPayment.id}/void`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ reason: "Wrong payment method selected" });
+    expect(voidRes.status).toBe(200);
+    expect(voidRes.body.data.bill.status).toBe("OPEN");
+    expect(voidRes.body.data.table.status).toBe("OCCUPIED");
+  });
+});
+
 describe("GET /api/v1/reports/daily — cashier can see today's sales", () => {
   it("lets a cashier view the daily summary, but not a waiter", async () => {
     const cashierRes = await request(app)

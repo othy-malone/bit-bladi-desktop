@@ -9,6 +9,8 @@ import type {
   Discount,
   Expense,
   ExpenseCategory,
+  InventoryItem,
+  InventoryTransaction,
   KitchenOrder,
   KitchenOrderItem,
   MenuItem,
@@ -35,6 +37,9 @@ import type {
   ExpenseCategoryDto,
   ExpenseDto,
   ExpensePaymentMethod,
+  InventoryItemDto,
+  InventoryTransactionDto,
+  InventoryTxType,
   KitchenOrderDto,
   KitchenStatus,
   MenuItemDto,
@@ -246,6 +251,35 @@ export function toCashWithdrawalDto(
   };
 }
 
+export function toInventoryItemDto(item: InventoryItem): InventoryItemDto {
+  return {
+    id: item.id,
+    name: item.name,
+    unit: item.unit,
+    quantityOnHand: item.quantityOnHand.toString(),
+    lowStockThreshold: item.lowStockThreshold.toString(),
+    isLowStock: Number(item.quantityOnHand) <= Number(item.lowStockThreshold),
+    isActive: item.isActive,
+    createdAt: item.createdAt.toISOString(),
+    updatedAt: item.updatedAt.toISOString(),
+  };
+}
+
+export function toInventoryTransactionDto(
+  tx: InventoryTransaction & { inventoryItem: InventoryItem; user: User }
+): InventoryTransactionDto {
+  return {
+    id: tx.id,
+    inventoryItemId: tx.inventoryItemId,
+    inventoryItemName: tx.inventoryItem.name,
+    type: tx.type as InventoryTxType,
+    quantity: tx.quantity.toString(),
+    note: tx.note,
+    recordedByName: tx.user.name,
+    createdAt: tx.createdAt.toISOString(),
+  };
+}
+
 export function toDiscountDto(discount: Discount & { appliedBy: User }): DiscountDto {
   return {
     id: discount.id,
@@ -269,7 +303,12 @@ export function toReceiptDto(receipt: Receipt): ReceiptDto {
   };
 }
 
-type PaymentWithRelations = Payment & { method: PaymentMethod; cashier: User; receipt: Receipt | null };
+type PaymentWithRelations = Payment & {
+  method: PaymentMethod;
+  cashier: User;
+  receipt: Receipt | null;
+  voidedBy: User | null;
+};
 
 export function toPaymentDto(payment: PaymentWithRelations): PaymentDto {
   return {
@@ -282,6 +321,9 @@ export function toPaymentDto(payment: PaymentWithRelations): PaymentDto {
     cashierName: payment.cashier.name,
     createdAt: payment.createdAt.toISOString(),
     receipt: payment.receipt ? toReceiptDto(payment.receipt) : null,
+    voidedAt: payment.voidedAt ? payment.voidedAt.toISOString() : null,
+    voidedByName: payment.voidedBy?.name ?? null,
+    voidReason: payment.voidReason,
   };
 }
 
