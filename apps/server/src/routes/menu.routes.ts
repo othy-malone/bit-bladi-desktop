@@ -1,4 +1,4 @@
-import { Router } from "express";
+import { Router, raw } from "express";
 import { createCategorySchema, createMenuItemSchema, updateMenuItemSchema } from "@bit-bladi/validation";
 import { ROLE_PERMISSIONS } from "@bit-bladi/types";
 import { asyncHandler } from "../lib/asyncHandler.js";
@@ -34,5 +34,21 @@ router.patch(
   validateBody(updateMenuItemSchema),
   asyncHandler(menuController.updateMenuItemHandler)
 );
+
+// Raw image bytes, not JSON — scoped to just this route so the app-wide
+// express.json() parser (which ignores non-JSON content types anyway) never
+// has to reason about a 5 MB binary body. 5 MB comfortably covers a phone
+// photo of a dish without inviting an accidentally-huge upload.
+router.post(
+  "/items/:id/image",
+  requireAuth,
+  canManageMenu,
+  raw({ type: () => true, limit: "5mb" }),
+  asyncHandler(menuController.uploadMenuItemImageHandler)
+);
+// Authenticated like every other binary response this app serves (PDFs) —
+// same security model throughout, not a special case for images.
+router.get("/items/:id/image", requireAuth, asyncHandler(menuController.getMenuItemImageHandler));
+router.delete("/items/:id/image", requireAuth, canManageMenu, asyncHandler(menuController.deleteMenuItemImageHandler));
 
 export default router;
