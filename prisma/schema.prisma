@@ -52,6 +52,10 @@ model User {
   inventoryTransactions  InventoryTransaction[]
   auditLogs              AuditLog[]
   refreshTokens          RefreshToken[]
+  expensesRecorded       Expense[]              @relation("ExpenseRecordedBy")
+  expensesVoided         Expense[]              @relation("ExpenseVoidedBy")
+  withdrawalsRecorded    CashWithdrawal[]       @relation("WithdrawalRecordedBy")
+  withdrawalsVoided      CashWithdrawal[]       @relation("WithdrawalVoidedBy")
 
   @@index([role])
 }
@@ -187,6 +191,13 @@ model Order {
   notes         String?
   createdAt     DateTime    @default(now())
   updatedAt     DateTime    @updatedAt
+  // Mirrors Payment.idempotencyKey (§ Order idempotency, 2026-09-07): protects
+  // "Send Order" against a double-click, a flaky-connection retry, or the
+  // client replaying the same request — replaying the same key returns the
+  // original order instead of creating a second one. Optional so a request
+  // without one (older client, or a caller that doesn't need it) still works,
+  // just without the protection.
+  idempotencyKey String? @unique
 
   items                OrderItem[]
   kitchenOrder         KitchenOrder?
@@ -235,10 +246,17 @@ model KitchenOrder {
   id            String    @id @default(uuid())
   orderId       String    @unique
   order         Order     @relation(fields: [orderId], references: [id])
-  status        String    @default("NEW") // NEW | PREPARING | READY
-  printedAt     DateTime?
-  printFailedAt DateTime?
-  createdAt     DateTime  @default(now())
+  status         String    @default("NEW") // NEW | PREPARING | READY
+  printedAt      DateTime?
+  printFailedAt  DateTime?
+  // The actual reason the last print attempt failed (e.g. "connection
+  // refused", "timeout", "No printer is configured for KOT") -- see
+  // PrinterService's `reason` field. Previously computed and logged
+  // server-side but discarded before reaching the client, so every KOT
+  // failure looked identical ("KOT PRINT FAILED") regardless of cause.
+  // Null once printedAt is set (cleared on success, see updatePrintStatus).
+  printFailReason String?
+  createdAt      DateTime  @default(now())
 
   items KitchenOrderItem[]
 }
@@ -382,10 +400,88 @@ model BusinessDay {
   cardTotal  Decimal?
   grandTotal Decimal?
 
-  orders        Order[]
-  cashierShifts CashierShift[]
+  // Cash reconciliation (§ Manager Dashboard cash management) — a separate,
+  // restaurant-wide float declared when the day opens, independent of any
+  // individual CashierShift's own openingCash (a cashier's till float).
+  // expectedCash/actualCashCounted/cashDifference are frozen at close time
+  // (see businessDayService.close) so the historical report never silently
+  // changes if expenses are corrected afterward.
+  openingCash       Decimal   @default(0)
+  expectedCash      Decimal?
+  actualCashCounted Decimal?
+  cashDifference    Decimal?
+
+  orders          Order[]
+  cashierShifts   CashierShift[]
+  expenses        Expense[]
+  cashWithdrawals CashWithdrawal[]
 
   @@index([isClosed])
+}
+
+// ── Expenses & Cash Withdrawals ──────────────────────────────────────
+// Manager-recorded money movements out of the business, separate from the
+// waiter/cashier sales flow. Never hard-deleted — voidedAt/voidedById/
+// voidReason preserve a permanent record even once something is corrected
+// (§ audit rule: no financial record disappears without a trail).
+
+model ExpenseCategory {
+  id        String    @id @default(uuid())
+  name      String    @unique
+  isDefault Boolean   @default(false)
+  isActive  Boolean   @default(true)
+  createdAt DateTime  @default(now())
+  expenses  Expense[]
+}
+
+model Expense {
+  id            String           @id @default(uuid())
+  amount        Decimal
+  categoryId    String
+  category      ExpenseCategory  @relation(fields: [categoryId], references: [id])
+  description   String
+  paymentMethod String           // CASH | MPESA | CARD | OTHER
+  note          String?
+  // Auto-attached to whichever business day is open at the moment the
+  // expense is recorded (null if none is open) — see expenseService.create.
+  businessDayId String?
+  businessDay   BusinessDay?     @relation(fields: [businessDayId], references: [id])
+  recordedById  String
+  recordedBy    User             @relation("ExpenseRecordedBy", fields: [recordedById], references: [id])
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+  voidedAt      DateTime?
+  voidedById    String?
+  voidedBy      User?            @relation("ExpenseVoidedBy", fields: [voidedById], references: [id])
+  voidReason    String?
+
+  @@index([businessDayId])
+  @@index([createdAt])
+  @@index([categoryId])
+}
+
+model CashWithdrawal {
+  id            String       @id @default(uuid())
+  amount        Decimal
+  // Which of the business's 3 payment balances this was taken from — CASH |
+  // MPESA | CARD (product decision 2026-09-07, § Payment Balances). Defaults
+  // existing pre-this-feature rows to CASH, since cash was the only thing a
+  // withdrawal could ever have been before this field existed.
+  paymentMethod String       @default("CASH")
+  reason        String
+  note          String?
+  businessDayId String?
+  businessDay   BusinessDay? @relation(fields: [businessDayId], references: [id])
+  recordedById  String
+  recordedBy    User         @relation("WithdrawalRecordedBy", fields: [recordedById], references: [id])
+  createdAt     DateTime     @default(now())
+  voidedAt      DateTime?
+  voidedById    String?
+  voidedBy      User?        @relation("WithdrawalVoidedBy", fields: [voidedById], references: [id])
+  voidReason    String?
+
+  @@index([businessDayId])
+  @@index([createdAt])
 }
 
 // ── Cashier Shifts ───────────────────────────────────────────────────
@@ -470,10 +566,19 @@ model Printer {
   id        String   @id @default(uuid())
   name      String
   type      String   // KOT | RECEIPT | ALL
-  ip        String
-  port      Int      @default(9100)
-  isEnabled Boolean  @default(true)
-  createdAt DateTime @default(now())
+  // NETWORK (default, backward compatible) talks raw ESC/POS over TCP to
+  // ip:port — real Wi-Fi/Ethernet thermal printers. WINDOWS instead hands
+  // the bytes to the Windows print spooler for whatever printer is
+  // installed as windowsPrinterName (see printing/windowsPrintClient.ts) —
+  // the only way to reach a USB (or LPT/shared) printer, which has no IP
+  // address at all (product decision 2026-09-07, after a real USB Xprinter
+  // XP-80 turned out to be exactly this case).
+  connectionType     String   @default("NETWORK")
+  ip                 String?
+  port               Int      @default(9100)
+  windowsPrinterName String?
+  isEnabled          Boolean  @default(true)
+  createdAt          DateTime @default(now())
 }
 
 // ── Sequential numbering ─────────────────────────────────────────────
