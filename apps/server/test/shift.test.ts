@@ -155,7 +155,20 @@ beforeAll(async () => {
     cashierTokens[cashier.email] = token;
     cashierIds[cashier.email] = user.id;
   });
-}, 30_000);
+// 30s was already tight (this file's own comment above calls it "consistently
+// the slowest beforeAll in the suite") and assumed vitest's recently-changed-
+// file-first ordering usually runs this file near the start of the run,
+// before many other files' fixtures accumulate in the shared, never-reset-
+// between-files test.db — every login here is an O(n) bcrypt-compare scan
+// over *all* active users (findUserByPin has no index to look up by), so
+// the cost grows with however many other files happened to run first. A
+// change to any other test file's mtime can reorder this file later in the
+// run and push it past 30s on a loaded machine — confirmed directly this
+// session (a totally unrelated edit to two other test files' PIN constants
+// was enough to trigger this timeout, which then cascaded into vitest
+// skipping several files after it: orders/printer/kitchen). 90s gives real
+// headroom regardless of where in the run order this file lands.
+}, 90_000);
 
 afterAll(async () => {
   // Leftover printer rows here point at a now-closed local test listener —

@@ -7,9 +7,18 @@ import { prisma } from "../src/lib/prisma.js";
 
 const app = createApp();
 
-const WAITER = { email: "printer-waiter@bitbladi.dev", pin: "1501" };
-const CASHIER = { email: "printer-cashier@bitbladi.dev", pin: "1502" };
-const MANAGER = { email: "printer-manager@bitbladi.dev", pin: "1503" };
+// Distinct from finance.test.ts's 1501-1504 range — these fixtures bypass
+// userService's isPinTaken() uniqueness guard (they insert straight via
+// prisma.user.create), so two test files reusing the same PIN string is a
+// real collision: findUserByPin's bcrypt-compare loop returns whichever
+// same-PIN user was created first, silently authenticating as the wrong
+// account. Confirmed as the root cause of a real, full-suite-only failure
+// (menuImages.test.ts vs shift.test.ts both using "1602") — this file's
+// PINs happened to collide with finance.test.ts's too, just silently
+// (same roles at the same PINs, so the wrong-user swap went unnoticed).
+const WAITER = { email: "printer-waiter@bitbladi.dev", pin: "1511" };
+const CASHIER = { email: "printer-cashier@bitbladi.dev", pin: "1512" };
+const MANAGER = { email: "printer-manager@bitbladi.dev", pin: "1513" };
 
 let waiterToken: string;
 let cashierToken: string;
@@ -104,6 +113,13 @@ beforeAll(async () => {
   const address = testPrinterServer.address();
   if (address === null || typeof address === "string") throw new Error("expected an AddressInfo");
   testPrinterPort = address.port;
+// The 3 sequential logins above are each an O(n) bcrypt-compare scan over
+// *every* active user in the shared test.db (findUserByPin has no index to
+// look up by — see pinAuth.ts), and that db is never reset between files in
+// a run. Confirmed directly this session: vitest's default 10s hookTimeout
+// was enough on its own to make this file flaky, purely from run-order
+// variance — see vitest.config.ts's hookTimeout comment for the full story
+// and the actual fix (a global timeout, not a per-file one).
 });
 
 afterAll(async () => {

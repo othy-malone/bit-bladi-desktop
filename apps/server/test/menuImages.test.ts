@@ -6,8 +6,15 @@ import { prisma } from "../src/lib/prisma.js";
 
 const app = createApp();
 
-const WAITER = { email: "img-waiter@bitbladi.dev", pin: "1601" };
-const MANAGER = { email: "img-manager@bitbladi.dev", pin: "1602" };
+// Distinct from shift.test.ts's 1601-1608 range — see printer.test.ts's
+// comment on its own PIN constants for why a collision here is a real,
+// reproducible bug (findUserByPin returns whichever same-PIN user was
+// created first), not just theoretical: this exact "1602" collided with
+// shift.test.ts's CASHIER1, so every request meant to authenticate as this
+// file's MANAGER instead got a cashier's token — 403 on every MANAGE_MENU
+// check, full-suite-only, never reproducing when this file ran alone.
+const WAITER = { email: "img-waiter@bitbladi.dev", pin: "1611" };
+const MANAGER = { email: "img-manager@bitbladi.dev", pin: "1612" };
 
 let waiterToken: string;
 let managerToken: string;
