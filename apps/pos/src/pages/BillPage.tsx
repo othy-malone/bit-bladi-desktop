@@ -16,7 +16,7 @@ import { ApiError } from "../lib/apiClient";
 import { fetchReceiptPdf } from "../lib/receiptPdf";
 import { usePdfPreview } from "../lib/usePdfPreview";
 import { PdfPreviewOverlay } from "../components/PdfPreviewOverlay";
-import { useBillQuery, useOpenBillMutation, useRecordPaymentMutation } from "../lib/queries";
+import { useBillQuery, useOpenBillMutation, useRecordPaymentMutation, useVoidPaymentMutation } from "../lib/queries";
 import { useApplyDiscountMutation } from "../lib/managerQueries";
 
 const METHOD_LABELS: Record<PaymentMethodCode, string> = {
@@ -112,6 +112,61 @@ function DiscountControl({ orderId }: { orderId: string }) {
   );
 }
 
+/**
+ * Manager/Owner only — reverses a mistakenly-recorded payment (wrong
+ * amount/method, duplicate). Same expand-in-place reason-prompt pattern as
+ * discount/cancellation controls elsewhere in this app. If this was the
+ * payment that had fully settled the bill, the mutation's response updates
+ * the cached bill to `status: "OPEN"` again, which naturally flips this
+ * page back to the payment-collection view — no extra plumbing needed here.
+ */
+function VoidPaymentControl({ paymentId }: { paymentId: string }) {
+  const voidPayment = useVoidPaymentMutation();
+  const [open, setOpen] = useState(false);
+  const [reason, setReason] = useState("");
+
+  if (!open) {
+    return (
+      <button className="text-red-600 underline" onClick={() => setOpen(true)}>
+        Void
+      </button>
+    );
+  }
+
+  return (
+    <div className="flex items-center gap-2">
+      <input
+        autoFocus
+        placeholder="Reason (required)"
+        value={reason}
+        onChange={(e) => setReason(e.target.value)}
+        className="min-h-8 w-40 rounded border border-soft-sage px-2 text-xs"
+        disabled={voidPayment.isPending}
+      />
+      <button
+        className="font-medium text-red-600 underline disabled:text-neutral-300"
+        disabled={reason.trim().length < 3 || voidPayment.isPending}
+        onClick={() =>
+          voidPayment.mutate(
+            { paymentId, input: { reason: reason.trim() } },
+            { onSuccess: () => setOpen(false) }
+          )
+        }
+      >
+        {voidPayment.isPending ? "Voiding..." : "Confirm"}
+      </button>
+      <button className="text-neutral-500 underline" onClick={() => setOpen(false)} disabled={voidPayment.isPending}>
+        Cancel
+      </button>
+      {voidPayment.isError && (
+        <p className="text-red-700" role="alert">
+          {voidPayment.error instanceof ApiError ? voidPayment.error.message : "Couldn't void this payment."}
+        </p>
+      )}
+    </div>
+  );
+}
+
 export function BillPage() {
   const { id: tableId } = useParams<{ id: string }>();
   const navigate = useNavigate();
@@ -122,6 +177,7 @@ export function BillPage() {
   // from them in TableOrderPage) — matches ROLE_PERMISSIONS.SETTLE_PAYMENT,
   // which the server enforces regardless of what this page does anyway.
   const canSettle = hasPermission(user?.role, "SETTLE_PAYMENT");
+  const canVoidPayment = hasPermission(user?.role, "VOID_PAYMENT");
 
   const openBill = useOpenBillMutation();
   const [billId, setBillId] = useState<string | null>(null);
@@ -315,24 +371,32 @@ export function BillPage() {
             {billData.payments.map(
               (payment) =>
                 payment.receipt && (
-                  <div key={payment.id} className="mb-2 flex items-center justify-between text-sm">
-                    <span>
-                      Receipt #{payment.receipt.receiptNumber} — {payment.channel ?? METHOD_LABELS[payment.methodCode]}{" "}
-                      ({formatMoney(payment.amount)})
-                      {payment.reference && ` · Ref: ${payment.reference}`}
-                    </span>
-                    <div className="flex gap-3">
-                      <button
-                        className="underline"
-                        onClick={async () => {
-                          if (!accessToken) return;
-                          const url = await fetchReceiptPdf(payment.receipt!.id, accessToken);
-                          pdfPreview.open(url, "Receipt");
-                        }}
-                      >
-                        Print
-                      </button>
+                  <div key={payment.id} className="mb-2 text-sm">
+                    <div className="flex items-center justify-between">
+                      <span className={payment.voidedAt ? "text-neutral-400 line-through" : undefined}>
+                        Receipt #{payment.receipt.receiptNumber} — {payment.channel ?? METHOD_LABELS[payment.methodCode]}{" "}
+                        ({formatMoney(payment.amount)})
+                        {payment.reference && ` · Ref: ${payment.reference}`}
+                      </span>
+                      <div className="flex items-center gap-3">
+                        <button
+                          className="underline"
+                          onClick={async () => {
+                            if (!accessToken) return;
+                            const url = await fetchReceiptPdf(payment.receipt!.id, accessToken);
+                            pdfPreview.open(url, "Receipt");
+                          }}
+                        >
+                          Print
+                        </button>
+                        {canVoidPayment && !payment.voidedAt && <VoidPaymentControl paymentId={payment.id} />}
+                      </div>
                     </div>
+                    {payment.voidedAt && (
+                      <p className="text-xs text-neutral-500">
+                        Voided by {payment.voidedByName} — {payment.voidReason}
+                      </p>
+                    )}
                   </div>
                 )
             )}

@@ -14,8 +14,15 @@ import type {
   ShiftDto,
   ShiftReportDto,
   TableDto,
+  VoidPaymentResponseBody,
 } from "@bit-bladi/types";
-import type { CloseShiftInput, CreateOrderInput, OpenShiftInput, RecordPaymentInput } from "@bit-bladi/validation";
+import type {
+  CloseShiftInput,
+  CreateOrderInput,
+  OpenShiftInput,
+  RecordPaymentInput,
+  VoidPaymentInput,
+} from "@bit-bladi/validation";
 import { useAuthedRequest } from "./useAuthedRequest";
 
 export function useTablesQuery() {
@@ -98,6 +105,20 @@ export function useRecordPaymentMutation() {
   return useMutation({
     mutationFn: (input: RecordPaymentInput) =>
       request<RecordPaymentResponseBody>("/payments", { method: "POST", body: input }),
+    onSuccess: (data) => {
+      queryClient.setQueryData(["bills", data.bill.id], data.bill);
+      queryClient.invalidateQueries({ queryKey: ["tables"] });
+    },
+  });
+}
+
+/** Manager/Owner only (§ VOID_PAYMENT) — reverses a mistakenly-recorded payment. */
+export function useVoidPaymentMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ paymentId, input }: { paymentId: string; input: VoidPaymentInput }) =>
+      request<VoidPaymentResponseBody>(`/payments/${paymentId}/void`, { method: "POST", body: input }),
     onSuccess: (data) => {
       queryClient.setQueryData(["bills", data.bill.id], data.bill);
       queryClient.invalidateQueries({ queryKey: ["tables"] });
