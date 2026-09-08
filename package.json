@@ -21,10 +21,12 @@
     "db:migrate": "prisma migrate dev",
     "db:seed": "tsx --env-file=.env prisma/seed.ts",
     "db:studio": "prisma studio",
-    "db:backup": "node scripts/backup-db.mjs"
+    "db:backup": "node scripts/backup-db.mjs",
+    "build:desktop": "node scripts/build-desktop.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
+    "@vercel/nft": "^1.11.0",
     "concurrently": "^9.1.0",
     "prisma": "^5.22.0",
     "tsx": "^4.19.2",
