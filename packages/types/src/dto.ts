@@ -4,6 +4,7 @@ import type {
   CancellationStatus,
   DiscountType,
   ExpensePaymentMethod,
+  InventoryTxType,
   KitchenStatus,
   OrderStatus,
   PaymentMethodCode,
@@ -160,6 +161,15 @@ export interface PaymentDto {
   cashierName: string;
   createdAt: string;
   receipt: ReceiptDto | null;
+  voidedAt: string | null;
+  voidedByName: string | null;
+  voidReason: string | null;
+}
+
+export interface VoidPaymentResponseBody {
+  payment: PaymentDto;
+  bill: BillDto;
+  table: TableDto;
 }
 
 export interface BillDto {
@@ -367,6 +377,31 @@ export interface CashWithdrawalDto {
   voidedAt: string | null;
   voidedByName: string | null;
   voidReason: string | null;
+}
+
+// ── Inventory (Owner/Manager stock tracking) ────────────────────────
+
+export interface InventoryItemDto {
+  id: string;
+  name: string;
+  unit: string;
+  quantityOnHand: string;
+  lowStockThreshold: string;
+  isLowStock: boolean;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface InventoryTransactionDto {
+  id: string;
+  inventoryItemId: string;
+  inventoryItemName: string;
+  type: InventoryTxType;
+  quantity: string;
+  note: string | null;
+  recordedByName: string;
+  createdAt: string;
 }
 
 // ── Financial analytics (Manager Dashboard) ─────────────────────────

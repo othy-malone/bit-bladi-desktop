@@ -11,3 +11,4 @@ export * from "./table.js";
 export * from "./settings.js";
 export * from "./finance.js";
 export * from "./businessDay.js";
+export * from "./inventory.js";

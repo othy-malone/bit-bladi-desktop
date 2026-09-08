@@ -22,5 +22,10 @@ export const recordPaymentSchema = z
     path: ["reference"],
   });
 
+export const voidPaymentSchema = z.object({
+  reason: z.string().trim().min(3).max(300),
+});
+
 export type CreateBillInput = z.infer<typeof createBillSchema>;
 export type RecordPaymentInput = z.infer<typeof recordPaymentSchema>;
+export type VoidPaymentInput = z.infer<typeof voidPaymentSchema>;

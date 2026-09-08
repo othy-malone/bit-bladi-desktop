@@ -144,6 +144,14 @@ export const ROLE_PERMISSIONS = {
   // (which are OWNER+MANAGER) — adding/removing tables changes the
   // restaurant's floor plan, not day-to-day operations.
   MANAGE_TABLES: ["OWNER"],
+  // Stock items and stock movements (in/out/adjustment/wastage) — product
+  // decision: only Owner/Manager manage stock, same audience as the other
+  // back-office MANAGE_* permissions. No WAITER/CASHIER access at all.
+  MANAGE_INVENTORY: ["OWNER", "MANAGER"],
+  // Reversing an already-recorded payment is a correction of a real
+  // financial transaction, not routine cashier work — same audience as
+  // BILL_REPRINT/APPLY_DISCOUNT/DECIDE_CANCELLATION.
+  VOID_PAYMENT: ["OWNER", "MANAGER"],
 } as const satisfies Record<string, readonly Role[]>;
 
 export type Permission = keyof typeof ROLE_PERMISSIONS;
