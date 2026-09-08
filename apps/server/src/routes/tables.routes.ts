@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { createTableSchema, updateTableSchema } from "@bit-bladi/validation";
+import { createTableSchema, printBillSchema, updateTableSchema } from "@bit-bladi/validation";
 import { ROLE_PERMISSIONS } from "@bit-bladi/types";
 import { asyncHandler } from "../lib/asyncHandler.js";
 import { requireAuth, requireRole } from "../middleware/auth.js";
@@ -23,7 +23,13 @@ router.get(
   asyncHandler(tableController.listTablesForManagementHandler)
 );
 router.get("/:id", requireAuth, canViewTables, asyncHandler(tableController.getTableHandler));
-router.post("/:id/bill/print", requireAuth, canPrintBill, asyncHandler(tableController.printBillHandler));
+router.post(
+  "/:id/bill/print",
+  requireAuth,
+  canPrintBill,
+  validateBody(printBillSchema),
+  asyncHandler(tableController.printBillHandler)
+);
 router.post(
   "/",
   requireAuth,

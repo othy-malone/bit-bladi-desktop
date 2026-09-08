@@ -1,6 +1,7 @@
 import type { Response } from "express";
 import { prisma } from "../lib/prisma.js";
 import { AppError } from "../lib/AppError.js";
+import { logger } from "../lib/logger.js";
 import * as tableRepository from "../repositories/tableRepository.js";
 import { findAllTables, findTableById } from "../repositories/tableRepository.js";
 import { toTableDto } from "./mappers.js";
@@ -9,6 +10,8 @@ import { aggregateSessionLines } from "./receiptLines.js";
 import { streamPreBillPdf } from "../printing/PreBillPdf.js";
 import type { RequestContext } from "./authService.js";
 import type { CreateTableInput, UpdateTableInput } from "@bit-bladi/validation";
+import { hasPermission } from "@bit-bladi/types";
+import type { Role } from "@bit-bladi/types";
 
 export async function listTables() {
   const tables = await findAllTables();
@@ -90,11 +93,23 @@ export async function updateTable(id: string, input: UpdateTableInput, actorId: 
  * double-click without confirmation can't silently duplicate the print.
  * Marking the print and streaming the PDF happen in one call so there's no
  * window where the PDF can be re-fetched without the tracking firing.
+ *
+ * `session.billPrintedAt !== null` (not the caller-supplied `reprint` flag)
+ * is the sole authority on whether this is really a reprint — the flag is
+ * just the client's way of saying "yes, I've seen the confirmation dialog."
+ * That's also why a reprint requires BILL_REPRINT permission (product
+ * decision, 2026-09-08: waiter/cashier can never reprint, only owner/
+ * manager, always with a reason) checked *here*, against the server's own
+ * session state, rather than only via route-level requireRole — a route
+ * middleware can't know in advance whether a given request is a first
+ * print (broader roles) or a reprint (manager-only) since both hit the
+ * same endpoint.
  */
 export async function printBill(
   tableId: string,
-  actorId: string,
+  actor: { id: string; role: Role },
   reprint: boolean,
+  reason: string | undefined,
   ctx: RequestContext,
   res: Response
 ) {
@@ -121,34 +136,64 @@ export async function printBill(
   }
 
   const isReprint = session.billPrintedAt !== null;
-  if (isReprint && !reprint) {
-    throw new AppError(409, "BILL_ALREADY_PRINTED", "Bill already printed. Do you want to print it again?");
+  if (isReprint) {
+    if (!hasPermission(actor.role, "BILL_REPRINT")) {
+      throw AppError.forbidden("Bill reprinting is restricted to managers.");
+    }
+    if (!reprint) {
+      throw new AppError(409, "BILL_ALREADY_PRINTED", "Bill already printed. Do you want to print it again?");
+    }
+    if (!reason || reason.trim().length < 3) {
+      throw AppError.badRequest("Please provide a reason for reprinting the bill.");
+    }
   }
 
-  const actor = await prisma.user.findUnique({ where: { id: actorId } });
+  const actorRecord = await prisma.user.findUnique({ where: { id: actor.id } });
   const total = session.orders.reduce((sum, order) => sum + Number(order.total), 0);
 
   await prisma.tableSession.update({
     where: { id: session.id },
     data: isReprint
       ? { billReprintCount: { increment: 1 } }
-      : { billPrintedAt: new Date(), billPrintedById: actorId },
+      : { billPrintedAt: new Date(), billPrintedById: actor.id },
   });
 
   await recordAuditLog({
-    userId: actorId,
+    userId: actor.id,
     action: isReprint ? "BILL_REPRINTED" : "BILL_PRINTED",
     entityType: "TableSession",
     entityId: session.id,
+    newValue: isReprint ? { reason, reprintCount: session.billReprintCount + 1 } : undefined,
     ip: ctx.ip,
     userAgent: ctx.userAgent,
   });
 
-  streamPreBillPdf(res, {
-    tableNumber: table.number,
-    waiterName: actor?.name ?? "-",
-    printedAt: new Date(),
-    lines: aggregateSessionLines(session.orders),
-    total: total.toString(),
-  });
+  // Was previously fire-and-forget (never awaited, no error handling) --
+  // see streamPreBillPdf's doc comment for what that let through silently.
+  // billPrintedAt above is already committed by this point (so a second,
+  // concurrent non-reprint request can't also slip past the
+  // BILL_ALREADY_PRINTED check while this one is still generating/writing),
+  // so a failure here can no longer be silently swallowed, but genuinely
+  // can't be "undone" as a business fact either -- it's logged loudly so
+  // it's actually visible, and errors out to the client with a real
+  // message instead of leaving the request hanging with no response.
+  try {
+    await streamPreBillPdf(res, {
+      tableNumber: table.number,
+      waiterName: actorRecord?.name ?? "-",
+      printedAt: new Date(),
+      lines: aggregateSessionLines(session.orders),
+      total: total.toString(),
+    });
+  } catch (err) {
+    logger.error({ err, tableId, sessionId: session.id }, "Failed to generate/stream the pre-payment bill PDF");
+    if (!res.headersSent) {
+      throw new AppError(500, "BILL_PDF_FAILED", "Couldn't generate the bill. Please try again.");
+    }
+    // Headers (and possibly some body bytes) already went out -- can't
+    // send a clean JSON error on top of a partial PDF response. Just end
+    // the connection; the client's fetch will see it as a failed/truncated
+    // response and surface its own network-level error.
+    res.end();
+  }
 }

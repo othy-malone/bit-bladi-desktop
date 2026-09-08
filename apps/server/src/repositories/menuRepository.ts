@@ -39,6 +39,7 @@ export function updateMenuItem(
     description: string;
     price: number;
     isAvailable: boolean;
+    imageUrl: string | null;
   }>
 ) {
   return prisma.menuItem.update({ where: { id }, data });

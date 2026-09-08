@@ -8,6 +8,11 @@ import { z } from "zod";
 const envSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
   PORT: z.coerce.number().int().positive().default(4000),
+  // Unset by default (Node listens on all interfaces) — LAN deployment
+  // needs that so other terminals can reach it. The standalone/embedded
+  // build (see standalone.ts) sets this to 127.0.0.1 so the server is
+  // never reachable from outside the machine it's running on.
+  HOST: z.string().optional(),
   DATABASE_URL: z.string().min(1),
   JWT_ACCESS_SECRET: z.string().min(16, "JWT_ACCESS_SECRET must be at least 16 characters"),
   JWT_REFRESH_SECRET: z.string().min(16, "JWT_REFRESH_SECRET must be at least 16 characters"),

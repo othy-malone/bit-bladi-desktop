@@ -31,6 +31,13 @@ export async function updateTableHandler(req: Request, res: Response) {
 }
 
 export async function printBillHandler(req: Request, res: Response) {
-  const reprint = Boolean((req.body as { reprint?: boolean } | undefined)?.reprint);
-  await tableService.printBill(req.params.id!, req.user!.id, reprint, requestContext(req), res);
+  const { reprint, reason } = req.body as { reprint?: boolean; reason?: string };
+  await tableService.printBill(
+    req.params.id!,
+    req.user!,
+    Boolean(reprint),
+    reason,
+    requestContext(req),
+    res
+  );
 }

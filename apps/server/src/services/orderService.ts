@@ -1,5 +1,7 @@
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../lib/prisma.js";
+import { isSqlite } from "../lib/env.js";
+import { withSerializableRetry } from "../lib/serializableRetry.js";
 import { AppError } from "../lib/AppError.js";
 import { recordAuditLog } from "./auditService.js";
 import { emitBroadcast, emitToRoles } from "../websocket/realtime.js";
@@ -15,6 +17,20 @@ async function nextCounterValue(tx: Prisma.TransactionClient, key: string): Prom
   return counter.value;
 }
 
+const ORDER_FOR_DTO_INCLUDE = { items: true, waiter: true, kitchenOrder: true } as const;
+const TABLE_WITH_ACTIVE_SESSION_INCLUDE = {
+  sessions: {
+    where: { closedAt: null },
+    include: {
+      billPrintedBy: true,
+      orders: {
+        include: { items: true, waiter: true, kitchenOrder: true },
+        orderBy: { createdAt: "asc" as const },
+      },
+    },
+  },
+} as const;
+
 /**
  * Builds the cart into a real order and immediately sends it to the
  * kitchen — the waiter UI has no separate "save draft" step (the cart is
@@ -24,13 +40,43 @@ async function nextCounterValue(tx: Prisma.TransactionClient, key: string): Prom
  * §15). Audit logging and realtime events happen after commit so they
  * never run on a second connection while the transaction still holds the
  * write lock.
+ *
+ * Serializable on Postgres (no-op on SQLite, which already serializes all
+ * writes globally) for the same reason shiftService/businessDayService use
+ * it: two waiters tapping "Send Order" for the same available table at the
+ * same instant must never both see it as available and each create their
+ * own TableSession — one has to lose the race cleanly, not silently split
+ * one table into two concurrent sessions (§22 audit finding, 2026-09-08 —
+ * this was a real gap: every *other* "two people race for the same row"
+ * flow already had this, this one didn't).
+ *
+ * `idempotencyKey` mirrors paymentService.recordPayment's pattern: a
+ * double-click on "Send Order", a browser retry on a flaky connection, or
+ * the client replaying the same request must never create a second order
+ * — replaying the same key returns the original order/table state instead
+ * of charging the kitchen with a duplicate ticket (§ Order idempotency
+ * gap-rectification pass, 2026-09-07).
  */
 export async function createAndSendOrder(
   input: CreateOrderInput,
   waiterId: string,
   ctx: RequestContext
 ) {
-  const committed = await prisma.$transaction(async (tx) => {
+  const committed = await withSerializableRetry(() => prisma.$transaction(async (tx) => {
+    if (input.idempotencyKey) {
+      const existing = await tx.order.findUnique({
+        where: { idempotencyKey: input.idempotencyKey },
+        include: { ...ORDER_FOR_DTO_INCLUDE, tableSession: { include: { table: true } } },
+      });
+      if (existing) {
+        const fullTable = await tx.restaurantTable.findUniqueOrThrow({
+          where: { id: existing.tableSession.table.id },
+          include: TABLE_WITH_ACTIVE_SESSION_INCLUDE,
+        });
+        return { order: existing, kitchenOrder: existing.kitchenOrder, table: fullTable, tableWasAvailable: false, replayed: true as const };
+      }
+    }
+
     const table = await tx.restaurantTable.findUnique({ where: { id: input.tableId } });
     if (!table) {
       throw AppError.notFound("Table not found");
@@ -43,6 +89,19 @@ export async function createAndSendOrder(
 
     let session = await tx.tableSession.findFirst({ where: { tableId: table.id, closedAt: null } });
     session ??= await tx.tableSession.create({ data: { tableId: table.id, openedById: waiterId } });
+
+    // The bill lock (§ product decision 2026-09-08): once the waiter's
+    // pre-payment bill has been printed for this table's session
+    // (session.billPrintedAt, set by tableService.printBill), the order is
+    // locked — no new round of items can be sent, regardless of role.
+    // KOT printing never sets this field, so it deliberately does NOT lock
+    // anything (kotPrintedAt lives on KitchenOrder, a completely separate
+    // field this check never looks at) — only the bill does. A brand-new
+    // session (just created above) always has billPrintedAt: null, so a
+    // fresh table is never affected by this check.
+    if (session.billPrintedAt !== null) {
+      throw new AppError(409, "BILL_ALREADY_PRINTED", "Cannot modify order because the bill has already been printed.");
+    }
 
     const menuItems = await tx.menuItem.findMany({
       where: { id: { in: input.items.map((i) => i.menuItemId) } },
@@ -78,6 +137,7 @@ export async function createAndSendOrder(
         total: subtotal,
         businessDayId: businessDay.id,
         notes: input.notes,
+        idempotencyKey: input.idempotencyKey,
         items: {
           create: input.items.map((item) => {
             const menuItem = menuItemById.get(item.menuItemId)!;
@@ -119,22 +179,25 @@ export async function createAndSendOrder(
 
     const fullTable = await tx.restaurantTable.findUniqueOrThrow({
       where: { id: updatedTable.id },
-      include: {
-        sessions: {
-          where: { closedAt: null },
-          include: {
-            billPrintedBy: true,
-            orders: {
-              include: { items: true, waiter: true, kitchenOrder: true },
-              orderBy: { createdAt: "asc" },
-            },
-          },
-        },
-      },
+      include: TABLE_WITH_ACTIVE_SESSION_INCLUDE,
     });
 
-    return { order, kitchenOrder, table: fullTable, tableWasAvailable: table.status === "AVAILABLE" };
-  });
+    return {
+      order,
+      kitchenOrder,
+      table: fullTable,
+      tableWasAvailable: table.status === "AVAILABLE",
+      replayed: false as const,
+    };
+  }, isSqlite ? undefined : { isolationLevel: "Serializable" }));
+
+  if (committed.replayed) {
+    // Same request, same key — the original order/KOT/table state already
+    // exists and was already printed, audit-logged, and broadcast the first
+    // time. Returning it again (instead of re-doing any of that) is exactly
+    // what makes this safe to retry.
+    return { order: toOrderDto(committed.order), table: toTableDto(committed.table) };
+  }
 
   await recordAuditLog({
     userId: waiterId,
@@ -164,6 +227,8 @@ export async function createAndSendOrder(
     orderNumber: kitchenOrderFull!.order.orderNumber,
     tableNumber: kitchenOrderFull!.order.tableSession.table.number,
     waiterName: kitchenOrderFull!.order.waiter.name,
+    createdAt: kitchenOrderFull!.order.createdAt,
+    kitchenNote: kitchenOrderFull!.order.notes,
     items: kitchenOrderFull!.order.items.map((item) => ({
       name: item.nameSnapshot,
       quantity: item.quantity,
@@ -173,7 +238,9 @@ export async function createAndSendOrder(
   });
   const printedKitchenOrder = await updatePrintStatus(
     committed.kitchenOrder.id,
-    printResult.success ? { printedAt: new Date() } : { printFailedAt: new Date() }
+    printResult.success
+      ? { printedAt: new Date() }
+      : { printFailedAt: new Date(), printFailReason: printResult.reason ?? "Unknown printer error" }
   );
   await recordAuditLog({
     userId: waiterId,

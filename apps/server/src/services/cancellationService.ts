@@ -1,5 +1,7 @@
 import { Prisma } from "@prisma/client";
 import { prisma } from "../lib/prisma.js";
+import { isSqlite } from "../lib/env.js";
+import { withSerializableRetry } from "../lib/serializableRetry.js";
 import { AppError } from "../lib/AppError.js";
 import * as cancellationRepository from "../repositories/cancellationRepository.js";
 import { recordAuditLog } from "./auditService.js";
@@ -85,6 +87,17 @@ async function freeTableIfSessionFullyResolved(orderId: string, actorId: string,
  * immediately auto-approved in the same call, cancelling the order in one
  * click instead of the old two-step waiter-requests/manager-approves dance.
  * Both audit events are still recorded for the same trail §17/§21 ask for.
+ *
+ * The status check and the create+update used to be two separate steps (a
+ * plain read, then an array-form `$transaction`) — two managers cancelling
+ * the same order at the same instant could both pass the read seeing
+ * "SUBMITTED", then both proceed to create a CancellationRequest, leaving a
+ * duplicate row in the audit trail even though the order itself only ends
+ * up CANCELLED once. Folded into one Serializable transaction (no-op on
+ * SQLite, which already serializes writes globally) that re-checks the
+ * order's status right before writing, matching every other "two actors
+ * race for one row" flow in this codebase (§ Phase 5 gap-rectification,
+ * 2026-09-07) — one request wins, the other gets a clean 409.
  */
 export async function requestCancellation(
   orderId: string,
@@ -92,34 +105,40 @@ export async function requestCancellation(
   requesterId: string,
   ctx: RequestContext
 ) {
-  const order = await prisma.order.findUnique({ where: { id: orderId } });
-  if (!order) {
-    throw AppError.notFound("Order not found");
-  }
-  if (NON_CANCELLABLE_STATUSES.includes(order.status)) {
-    throw AppError.conflict(`Order is already ${order.status.toLowerCase().replace("_", " ")}`);
-  }
-
-  const existingPending = await cancellationRepository.findPendingForOrder(orderId);
-  if (existingPending) {
-    throw AppError.conflict("A cancellation request is already pending for this order");
-  }
-
   const now = new Date();
-  const [request] = await prisma.$transaction([
-    prisma.cancellationRequest.create({
-      data: {
-        orderId,
-        requestedById: requesterId,
-        reason: input.reason,
-        previousStatus: order.status,
-        status: "APPROVED",
-        approvedById: requesterId,
-        decidedAt: now,
-      },
-    }),
-    prisma.order.update({ where: { id: orderId }, data: { status: "CANCELLED" } }),
-  ]);
+  const request = await withSerializableRetry(() => prisma.$transaction(
+    async (tx) => {
+      const order = await tx.order.findUnique({ where: { id: orderId } });
+      if (!order) {
+        throw AppError.notFound("Order not found");
+      }
+      if (NON_CANCELLABLE_STATUSES.includes(order.status)) {
+        throw AppError.conflict(`Order is already ${order.status.toLowerCase().replace("_", " ")}`);
+      }
+
+      const existingPending = await tx.cancellationRequest.findFirst({
+        where: { orderId, status: "PENDING" },
+      });
+      if (existingPending) {
+        throw AppError.conflict("A cancellation request is already pending for this order");
+      }
+
+      const created = await tx.cancellationRequest.create({
+        data: {
+          orderId,
+          requestedById: requesterId,
+          reason: input.reason,
+          previousStatus: order.status,
+          status: "APPROVED",
+          approvedById: requesterId,
+          decidedAt: now,
+        },
+      });
+      await tx.order.update({ where: { id: orderId }, data: { status: "CANCELLED" } });
+      return created;
+    },
+    isSqlite ? undefined : { isolationLevel: "Serializable" }
+  ));
 
   const billId = await findOpenBillIdForOrder(orderId);
   if (billId) {

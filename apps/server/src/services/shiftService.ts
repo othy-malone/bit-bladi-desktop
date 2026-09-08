@@ -1,6 +1,7 @@
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../lib/prisma.js";
 import { isSqlite } from "../lib/env.js";
+import { withSerializableRetry } from "../lib/serializableRetry.js";
 import { AppError } from "../lib/AppError.js";
 import * as businessDayRepository from "../repositories/businessDayRepository.js";
 import { recordAuditLog } from "./auditService.js";
@@ -67,11 +68,15 @@ export async function open(cashierId: string, openingCash: number, ctx: RequestC
   // can no longer create two OPEN shifts for the same cashier. On SQLite
   // this fully closes the race (transactions serialize globally); on
   // Postgres, Serializable makes the second transaction abort with a
-  // serialization failure instead of silently succeeding — a proper
-  // DB-level unique constraint (partial unique index on cashierId WHERE
-  // status='OPEN') would be a stronger, permanent fix but is a schema
-  // migration, left as a follow-up rather than done inline here.
-  const shift = await prisma.$transaction(
+  // serialization failure — caught and retried by withSerializableRetry
+  // (§ Phase 16 Postgres verification, 2026-09-07: this used to abort with
+  // a raw 500 instead of the clean 409 below, since nothing retried the
+  // failed transaction — only found by actually testing against real
+  // Postgres, invisible on SQLite). A proper DB-level unique constraint
+  // (partial unique index on cashierId WHERE status='OPEN') would be a
+  // stronger, permanent fix but is a schema migration, left as a
+  // follow-up rather than done inline here.
+  const shift = await withSerializableRetry(() => prisma.$transaction(
     async (tx) => {
       const existing = await tx.cashierShift.findFirst({ where: { cashierId, status: "OPEN" } });
       if (existing) {
@@ -93,7 +98,7 @@ export async function open(cashierId: string, openingCash: number, ctx: RequestC
       });
     },
     isSqlite ? undefined : { isolationLevel: "Serializable" }
-  );
+  ));
 
   await recordAuditLog({
     userId: cashierId,

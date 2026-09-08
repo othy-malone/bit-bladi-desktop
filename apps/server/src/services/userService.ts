@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import bcrypt from "bcryptjs";
 import { AppError } from "../lib/AppError.js";
 import * as userRepository from "../repositories/userRepository.js";
@@ -28,10 +29,6 @@ export async function createUser(
 ) {
   assertCanTargetRole(actor.role, input.role);
 
-  const existing = await userRepository.findUserByEmail(input.email);
-  if (existing) {
-    throw AppError.conflict("A user with this email already exists");
-  }
   if (await isPinTaken(input.pin)) {
     throw AppError.conflict("This PIN is already in use by another active staff member");
   }
@@ -39,7 +36,11 @@ export async function createUser(
   const pinHash = await bcrypt.hash(input.pin, 10);
   const user = await userRepository.createUser({
     name: input.name,
-    email: input.email,
+    // Staff sign in with a PIN, not an email — the column stays (unique,
+    // required by the schema) purely as an internal identifier, so this
+    // never needs to be shown to or entered by a manager. crypto.randomUUID
+    // guarantees uniqueness with no DB round-trip needed to check for one.
+    email: `${randomUUID()}@staff.local`,
     pinHash,
     role: input.role,
   });

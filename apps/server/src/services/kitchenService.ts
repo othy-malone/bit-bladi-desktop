@@ -16,6 +16,8 @@ export async function retryPrint(id: string, actorId: string, ctx: RequestContex
     orderNumber: kitchenOrder.order.orderNumber,
     tableNumber: kitchenOrder.order.tableSession.table.number,
     waiterName: kitchenOrder.order.waiter.name,
+    createdAt: kitchenOrder.order.createdAt,
+    kitchenNote: kitchenOrder.order.notes,
     items: kitchenOrder.order.items.map((item) => ({
       name: item.nameSnapshot,
       quantity: item.quantity,
@@ -26,7 +28,9 @@ export async function retryPrint(id: string, actorId: string, ctx: RequestContex
 
   const updated = await kitchenOrderRepository.updatePrintStatus(
     id,
-    result.success ? { printedAt: new Date(), printFailedAt: null } : { printFailedAt: new Date() }
+    result.success
+      ? { printedAt: new Date(), printFailedAt: null, printFailReason: null }
+      : { printFailedAt: new Date(), printFailReason: result.reason ?? "Unknown printer error" }
   );
 
   // This endpoint only ever runs as a manual retry (the initial print

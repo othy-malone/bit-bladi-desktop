@@ -9,6 +9,9 @@ export function findKitchenOrderById(id: string) {
   return prisma.kitchenOrder.findUnique({ where: { id }, include: kitchenOrderInclude });
 }
 
-export function updatePrintStatus(id: string, data: { printedAt?: Date | null; printFailedAt?: Date | null }) {
+export function updatePrintStatus(
+  id: string,
+  data: { printedAt?: Date | null; printFailedAt?: Date | null; printFailReason?: string | null }
+) {
   return prisma.kitchenOrder.update({ where: { id }, data, include: kitchenOrderInclude });
 }

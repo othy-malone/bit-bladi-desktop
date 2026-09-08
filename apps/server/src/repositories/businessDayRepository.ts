@@ -15,18 +15,27 @@ export function findMostRecent() {
   return prisma.businessDay.findFirst({ orderBy: { openedAt: "desc" }, include: businessDayInclude });
 }
 
-export function create(openedById: string) {
-  return prisma.businessDay.create({ data: { openedById }, include: businessDayInclude });
+export function create(openedById: string, openingCash: number) {
+  return prisma.businessDay.create({ data: { openedById, openingCash }, include: businessDayInclude });
 }
 
 export function close(
   id: string,
   closedById: string,
-  totals: { cashTotal: number; mpesaTotal: number; cardTotal: number; grandTotal: number }
+  closedAt: Date,
+  totals: {
+    cashTotal: number;
+    mpesaTotal: number;
+    cardTotal: number;
+    grandTotal: number;
+    expectedCash: number;
+    actualCashCounted: number | null;
+    cashDifference: number | null;
+  }
 ) {
   return prisma.businessDay.update({
     where: { id },
-    data: { isClosed: true, closedById, closedAt: new Date(), ...totals },
+    data: { isClosed: true, closedById, closedAt, ...totals },
     include: businessDayInclude,
   });
 }
