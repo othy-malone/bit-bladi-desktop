@@ -1,0 +1,36 @@
+import { Router } from "express";
+import { createInventoryItemSchema, recordInventoryTransactionSchema, updateInventoryItemSchema } from "@bit-bladi/validation";
+import { ROLE_PERMISSIONS } from "@bit-bladi/types";
+import { asyncHandler } from "../lib/asyncHandler.js";
+import { requireAuth, requireRole } from "../middleware/auth.js";
+import { validateBody } from "../middleware/validate.js";
+import * as inventoryController from "../controllers/inventoryController.js";
+
+const router = Router();
+const canManage = requireRole(...ROLE_PERMISSIONS.MANAGE_INVENTORY);
+
+router.get("/items", requireAuth, canManage, asyncHandler(inventoryController.listItemsHandler));
+router.post(
+  "/items",
+  requireAuth,
+  canManage,
+  validateBody(createInventoryItemSchema),
+  asyncHandler(inventoryController.createItemHandler)
+);
+router.patch(
+  "/items/:id",
+  requireAuth,
+  canManage,
+  validateBody(updateInventoryItemSchema),
+  asyncHandler(inventoryController.updateItemHandler)
+);
+router.post(
+  "/items/:id/transactions",
+  requireAuth,
+  canManage,
+  validateBody(recordInventoryTransactionSchema),
+  asyncHandler(inventoryController.recordTransactionHandler)
+);
+router.get("/transactions", requireAuth, canManage, asyncHandler(inventoryController.listTransactionsHandler));
+
+export default router;

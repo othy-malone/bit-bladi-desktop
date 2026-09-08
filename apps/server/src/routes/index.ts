@@ -20,6 +20,7 @@ import backupsRoutes from "./backups.routes.js";
 import expensesRoutes from "./expenses.routes.js";
 import cashWithdrawalsRoutes from "./cashWithdrawals.routes.js";
 import financeRoutes from "./finance.routes.js";
+import inventoryRoutes from "./inventory.routes.js";
 
 const router = Router();
 
@@ -44,5 +45,6 @@ router.use("/backups", backupsRoutes);
 router.use("/expenses", expensesRoutes);
 router.use("/cash-withdrawals", cashWithdrawalsRoutes);
 router.use("/finance", financeRoutes);
+router.use("/inventory", inventoryRoutes);
 
 export default router;
