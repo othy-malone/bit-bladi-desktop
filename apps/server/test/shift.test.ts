@@ -1,3 +1,4 @@
+import net from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import bcrypt from "bcryptjs";
 import request from "supertest";
@@ -5,6 +6,13 @@ import { createApp } from "../src/app.js";
 import { prisma } from "../src/lib/prisma.js";
 
 const app = createApp();
+
+// A real local TCP listener standing in for the physical printer — printing
+// now does a genuine ESC/POS network write (§ real printing, product
+// decision 2026-09-07), so "prints successfully" has to point at something
+// actually listening, not a fake LAN IP.
+let testPrinterServer: net.Server;
+let testPrinterPort: number;
 
 const WAITER = { email: "shift-waiter@bitbladi.dev", pin: "1601" };
 const CASHIER1 = { email: "shift-cashier1@bitbladi.dev", pin: "1602" }; // balanced close
@@ -66,6 +74,12 @@ beforeAll(async () => {
   // create one — the test.db is shared across all test files in a run
   // (see kitchen.test.ts for the same fix), so clear the slate.
   await prisma.printer.deleteMany({});
+
+  testPrinterServer = net.createServer((socket) => socket.resume());
+  await new Promise<void>((resolve) => testPrinterServer.listen(0, "127.0.0.1", () => resolve()));
+  const address = testPrinterServer.address();
+  if (address === null || typeof address === "string") throw new Error("expected an AddressInfo");
+  testPrinterPort = address.port;
 
   // This file logs in more actors than any other (8), each a real
   // bcrypt.compare scan over every active user — sequentially, that's
@@ -144,6 +158,13 @@ beforeAll(async () => {
 }, 30_000);
 
 afterAll(async () => {
+  // Leftover printer rows here point at a now-closed local test listener —
+  // a later file's own print-success test would otherwise silently pick
+  // this dead one up via findFirst's unordered match (§ real printing,
+  // product decision 2026-09-07: no more fake success, so a stale/dead
+  // printer row now genuinely breaks another file's print attempt).
+  await prisma.printer.deleteMany({});
+  await new Promise<void>((resolve) => testPrinterServer.close(() => resolve()));
   await prisma.$disconnect();
 });
 
@@ -267,7 +288,7 @@ describe("Balanced shift close", () => {
 
   it("prints the final report once a printer is configured (a manager can view/print any cashier's report)", async () => {
     await prisma.printer.create({
-      data: { name: "Shift Test Printer", type: "ALL", ip: "10.0.0.9", port: 9100 },
+      data: { name: "Shift Test Printer", type: "ALL", ip: "127.0.0.1", port: testPrinterPort },
     });
 
     // Reuses CASHIER6's still-open shift from the previous test.

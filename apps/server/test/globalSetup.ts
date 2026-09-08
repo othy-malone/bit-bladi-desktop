@@ -14,7 +14,7 @@ const schemaPath = path.join(repoRoot, "prisma", "schema.prisma");
 export default async function globalSetup() {
   execSync(`npx prisma db push --skip-generate --schema="${schemaPath}" --force-reset`, {
     cwd: repoRoot,
-    env: { ...process.env, DATABASE_URL: "file:./test.db" },
+    env: { ...process.env, DATABASE_URL: process.env.DATABASE_URL ?? "file:./test.db" },
     stdio: "inherit",
   });
 }

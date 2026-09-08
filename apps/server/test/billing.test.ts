@@ -1,8 +1,16 @@
+import net from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import bcrypt from "bcryptjs";
 import request from "supertest";
 import { createApp } from "../src/app.js";
 import { prisma } from "../src/lib/prisma.js";
+
+// A real local TCP listener standing in for the physical printer — printing
+// now does a genuine ESC/POS network write (§ real printing, product
+// decision 2026-09-07), so "prints successfully" has to point at something
+// actually listening, not a fake LAN IP.
+let testPrinterServer: net.Server;
+let testPrinterPort: number;
 
 const app = createApp();
 
@@ -122,29 +130,42 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  // Leftover printer rows here point at a now-closed local test listener —
+  // a later file's own print-success test would otherwise silently pick
+  // this dead one up via findFirst's unordered match (§ real printing,
+  // product decision 2026-09-07: no more fake success, so a stale/dead
+  // printer row now genuinely breaks another file's print attempt).
+  await prisma.printer.deleteMany({});
+  if (testPrinterServer) await new Promise<void>((resolve) => testPrinterServer.close(() => resolve()));
   await prisma.$disconnect();
 });
 
 describe("POST /api/v1/bills", () => {
-  it("lets a waiter open a bill and settle payment directly (a customer can pay whoever's at the table, not only a cashier)", async () => {
+  it("rejects a waiter opening a bill or settling payment — a waiter only prints the bill; the cashier settles it (product decision, 2026-09-06)", async () => {
     const tableId = await createTable("BILL-RBAC");
     await sendOrder(tableId, 1);
 
-    const openRes = await request(app)
+    const waiterOpenRes = await request(app)
       .post("/api/v1/bills")
       .set("Authorization", `Bearer ${waiterToken}`)
       .send({ tableId });
-    expect(openRes.status).toBe(201);
-    const bill = openRes.body.data.bill;
+    expect(waiterOpenRes.status).toBe(403);
 
     await printBill(tableId);
 
-    const paymentRes = await request(app)
+    const cashierOpenRes = await openBill(tableId);
+    expect(cashierOpenRes.status).toBe(201);
+    const bill = cashierOpenRes.body.data.bill;
+
+    const waiterPaymentRes = await request(app)
       .post("/api/v1/payments")
       .set("Authorization", `Bearer ${waiterToken}`)
       .send({ billId: bill.id, amount: 500, methodCode: "CASH", idempotencyKey: `waiter-settle-${tableId}` });
-    expect(paymentRes.status).toBe(201);
-    expect(paymentRes.body.data.bill.status).toBe("PAID");
+    expect(waiterPaymentRes.status).toBe(403);
+
+    const cashierPaymentRes = await pay(bill.id, 500, "CASH", `cashier-settle-${tableId}`);
+    expect(cashierPaymentRes.status).toBe(201);
+    expect(cashierPaymentRes.body.data.bill.status).toBe("PAID");
   });
 
   it("rejects a table with no open orders", async () => {
@@ -347,6 +368,35 @@ describe("POST /api/v1/payments — full settlement", () => {
     const payments = await prisma.payment.findMany({ where: { billId: bill.id } });
     expect(payments).toHaveLength(1);
   });
+
+  it("two cashiers racing to fully settle the same bill at the same instant — only one payment is accepted (§ Phase 4/5 gap-rectification, 2026-09-07)", async () => {
+    const tableId = await createTable("BILL-PAY-RACE");
+    await sendOrder(tableId, 1);
+    const bill = (await openBill(tableId)).body.data.bill;
+    await printBill(tableId);
+
+    // Two different idempotency keys — this is not a replay of one request,
+    // it's two independent cashier terminals genuinely racing to settle the
+    // same bill in full at the same instant. recordPayment runs Serializable
+    // on Postgres for exactly this (see its own doc comment); on SQLite the
+    // single-writer model already serializes the two transactions, so
+    // whichever commits first marks the bill PAID and the second must see
+    // that and be rejected — the bill must never end up double-paid.
+    const [first, second] = await Promise.all([
+      pay(bill.id, 500, "CASH", `race-a-${tableId}`),
+      pay(bill.id, 500, "CASH", `race-b-${tableId}`),
+    ]);
+
+    const statuses = [first.status, second.status].sort();
+    expect(statuses).toEqual([201, 409]);
+
+    const payments = await prisma.payment.findMany({ where: { billId: bill.id, voidedAt: null } });
+    expect(payments).toHaveLength(1);
+    expect(payments[0]!.amount.toString()).toBe("500");
+
+    const finalBill = await prisma.bill.findUniqueOrThrow({ where: { id: bill.id } });
+    expect(finalBill.status).toBe("PAID");
+  });
 });
 
 describe("POST /api/v1/payments — partial settlement", () => {
@@ -389,10 +439,16 @@ describe("Receipts", () => {
   });
 
   it("marks a receipt printed once a printer exists, then reprints on a second call", async () => {
+    testPrinterServer = net.createServer((socket) => socket.resume());
+    await new Promise<void>((resolve) => testPrinterServer.listen(0, "127.0.0.1", () => resolve()));
+    const address = testPrinterServer.address();
+    if (address === null || typeof address === "string") throw new Error("expected an AddressInfo");
+    testPrinterPort = address.port;
+
     await prisma.printer.upsert({
       where: { id: "test-receipt-printer" },
-      update: {},
-      create: { id: "test-receipt-printer", name: "Front Desk", type: "RECEIPT", ip: "192.168.1.60" },
+      update: { ip: "127.0.0.1", port: testPrinterPort },
+      create: { id: "test-receipt-printer", name: "Front Desk", type: "RECEIPT", ip: "127.0.0.1", port: testPrinterPort },
     });
 
     const tableId = await createTable("BILL-RECEIPT-02");
@@ -421,7 +477,7 @@ describe("POST /api/v1/tables/:id/bill/print — waiter's pre-payment bill", () 
     expect(res.status).toBe(404);
   });
 
-  it("prints the bill once and records who printed it, then blocks a second print", async () => {
+  it("prints the bill once and records who printed it, then rejects a waiter's second attempt outright (no reprint permission)", async () => {
     const tableId = await createTable("BILL-PREBILL-01");
     await sendOrder(tableId, 2);
 
@@ -435,10 +491,115 @@ describe("POST /api/v1/tables/:id/bill/print — waiter's pre-payment bill", () 
     expect(table.body.data.activeSession.billPrintedAt).not.toBeNull();
     expect(table.body.data.activeSession.billPrintedByName).toBe("Billing Waiter");
 
+    // A waiter isn't just missing the confirmation step -- they have no
+    // BILL_REPRINT permission at all, so this is a flat 403, not the 409
+    // "confirm reprint?" a manager would see (§ product decision 2026-09-08).
     const second = await request(app)
       .post(`/api/v1/tables/${tableId}/bill/print`)
       .set("Authorization", `Bearer ${waiterToken}`);
-    expect(second.status).toBe(409);
+    expect(second.status).toBe(403);
+  });
+});
+
+describe("Bill lock (§ product decision 2026-09-08: printing the bill locks the order, KOT printing does not)", () => {
+  it("lets the waiter send additional order rounds after KOT printing, as long as the bill isn't printed yet", async () => {
+    const tableId = await createTable("BILL-LOCK-KOT-01");
+    const first = await sendOrder(tableId, 1);
+    // This test file has no printer configured, so the KOT print itself
+    // fails (kotPrintFailedAt gets set) -- that's fine and expected here;
+    // the point is that a *KOT print outcome* (success or failure) must
+    // never be what gates a new round, only billPrintedAt does.
+    expect(first.order.kotPrintedAt === null && first.order.kotPrintFailedAt !== null).toBe(true);
+
+    const second = await sendOrder(tableId, 1); // a second round still goes through fine regardless.
+    expect(second.order.id).not.toBe(first.order.id);
+  });
+
+  it("blocks a new order round once the bill is printed, with a clear message, and does not create anything", async () => {
+    const tableId = await createTable("BILL-LOCK-01");
+    await sendOrder(tableId, 1);
+    await printBill(tableId);
+
+    const orderCountBefore = await prisma.order.count();
+    const blocked = await request(app)
+      .post("/api/v1/orders")
+      .set("Authorization", `Bearer ${waiterToken}`)
+      .send({ tableId, items: [{ menuItemId: chickenId, quantity: 1 }] });
+
+    expect(blocked.status).toBe(409);
+    expect(blocked.body.error.message).toBe("Cannot modify order because the bill has already been printed.");
+    expect(await prisma.order.count()).toBe(orderCountBefore); // nothing was created
+  });
+
+  it("stays locked across a simulated logout/login (a fresh token for the same waiter changes nothing — the lock lives in the database, not any session/browser state)", async () => {
+    const tableId = await createTable("BILL-LOCK-02");
+    await sendOrder(tableId, 1);
+    await printBill(tableId);
+
+    const freshLogin = await request(app).post("/api/v1/auth/login").send(WAITER);
+    const freshWaiterToken = freshLogin.body.data.accessToken;
+
+    const blocked = await request(app)
+      .post("/api/v1/orders")
+      .set("Authorization", `Bearer ${freshWaiterToken}`)
+      .send({ tableId, items: [{ menuItemId: chickenId, quantity: 1 }] });
+    expect(blocked.status).toBe(409);
+  });
+});
+
+describe("Bill reprint permission (§ product decision 2026-09-08: manager/owner only, always with a reason)", () => {
+  it("rejects a cashier's reprint attempt with 403 — settling payment does not imply reprint permission", async () => {
+    const tableId = await createTable("BILL-REPRINT-CASHIER-01");
+    await sendOrder(tableId, 1);
+    await printBill(tableId);
+
+    const res = await request(app)
+      .post(`/api/v1/tables/${tableId}/bill/print`)
+      .set("Authorization", `Bearer ${cashierToken}`)
+      .send({ reprint: true, reason: "Customer requested another copy" });
+    expect(res.status).toBe(403);
+  });
+
+  it("rejects a manager's reprint attempt with no reason (400), then succeeds once a reason is supplied, recording an audit entry each time", async () => {
+    const tableId = await createTable("BILL-REPRINT-MANAGER-01");
+    await sendOrder(tableId, 1);
+    await printBill(tableId);
+    const session = await prisma.tableSession.findFirstOrThrow({ where: { tableId } });
+    const originalBillPrintedAt = session.billPrintedAt;
+    expect(originalBillPrintedAt).not.toBeNull();
+
+    const noReason = await request(app)
+      .post(`/api/v1/tables/${tableId}/bill/print`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ reprint: true });
+    expect(noReason.status).toBe(400);
+
+    const firstReprint = await request(app)
+      .post(`/api/v1/tables/${tableId}/bill/print`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ reprint: true, reason: "Original bill damaged" });
+    expect(firstReprint.status).toBe(200);
+    expect(firstReprint.headers["content-type"]).toContain("application/pdf");
+
+    const secondReprint = await request(app)
+      .post(`/api/v1/tables/${tableId}/bill/print`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ reprint: true, reason: "Customer requested another copy" });
+    expect(secondReprint.status).toBe(200);
+
+    // The lock and the original print record must be untouched by either reprint —
+    // a reprint is only ever another copy, never a new print/unlock event.
+    const table = await request(app).get(`/api/v1/tables/${tableId}`).set("Authorization", `Bearer ${waiterToken}`);
+    expect(table.body.data.activeSession.billPrintedAt).toBe(originalBillPrintedAt!.toISOString());
+    expect(table.body.data.activeSession.billReprintCount).toBe(2);
+
+    const reprintLogs = await prisma.auditLog.findMany({
+      where: { entityId: session.id, action: "BILL_REPRINTED" },
+      orderBy: { createdAt: "asc" },
+    });
+    expect(reprintLogs).toHaveLength(2); // one per reprint, not just one for the whole session
+    expect(JSON.parse(reprintLogs[0]!.newValue!).reason).toBe("Original bill damaged");
+    expect(JSON.parse(reprintLogs[1]!.newValue!).reason).toBe("Customer requested another copy");
   });
 });
 

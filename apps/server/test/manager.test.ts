@@ -130,17 +130,24 @@ describe("Menu management", () => {
 });
 
 describe("User management", () => {
+  // Email is no longer part of user creation (staff sign in with a PIN, and
+  // a manager never enters or sees one — see userService.createUser, which
+  // now always generates its own placeholder) — capture the created id
+  // directly instead of a since-removed "find by the email I sent" lookup.
+  let newWaiterId: string;
+
   it("lets a manager create a waiter but not an owner", async () => {
     const okRes = await request(app)
       .post("/api/v1/users")
       .set("Authorization", `Bearer ${managerToken}`)
-      .send({ name: "New Waiter", email: "new-waiter@bitbladi.dev", pin: "1404", role: "WAITER" });
+      .send({ name: "New Waiter", pin: "1404", role: "WAITER" });
     expect(okRes.status).toBe(201);
+    newWaiterId = okRes.body.data.id;
 
     const forbidden = await request(app)
       .post("/api/v1/users")
       .set("Authorization", `Bearer ${managerToken}`)
-      .send({ name: "New Owner", email: "new-owner@bitbladi.dev", pin: "1405", role: "OWNER" });
+      .send({ name: "New Owner", pin: "1405", role: "OWNER" });
     expect(forbidden.status).toBe(403);
   });
 
@@ -148,7 +155,7 @@ describe("User management", () => {
     const res = await request(app)
       .post("/api/v1/users")
       .set("Authorization", `Bearer ${ownerToken}`)
-      .send({ name: "Second Owner", email: "second-owner@bitbladi.dev", pin: "1406", role: "OWNER" });
+      .send({ name: "Second Owner", pin: "1406", role: "OWNER" });
     expect(res.status).toBe(201);
   });
 
@@ -156,7 +163,7 @@ describe("User management", () => {
     const res = await request(app)
       .post("/api/v1/users")
       .set("Authorization", `Bearer ${managerToken}`)
-      .send({ name: "PIN Clash", email: "pin-clash@bitbladi.dev", pin: WAITER.pin, role: "WAITER" });
+      .send({ name: "PIN Clash", pin: WAITER.pin, role: "WAITER" });
     expect(res.status).toBe(409);
   });
 
@@ -169,9 +176,8 @@ describe("User management", () => {
   });
 
   it("lets a manager disable a waiter account", async () => {
-    const waiter = await prisma.user.findUniqueOrThrow({ where: { email: "new-waiter@bitbladi.dev" } });
     const res = await request(app)
-      .patch(`/api/v1/users/${waiter.id}`)
+      .patch(`/api/v1/users/${newWaiterId}`)
       .set("Authorization", `Bearer ${managerToken}`)
       .send({ isActive: false });
     expect(res.status).toBe(200);
@@ -243,6 +249,31 @@ describe("Cancellation workflow (manager-side only, 2026-09-03)", () => {
       .get("/api/v1/cancellation-requests/all")
       .set("Authorization", `Bearer ${managerToken}`);
     expect(history.body.data.some((r: { id: string }) => r.id === cancelRes.body.data.id)).toBe(true);
+  });
+
+  it("two managers cancelling the same order at the same instant — only one cancellation is recorded (§ Phase 5 gap-rectification, 2026-09-07)", async () => {
+    const tableId = await createTable("MGR-CANCEL-RACE");
+    const order = await sendOrder(tableId);
+
+    const [first, second] = await Promise.all([
+      request(app)
+        .post(`/api/v1/orders/${order.id}/cancel-request`)
+        .set("Authorization", `Bearer ${managerToken}`)
+        .send({ reason: "Manager A" }),
+      request(app)
+        .post(`/api/v1/orders/${order.id}/cancel-request`)
+        .set("Authorization", `Bearer ${ownerToken}`)
+        .send({ reason: "Owner B" }),
+    ]);
+
+    const statuses = [first.status, second.status].sort();
+    expect(statuses).toEqual([201, 409]);
+
+    const orderAfter = await prisma.order.findUniqueOrThrow({ where: { id: order.id } });
+    expect(orderAfter.status).toBe("CANCELLED");
+
+    const requestsForOrder = await prisma.cancellationRequest.findMany({ where: { orderId: order.id } });
+    expect(requestsForOrder).toHaveLength(1);
   });
 });
 

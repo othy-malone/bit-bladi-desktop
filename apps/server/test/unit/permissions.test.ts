@@ -8,13 +8,13 @@ describe("assertCanTargetRole", () => {
   });
 
   it("allows a MANAGER to target any non-OWNER role", () => {
-    for (const role of ["MANAGER", "CASHIER", "WAITER", "KITCHEN"] as const) {
+    for (const role of ["MANAGER", "CASHIER", "WAITER"] as const) {
       expect(() => assertCanTargetRole("MANAGER", role)).not.toThrow();
     }
   });
 
   it("allows an OWNER to target any role, including OWNER", () => {
-    for (const role of ["OWNER", "MANAGER", "CASHIER", "WAITER", "KITCHEN"] as const) {
+    for (const role of ["OWNER", "MANAGER", "CASHIER", "WAITER"] as const) {
       expect(() => assertCanTargetRole("OWNER", role)).not.toThrow();
     }
   });

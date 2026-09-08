@@ -1,3 +1,4 @@
+import net from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import bcrypt from "bcryptjs";
 import request from "supertest";
@@ -5,6 +6,13 @@ import { createApp } from "../src/app.js";
 import { prisma } from "../src/lib/prisma.js";
 
 const app = createApp();
+
+// A real local TCP listener standing in for the physical printer — printing
+// now does a genuine ESC/POS network write (§ real printing, product
+// decision 2026-09-07), so "succeeds once configured" has to point at
+// something actually listening, not a fake LAN IP.
+let testPrinterServer: net.Server;
+let testPrinterPort: number;
 
 // The kitchen has no screen or account (§7) — the only kitchen-order
 // endpoint left is the waiter's retry action for a KOT that failed to
@@ -66,6 +74,13 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  // Leftover printer rows here point at a now-closed local test listener —
+  // a later file's own print-success test would otherwise silently pick
+  // this dead one up via findFirst's unordered match (§ real printing,
+  // product decision 2026-09-07: no more fake success, so a stale/dead
+  // printer row now genuinely breaks another file's print attempt).
+  await prisma.printer.deleteMany({});
+  if (testPrinterServer) await new Promise<void>((resolve) => testPrinterServer.close(() => resolve()));
   await prisma.$disconnect();
 });
 
@@ -112,6 +127,10 @@ describe("POST /api/v1/kitchen/orders/:id/retry-print", () => {
       printedAt: null,
     });
     expect(res.body.data.printFailedAt).not.toBeNull();
+    // Regression check: the actual reason must reach the client response,
+    // not just the audit log — a generic "KOT PRINT FAILED" with no cause
+    // is what made every failure look identical to whoever hit Retry.
+    expect(res.body.data.printFailReason).toBe("No printer is configured for KOT");
     expect(res.body.data.items).toEqual([{ name: "Test Chicken", quantity: 2, notes: null }]);
 
     // Retry failure is audited too — same action, one row per attempt.
@@ -122,8 +141,14 @@ describe("POST /api/v1/kitchen/orders/:id/retry-print", () => {
   });
 
   it("succeeds once a kitchen printer is configured, and distinguishes the original KOT_PRINTED from a KOT_REPRINTED retry", async () => {
+    testPrinterServer = net.createServer((socket) => socket.resume());
+    await new Promise<void>((resolve) => testPrinterServer.listen(0, "127.0.0.1", () => resolve()));
+    const address = testPrinterServer.address();
+    if (address === null || typeof address === "string") throw new Error("expected an AddressInfo");
+    testPrinterPort = address.port;
+
     await prisma.printer.create({
-      data: { name: "Kitchen Printer 1", type: "ALL", ip: "192.168.1.50", port: 9100 },
+      data: { name: "Kitchen Printer 1", type: "ALL", ip: "127.0.0.1", port: testPrinterPort },
     });
 
     const created = await sendOrder(1);
