@@ -1,5 +1,13 @@
 import { prisma } from "../lib/prisma.js";
 import { logger } from "../lib/logger.js";
+import {
+  buildFormattedTicketPayload,
+  buildTicketPayload,
+  sendToNetworkPrinter,
+  ticketLinesToPlainText,
+} from "./escPosClient.js";
+import type { TicketLine } from "./escPosClient.js";
+import { sendToWindowsPrinter } from "./windowsPrintClient.js";
 import { formatMoney } from "@bit-bladi/types";
 import type { ShiftReportDto } from "@bit-bladi/types";
 
@@ -7,35 +15,150 @@ interface KitchenTicketInput {
   orderNumber: number;
   tableNumber: string;
   waiterName: string;
+  createdAt: Date;
+  // Order-level note (createOrderSchema's `notes`) — distinct from each
+  // item's own `notes` (modifiers). Previously captured on the order but
+  // never actually reached the kitchen ticket at all.
+  kitchenNote: string | null;
   items: { name: string; quantity: number; price: string; notes: string | null }[];
 }
 
-function formatKitchenTicket(input: KitchenTicketInput): string {
-  const itemsWithNotes = input.items.filter((item) => item.notes);
-  return [
-    "BIT BLADI — بت بلدي",
-    `KOT #${input.orderNumber}`,
-    `TABLE: ${input.tableNumber}`,
-    `WAITER: ${input.waiterName}`,
-    "-------------------------",
-    ...input.items.map(
-      (item) => `${item.quantity} × ${item.name}       ${formatMoney(Number(item.price) * item.quantity)}`
-    ),
-    "-------------------------",
-    "ADDITIONAL ORDER",
-    ...itemsWithNotes.map((item) => `${item.name}: ${item.notes}`),
-  ].join("\n");
+type PrinterRow = {
+  name: string;
+  connectionType: string;
+  ip: string | null;
+  port: number;
+  windowsPrinterName: string | null;
+};
+
+/**
+ * The one place that actually talks to hardware — every print* function
+ * below builds its own ticket text, then hands it here. Always logs the
+ * ticket too (useful for diagnosing a real printer that connects fine but
+ * produces garbled output), then dispatches to whichever real transport
+ * this printer is configured for and reports exactly what happened — no
+ * more "success" once a printer row exists regardless of whether it's
+ * actually reachable (§9, §32, §33: the failure/retry path only means
+ * something if failure is honest). NETWORK (Wi-Fi/Ethernet, raw TCP) and
+ * WINDOWS (USB/LPT/any locally installed printer, via the print spooler)
+ * are the two real transports — see connectionType's doc comment in
+ * schema.prisma for why both exist.
+ */
+async function dispatchToPrinter(
+  printer: PrinterRow,
+  ticket: string,
+  logLabel: string,
+  buildPayload: (text: string) => Buffer = buildTicketPayload
+): Promise<{ success: boolean; reason?: string }> {
+  logger.info(
+    { printer: printer.name, connectionType: printer.connectionType, ip: printer.ip, windowsPrinterName: printer.windowsPrinterName },
+    `\n${ticket}`
+  );
+  try {
+    const payload = buildPayload(ticket);
+    const result =
+      printer.connectionType === "WINDOWS"
+        ? await sendToWindowsPrinter(printer.windowsPrinterName ?? "", payload)
+        : await sendToNetworkPrinter(printer.ip ?? "", printer.port, payload);
+    if (!result.success) {
+      logger.error({ printer: printer.name, reason: result.reason }, `${logLabel} failed`);
+    }
+    return result;
+  } catch (err) {
+    logger.error({ err, printer: printer.name }, `${logLabel} threw unexpectedly`);
+    return { success: false, reason: err instanceof Error ? err.message : "Printer error" };
+  }
+}
+
+const SEPARATOR = "-------------------------";
+
+/**
+ * Builds the kitchen ticket as structured, styled lines (see TicketLine)
+ * instead of a plain string — bold headers/item names and centered
+ * header/footer are real ESC/POS commands on the actual printer, not just
+ * visual decoration in a log line. Deliberately no pricing on this ticket
+ * (kitchen preparation only, not a bill) and no truncation anywhere — a
+ * long item name or kitchen note just wraps on the printer's own auto-wrap,
+ * same as it always has.
+ *
+ * This restaurant currently only ever takes dine-in, table-based orders
+ * (there is no takeaway/delivery/pickup order-taking flow anywhere in the
+ * app, and no customer-name/delivery-address field on an order) — so the
+ * order-type line always reads "DINE-IN". The line is still its own small
+ * function so a future takeaway/delivery flow has one obvious place to
+ * extend, but building that flow itself is out of scope here.
+ */
+function formatOrderTypeLine(tableNumber: string): string {
+  return `TABLE ${tableNumber}                DINE-IN`;
+}
+
+function buildKitchenTicketLines(input: KitchenTicketInput): TicketLine[] {
+  const totalItems = input.items.reduce((sum, item) => sum + item.quantity, 0);
+  const time = input.createdAt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+  const lines: TicketLine[] = [
+    { blank: true },
+    { text: "BIT BLADI", align: "center", bold: true, doubleSize: true },
+    { text: "بت بلدي", align: "center" },
+    { text: "KITCHEN ORDER", align: "center", bold: true },
+    { blank: true },
+    { text: SEPARATOR },
+    { text: `KOT #${input.orderNumber}`.padEnd(20) + time, bold: true },
+    { text: formatOrderTypeLine(input.tableNumber), bold: true },
+    { text: `WAITER: ${input.waiterName}` },
+    { text: SEPARATOR },
+    { blank: true },
+  ];
+
+  input.items.forEach((item, index) => {
+    lines.push({ text: `${item.quantity} x  ${item.name}`, bold: true });
+    // A modifier/note is free text a waiter typed (no structured modifiers
+    // list exists in the data model) — split on newlines so each becomes
+    // its own bullet directly under the item it belongs to, rather than
+    // one run-on line.
+    for (const noteLine of (item.notes ?? "").split("\n").map((l) => l.trim()).filter(Boolean)) {
+      lines.push({ text: `      - ${noteLine}` });
+    }
+    if (index < input.items.length - 1) {
+      lines.push({ blank: true });
+    }
+  });
+
+  lines.push({ blank: true }, { text: SEPARATOR });
+
+  if (input.kitchenNote) {
+    lines.push(
+      { text: "SPECIAL NOTE", align: "center", bold: true },
+      { text: SEPARATOR }
+    );
+    for (const noteLine of input.kitchenNote.split("\n").map((l) => l.trim()).filter(Boolean)) {
+      lines.push({ text: noteLine, bold: true });
+    }
+    lines.push({ text: SEPARATOR });
+  }
+
+  lines.push(
+    { text: `TOTAL ITEMS: ${totalItems}`, bold: true },
+    { text: SEPARATOR },
+    { blank: true },
+    { text: "KITCHEN", align: "center", bold: true },
+    { blank: true }
+  );
+
+  return lines;
 }
 
 /**
  * PrinterService abstraction (§10, §32): business logic never talks to
- * printer hardware directly. Printing is deliberately non-blocking and
- * failure-tolerant (§9, §33) — the caller has already committed the order;
- * this only reports success/failure so printedAt/printFailedAt can be
- * recorded and a manual retry offered. There is no real ESC/POS hardware
- * in this environment, and no printer is configured until a manager adds
- * one, so this honestly reports failure rather than faking success — that
- * failure path is exactly what §9/§33 ask the UI to handle.
+ * printer hardware directly, it calls these and gets back success/failure.
+ * Printing is deliberately non-blocking and failure-tolerant (§9, §33) —
+ * the caller has already committed the order; this only reports
+ * success/failure so printedAt/printFailedAt can be recorded and a manual
+ * retry offered. Real network printing (see escPosClient.ts, product
+ * decision 2026-09-07) means failure here is now genuinely honest in both
+ * directions — no printer configured, or a printer configured but
+ * unreachable/wrong IP, both correctly report failure rather than faking
+ * success — that failure path is exactly what §9/§33 ask the UI to handle.
  */
 export async function printKitchenTicket(
   input: KitchenTicketInput
@@ -50,16 +173,10 @@ export async function printKitchenTicket(
     return { success: false, reason: "No printer is configured for KOT" };
   }
 
-  try {
-    const ticket = formatKitchenTicket(input);
-    // Network print call seam — swap for a real ESC/POS socket write to
-    // printer.ip:printer.port when hardware is available.
-    logger.info({ printer: printer.name, ip: printer.ip }, `\n${ticket}`);
-    return { success: true };
-  } catch (err) {
-    logger.error({ err, printer: printer.name }, "kitchen printer failed");
-    return { success: false, reason: "Printer error" };
-  }
+  const lines = buildKitchenTicketLines(input);
+  return dispatchToPrinter(printer, ticketLinesToPlainText(lines), "kitchen printer", () =>
+    buildFormattedTicketPayload(lines)
+  );
 }
 
 interface ReceiptTicketInput {
@@ -127,14 +244,7 @@ export async function printReceiptTicket(
     return { success: false, reason: "No printer is configured for receipts" };
   }
 
-  try {
-    const ticket = formatReceiptTicket(input);
-    logger.info({ printer: printer.name, ip: printer.ip }, `\n${ticket}`);
-    return { success: true };
-  } catch (err) {
-    logger.error({ err, printer: printer.name }, "receipt printer failed");
-    return { success: false, reason: "Printer error" };
-  }
+  return dispatchToPrinter(printer, formatReceiptTicket(input), "receipt printer");
 }
 
 function formatShiftReportTicket(report: ShiftReportDto): string {
@@ -166,7 +276,7 @@ function formatShiftReportTicket(report: ShiftReportDto): string {
     `Pending Bills:     ${report.pendingBillsCount}`,
     "",
     report.status === "BALANCED"
-      ? "SHIFT STATUS: BALANCED ✓"
+      ? "SHIFT STATUS: BALANCED"
       : [
           "SHIFT STATUS: CLOSED WITH MANAGER OVERRIDE",
           `Override reason: ${shift.overrideReason ?? "-"}`,
@@ -186,12 +296,5 @@ export async function printShiftReportTicket(
     return { success: false, reason: "No printer is configured for receipts" };
   }
 
-  try {
-    const ticket = formatShiftReportTicket(report);
-    logger.info({ printer: printer.name, ip: printer.ip }, `\n${ticket}`);
-    return { success: true };
-  } catch (err) {
-    logger.error({ err, printer: printer.name }, "shift report printer failed");
-    return { success: false, reason: "Printer error" };
-  }
+  return dispatchToPrinter(printer, formatShiftReportTicket(report), "shift report printer");
 }

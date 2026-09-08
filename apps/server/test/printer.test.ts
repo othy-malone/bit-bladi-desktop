@@ -1,3 +1,4 @@
+import net from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import bcrypt from "bcryptjs";
 import request from "supertest";
@@ -15,6 +16,16 @@ let cashierToken: string;
 let managerToken: string;
 let chickenId: string;
 
+// A real local TCP listener standing in for the physical printer — since
+// printing now does a genuine ESC/POS network write (§ real printing,
+// product decision 2026-09-07), a "prints successfully" test has to point
+// at something that's actually listening, not a fake LAN IP like 10.0.0.5
+// (which merely happened to report fake success under the old
+// logger.info-only stand-in). Every byte the app writes lands here for real.
+let testPrinterServer: net.Server;
+let testPrinterPort: number;
+const receivedByTestPrinter: Buffer[] = [];
+
 async function createTable(number: string) {
   const table = await prisma.restaurantTable.create({ data: { number, capacity: 4 } });
   return table.id;
@@ -29,6 +40,11 @@ async function sendOrder(tableId: string, quantity = 1, menuItemId = chickenId) 
 }
 
 beforeAll(async () => {
+  // A stray printer row left by another file could otherwise get picked up
+  // ahead of this file's own printer by findFirst's unordered match (see
+  // the matching afterAll comment).
+  await prisma.printer.deleteMany({});
+
   const waiterPinHash = await bcrypt.hash(WAITER.pin, 10);
   const cashierPinHash = await bcrypt.hash(CASHIER.pin, 10);
   const managerPinHash = await bcrypt.hash(MANAGER.pin, 10);
@@ -80,9 +96,24 @@ beforeAll(async () => {
   waiterToken = (await request(app).post("/api/v1/auth/login").send(WAITER)).body.data.accessToken;
   cashierToken = (await request(app).post("/api/v1/auth/login").send(CASHIER)).body.data.accessToken;
   managerToken = (await request(app).post("/api/v1/auth/login").send(MANAGER)).body.data.accessToken;
+
+  testPrinterServer = net.createServer((socket) => {
+    socket.on("data", (chunk) => receivedByTestPrinter.push(chunk));
+  });
+  await new Promise<void>((resolve) => testPrinterServer.listen(0, "127.0.0.1", () => resolve()));
+  const address = testPrinterServer.address();
+  if (address === null || typeof address === "string") throw new Error("expected an AddressInfo");
+  testPrinterPort = address.port;
 });
 
 afterAll(async () => {
+  // Leftover printer rows here point at a now-closed local test listener —
+  // a later file's own print-success test would otherwise silently pick
+  // this dead one up via findFirst's unordered match (§ real printing,
+  // product decision 2026-09-07: no more fake success, so a stale/dead
+  // printer row now genuinely breaks another file's print attempt).
+  await prisma.printer.deleteMany({});
+  await new Promise<void>((resolve) => testPrinterServer.close(() => resolve()));
   await prisma.$disconnect();
 });
 
@@ -110,20 +141,54 @@ describe("Printer settings", () => {
     expect(updated.status).toBe(200);
     expect(updated.body.data.isEnabled).toBe(false);
 
-    // Re-enable so it doesn't affect other tests sharing this printer row.
+    // Re-enable, and point it at the real local test listener — every
+    // later test in this file that expects a print to actually succeed
+    // relies on this being a reachable address, not the fake 10.0.0.5 this
+    // row was created with just to exercise the create/update endpoints.
     await request(app)
       .patch(`/api/v1/printers/${created.body.data.id}`)
       .set("Authorization", `Bearer ${managerToken}`)
-      .send({ isEnabled: true });
+      .send({ isEnabled: true, ip: "127.0.0.1", port: testPrinterPort });
   });
 });
 
 describe("One printer handles both KOT and RECEIPT (one-printer mode)", () => {
   it("prints the KOT on SEND ORDER using the single ALL-type printer", async () => {
+    receivedByTestPrinter.length = 0;
     const tableId = await createTable("PRINTER-ONE-01");
     const created = await sendOrder(tableId, 1);
     expect(created.order.kotPrintedAt).not.toBeNull();
     expect(created.order.kotPrintFailedAt).toBeNull();
+
+    // Real end-to-end proof: the actual bytes for this order reached the
+    // real TCP listener standing in for the printer, not just a DB flag.
+    await new Promise((r) => setTimeout(r, 50));
+    const receivedText = Buffer.concat(receivedByTestPrinter).toString("utf-8");
+    expect(receivedText).toContain(`KOT #${created.order.orderNumber}`);
+  });
+
+  it("includes the kitchen note and sums item quantities (not unique lines) into TOTAL ITEMS", async () => {
+    receivedByTestPrinter.length = 0;
+    const tableId = await createTable("PRINTER-NOTE-01");
+    const res = await request(app)
+      .post("/api/v1/orders")
+      .set("Authorization", `Bearer ${waiterToken}`)
+      .send({
+        tableId,
+        items: [
+          { menuItemId: chickenId, quantity: 2 },
+          { menuItemId: chickenId, quantity: 3 },
+        ],
+        notes: "PLEASE MAKE WELL DONE",
+      });
+    expect(res.body.data.order.kotPrintedAt).not.toBeNull();
+
+    await new Promise((r) => setTimeout(r, 50));
+    const receivedText = Buffer.concat(receivedByTestPrinter).toString("utf-8");
+    expect(receivedText).toContain("SPECIAL NOTE");
+    expect(receivedText).toContain("PLEASE MAKE WELL DONE");
+    // 2 + 3 = 5 total items, not "2 lines".
+    expect(receivedText).toContain("TOTAL ITEMS: 5");
   });
 
   it("prints the receipt on the same printer after payment", async () => {
@@ -169,15 +234,14 @@ describe("Additional items on an already-sent table", () => {
 });
 
 describe("GET /api/v1/orders/search", () => {
-  it("lets a waiter search too (a waiter can now settle payment directly, same as a cashier)", async () => {
+  it("rejects a waiter searching — order search is for settling payment, which is cashier/manager/owner-only", async () => {
     const tableId = await createTable("PRINTER-SEARCH-WAITER-01");
     const created = await sendOrder(tableId, 1);
 
     const res = await request(app)
       .get(`/api/v1/orders/search?orderNumber=${created.order.orderNumber}`)
       .set("Authorization", `Bearer ${waiterToken}`);
-    expect(res.status).toBe(200);
-    expect(res.body.data.tableId).toBe(tableId);
+    expect(res.status).toBe(403);
   });
 
   it("404s for an order number that doesn't exist", async () => {

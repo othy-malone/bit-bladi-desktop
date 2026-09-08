@@ -50,7 +50,7 @@ export function streamShiftReportPdf(res: Response, report: ShiftReportDto) {
   doc.moveDown();
 
   if (report.status === "BALANCED") {
-    doc.fontSize(12).text("SHIFT STATUS: BALANCED ✓", { align: "center" });
+    doc.fontSize(12).text("SHIFT STATUS: BALANCED", { align: "center" });
   } else {
     doc.fontSize(12).text("SHIFT STATUS: CLOSED WITH MANAGER OVERRIDE", { align: "center" });
     doc.fontSize(9);
