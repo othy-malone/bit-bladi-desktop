@@ -328,6 +328,7 @@ model Payment {
   voidedAt       DateTime?
   voidedById     String?
   voidedBy       User?         @relation("PaymentVoidedBy", fields: [voidedById], references: [id])
+  voidReason     String?
   idempotencyKey String?       @unique
 
   receipt Receipt?
@@ -528,14 +529,22 @@ model CashierShift {
   @@index([status])
 }
 
-// ── Inventory (foundation only — ingredient-level recipes are future work) ─
+// ── Inventory (Owner/Manager stock tracking — ingredient-level recipe
+// deduction against orders is still out of scope; a transaction is always
+// recorded by a person, never derived from an order automatically) ───────
 
 model InventoryItem {
-  id                String  @id @default(uuid())
-  name              String
+  id                String   @id @default(uuid())
+  name              String   @unique
   unit              String
-  quantityOnHand    Decimal @default(0)
-  lowStockThreshold Decimal @default(0)
+  quantityOnHand    Decimal  @default(0)
+  lowStockThreshold Decimal  @default(0)
+  // Soft-deactivation only, matching every other catalog-style model in
+  // this schema (Category/MenuItem/RestaurantTable/User) — a deactivated
+  // item's transaction history must stay intact and queryable.
+  isActive          Boolean  @default(true)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
 
   transactions InventoryTransaction[]
 }
