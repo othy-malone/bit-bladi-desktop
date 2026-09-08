@@ -1,18 +1,27 @@
-import { useCallback } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
+  AnalyticsPeriod,
   AuditLogDto,
+  BackupInfoDto,
   BusinessDayDto,
   CancellationReportRow,
   CancellationRequestDto,
+  CashBalanceDto,
+  CashWithdrawalDto,
   CategoryDto,
   DiscountDto,
+  ExpenseAnalyticsDto,
+  ExpenseCategoryDto,
+  ExpenseDto,
   MenuItemDto,
   PaginatedResponse,
+  PaymentBalancesDto,
   PaymentReportRow,
   PrinterDto,
   ProductReportRow,
   PublicUser,
+  RestaurantSettingsDto,
+  SalesAnalyticsDto,
   ShiftBalanceDto,
   ShiftDto,
   StaffReportRow,
@@ -21,28 +30,27 @@ import type {
 import type {
   ApplyDiscountInput,
   CreateCategoryInput,
+  CreateExpenseCategoryInput,
+  CreateExpenseInput,
   CreateMenuItemInput,
   CreatePrinterInput,
   CreateTableInput,
   CreateUserInput,
+  CreateWithdrawalInput,
   OverrideCloseShiftInput,
   RequestCancellationInput,
+  UpdateExpenseInput,
   UpdateMenuItemInput,
   UpdatePrinterInput,
+  UpdateSettingsInput,
   UpdateTableInput,
   UpdateUserInput,
+  VoidExpenseInput,
+  VoidWithdrawalInput,
 } from "@bit-bladi/validation";
-import { apiRequest, type RequestOptions } from "./apiClient";
+import { useAuthedRequest } from "./useAuthedRequest";
 import { useAuth } from "./AuthContext";
-
-function useAuthedRequest() {
-  const { accessToken } = useAuth();
-  return useCallback(
-    <T,>(path: string, options?: Omit<RequestOptions, "accessToken">) =>
-      apiRequest<T>(path, { ...options, accessToken }),
-    [accessToken]
-  );
-}
+import { uploadMenuItemImage } from "./receiptPdf";
 
 // ── Menu management ──────────────────────────────────────────────────
 
@@ -77,6 +85,35 @@ export function useUpdateMenuItemMutation() {
   return useMutation({
     mutationFn: ({ id, input }: { id: string; input: UpdateMenuItemInput }) =>
       request<MenuItemDto>(`/menu/items/${id}`, { method: "PATCH", body: input }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["menu"] }),
+  });
+}
+
+/**
+ * Not built on useAuthedRequest (that helper only ever sends JSON) — photo
+ * upload is a raw binary POST, see receiptPdf.ts's uploadMenuItemImage for
+ * why that lives there instead of a duplicate binary-transport helper here.
+ * `["menu"]` covers both this page's `["menu", "manage"]` and the
+ * order-taking screen's `["menu"]` query — either could be showing this
+ * item's card right now.
+ */
+export function useUploadMenuItemImageMutation() {
+  const { accessToken } = useAuth();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ itemId, file }: { itemId: string; file: File }) => {
+      if (!accessToken) throw new Error("Not signed in");
+      return uploadMenuItemImage(itemId, file, accessToken);
+    },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["menu"] }),
+  });
+}
+
+export function useDeleteMenuItemImageMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (itemId: string) => request<MenuItemDto>(`/menu/items/${itemId}/image`, { method: "DELETE" }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["menu"] }),
   });
 }
@@ -192,7 +229,8 @@ export function useOpenBusinessDayMutation() {
   const request = useAuthedRequest();
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: () => request<BusinessDayDto>("/business-days/open", { method: "POST" }),
+    mutationFn: (openingCash?: number) =>
+      request<BusinessDayDto>("/business-days/open", { method: "POST", body: { openingCash } }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["business-day"] }),
   });
 }
@@ -201,11 +239,22 @@ export function useCloseBusinessDayMutation() {
   const request = useAuthedRequest();
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: () => request<BusinessDayDto>("/business-days/close", { method: "POST" }),
+    mutationFn: (actualCashCounted?: number) =>
+      request<BusinessDayDto>("/business-days/close", { method: "POST", body: { actualCashCounted } }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["business-day"] });
       queryClient.invalidateQueries({ queryKey: ["reports"] });
+      queryClient.invalidateQueries({ queryKey: ["finance"] });
     },
+  });
+}
+
+export function useCashBalanceQuery() {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["business-day", "cash-balance"],
+    queryFn: () => request<CashBalanceDto>("/business-days/cash-balance"),
+    refetchInterval: 30_000,
   });
 }
 
@@ -339,5 +388,186 @@ export function useAuditLogQuery(cursor: string | null) {
   return useQuery({
     queryKey: ["audit", cursor],
     queryFn: () => request<PaginatedResponse<AuditLogDto>>(`/audit${cursor ? `?cursor=${cursor}` : ""}`),
+  });
+}
+
+// ── Restaurant settings ──────────────────────────────────────────────
+
+export function useRestaurantSettingsQuery() {
+  const request = useAuthedRequest();
+  return useQuery({ queryKey: ["settings"], queryFn: () => request<RestaurantSettingsDto>("/settings") });
+}
+
+export function useUpdateSettingsMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: UpdateSettingsInput) =>
+      request<RestaurantSettingsDto>("/settings", { method: "PATCH", body: input }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["settings"] }),
+  });
+}
+
+// ── Backups ──────────────────────────────────────────────────────────
+
+export function useBackupsQuery() {
+  const request = useAuthedRequest();
+  return useQuery({ queryKey: ["backups"], queryFn: () => request<BackupInfoDto[]>("/backups") });
+}
+
+export function useCreateBackupMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => request<BackupInfoDto>("/backups", { method: "POST" }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["backups"] }),
+  });
+}
+
+// ── Financial analytics (Manager Dashboard) ─────────────────────────
+
+export function useSalesAnalyticsQuery(period: AnalyticsPeriod) {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["finance", "sales-analytics", period],
+    queryFn: () => request<SalesAnalyticsDto>(`/finance/sales-analytics?period=${period}`),
+  });
+}
+
+export function useExpenseAnalyticsQuery(period: AnalyticsPeriod) {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["finance", "expense-analytics", period],
+    queryFn: () => request<ExpenseAnalyticsDto>(`/finance/expense-analytics?period=${period}`),
+  });
+}
+
+/** All-time actual balances, deliberately NOT scoped by the period selector — see PaymentBalancesDto. */
+export function usePaymentBalancesQuery() {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["finance", "payment-balances"],
+    queryFn: () => request<PaymentBalancesDto>("/finance/payment-balances"),
+  });
+}
+
+// ── Expenses & cash withdrawals ──────────────────────────────────────
+
+export function useExpenseCategoriesQuery() {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["expense-categories"],
+    queryFn: () => request<ExpenseCategoryDto[]>("/expenses/categories"),
+  });
+}
+
+export function useCreateExpenseCategoryMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: CreateExpenseCategoryInput) =>
+      request<ExpenseCategoryDto>("/expenses/categories", { method: "POST", body: input }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["expense-categories"] }),
+  });
+}
+
+export interface ExpenseFilters {
+  from?: string;
+  to?: string;
+  categoryId?: string;
+  [key: string]: string | undefined;
+}
+
+function toQueryString(filters: { [key: string]: string | undefined }): string {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) {
+    if (value) params.set(key, value);
+  }
+  const qs = params.toString();
+  return qs ? `?${qs}` : "";
+}
+
+function invalidateFinanceQueries(queryClient: ReturnType<typeof useQueryClient>) {
+  queryClient.invalidateQueries({ queryKey: ["expenses"] });
+  queryClient.invalidateQueries({ queryKey: ["finance"] });
+  queryClient.invalidateQueries({ queryKey: ["business-day", "cash-balance"] });
+}
+
+export function useExpensesQuery(filters: ExpenseFilters) {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["expenses", filters],
+    queryFn: () => request<ExpenseDto[]>(`/expenses${toQueryString(filters)}`),
+  });
+}
+
+export function useCreateExpenseMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: CreateExpenseInput) => request<ExpenseDto>("/expenses", { method: "POST", body: input }),
+    onSuccess: () => invalidateFinanceQueries(queryClient),
+  });
+}
+
+export function useUpdateExpenseMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, input }: { id: string; input: UpdateExpenseInput }) =>
+      request<ExpenseDto>(`/expenses/${id}`, { method: "PATCH", body: input }),
+    onSuccess: () => invalidateFinanceQueries(queryClient),
+  });
+}
+
+export function useVoidExpenseMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, input }: { id: string; input: VoidExpenseInput }) =>
+      request<ExpenseDto>(`/expenses/${id}/void`, { method: "POST", body: input }),
+    onSuccess: () => invalidateFinanceQueries(queryClient),
+  });
+}
+
+export interface WithdrawalFilters {
+  from?: string;
+  to?: string;
+  [key: string]: string | undefined;
+}
+
+export function useWithdrawalsQuery(filters: WithdrawalFilters) {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["withdrawals", filters],
+    queryFn: () => request<CashWithdrawalDto[]>(`/cash-withdrawals${toQueryString(filters)}`),
+  });
+}
+
+export function useCreateWithdrawalMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: CreateWithdrawalInput) =>
+      request<CashWithdrawalDto>("/cash-withdrawals", { method: "POST", body: input }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["withdrawals"] });
+      queryClient.invalidateQueries({ queryKey: ["finance"] });
+      queryClient.invalidateQueries({ queryKey: ["business-day", "cash-balance"] });
+    },
+  });
+}
+
+export function useVoidWithdrawalMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, input }: { id: string; input: VoidWithdrawalInput }) =>
+      request<CashWithdrawalDto>(`/cash-withdrawals/${id}/void`, { method: "POST", body: input }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["withdrawals"] });
+      queryClient.invalidateQueries({ queryKey: ["finance"] });
+      queryClient.invalidateQueries({ queryKey: ["business-day", "cash-balance"] });
+    },
   });
 }

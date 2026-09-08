@@ -4,6 +4,18 @@ import type { LoginResponseBody, PublicUser } from "@bit-bladi/types";
 import { apiRequest } from "./apiClient";
 
 const REFRESH_TOKEN_KEY = "bitbladi.refreshToken";
+const LAST_USER_ID_KEY = "bitbladi.lastUserId";
+
+// Whoever's session most recently ended involuntarily on this terminal (see
+// clearSession below) -- LoginPage uses this to decide whether a stashed
+// `state.from` page (RequireAuth's redirect) belongs to the person now
+// logging in, or to someone else entirely. Deliberately a plain exported
+// function reading localStorage directly, not part of AuthContextValue --
+// LoginPage needs this *before* the new session exists, so it can't come
+// from the context's own (about-to-change) user.
+export function getLastSessionUserId(): string | null {
+  return localStorage.getItem(LAST_USER_ID_KEY);
+}
 
 interface AuthContextValue {
   user: PublicUser | null;
@@ -15,6 +27,17 @@ interface AuthContextValue {
   // otherwise only updates at login, so a self-edit wouldn't show up in the
   // header until the next sign-in.
   refreshUser: () => Promise<void>;
+  // Exchanges the stored refresh token for a new access token — used by
+  // useAuthedRequest (lib/useAuthedRequest.ts) to recover from an expired
+  // access token (JWT_ACCESS_TTL defaults to 15m) mid-session, instead of
+  // every open page failing with "Couldn't load X" the moment it expires.
+  // Single-flight (see refreshPromiseRef below): if several queries hit a
+  // 401 within the same moment, they all await the one in-flight refresh
+  // rather than each spending the single-use refresh token themselves,
+  // which would make every call but the first fail and force a real
+  // logout. Throws (and clears the session) if the refresh token itself is
+  // no longer valid — that's a real "please log in again", not a bug.
+  refreshAccessToken: () => Promise<string>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -24,6 +47,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
+  // Mirrors `user` so clearSession (a stable useCallback with no deps) can
+  // always read who was actually logged in at the moment it's called,
+  // instead of a stale closed-over value.
+  const userRef = useRef<PublicUser | null>(null);
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
+
   const applySession = useCallback((data: LoginResponseBody & { refreshToken: string }) => {
     setUser(data.user);
     setAccessToken(data.accessToken);
@@ -31,6 +62,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const clearSession = useCallback(() => {
+    // Record who this was *before* nulling it out -- see
+    // getLastSessionUserId's doc comment for why LoginPage needs this.
+    if (userRef.current) {
+      localStorage.setItem(LAST_USER_ID_KEY, userRef.current.id);
+    }
     setUser(null);
     setAccessToken(null);
     localStorage.removeItem(REFRESH_TOKEN_KEY);
@@ -90,6 +126,36 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(updated);
   }, [accessToken]);
 
+  // See the AuthContextValue doc comment for why this is single-flight.
+  const refreshPromiseRef = useRef<Promise<string> | null>(null);
+  const refreshAccessToken = useCallback((): Promise<string> => {
+    if (refreshPromiseRef.current) {
+      return refreshPromiseRef.current;
+    }
+    const storedRefreshToken = localStorage.getItem(REFRESH_TOKEN_KEY);
+    if (!storedRefreshToken) {
+      clearSession();
+      return Promise.reject(new Error("No session to refresh"));
+    }
+    const promise = apiRequest<LoginResponseBody & { refreshToken: string }>("/auth/refresh", {
+      method: "POST",
+      body: { refreshToken: storedRefreshToken },
+    })
+      .then((data) => {
+        applySession(data);
+        return data.accessToken;
+      })
+      .catch((err) => {
+        clearSession();
+        throw err;
+      })
+      .finally(() => {
+        refreshPromiseRef.current = null;
+      });
+    refreshPromiseRef.current = promise;
+    return promise;
+  }, [applySession, clearSession]);
+
   const logout = useCallback(async () => {
     const storedRefreshToken = localStorage.getItem(REFRESH_TOKEN_KEY);
     clearSession();
@@ -145,7 +211,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   return (
-    <AuthContext.Provider value={{ user, accessToken, isLoading, login, logout, refreshUser }}>
+    <AuthContext.Provider
+      value={{ user, accessToken, isLoading, login, logout, refreshUser, refreshAccessToken }}
+    >
       {children}
     </AuthContext.Provider>
   );

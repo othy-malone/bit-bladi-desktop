@@ -11,6 +11,15 @@ const SOCKET_URL = API_URL.replace(/\/api\/v1\/?$/, "");
  * immediate refetch — the query's own polling interval is the source of
  * truth if the socket ever drops, so a lost connection degrades to
  * "slightly stale" rather than "broken" (§11's fallback-polling rule).
+ *
+ * Unlike apiClient.ts/receiptPdf.ts, this still connects through the
+ * WebView's own network stack (socket.io-client), not the Tauri IPC proxy —
+ * a persistent duplex connection doesn't fit that request/response bridge
+ * the way a single fetch does. In the packaged desktop app with no network
+ * adapter, this will fail to connect, same as a raw fetch() would; the
+ * fallback-polling behavior above is exactly what keeps that from being a
+ * real problem — screens still update, just on the polling interval instead
+ * of instantly.
  */
 export function useSocket(): Socket | null {
   const { accessToken } = useAuth();

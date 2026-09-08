@@ -1,4 +1,3 @@
-import { useCallback } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
   BillDto,
@@ -17,17 +16,7 @@ import type {
   TableDto,
 } from "@bit-bladi/types";
 import type { CloseShiftInput, CreateOrderInput, OpenShiftInput, RecordPaymentInput } from "@bit-bladi/validation";
-import { apiRequest, type RequestOptions } from "./apiClient";
-import { useAuth } from "./AuthContext";
-
-function useAuthedRequest() {
-  const { accessToken } = useAuth();
-  return useCallback(
-    <T,>(path: string, options?: Omit<RequestOptions, "accessToken">) =>
-      apiRequest<T>(path, { ...options, accessToken }),
-    [accessToken]
-  );
-}
+import { useAuthedRequest } from "./useAuthedRequest";
 
 export function useTablesQuery() {
   const request = useAuthedRequest();
