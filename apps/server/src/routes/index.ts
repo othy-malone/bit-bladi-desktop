@@ -16,6 +16,10 @@ import auditRoutes from "./audit.routes.js";
 import settingsRoutes from "./settings.routes.js";
 import printersRoutes from "./printers.routes.js";
 import shiftsRoutes from "./shifts.routes.js";
+import backupsRoutes from "./backups.routes.js";
+import expensesRoutes from "./expenses.routes.js";
+import cashWithdrawalsRoutes from "./cashWithdrawals.routes.js";
+import financeRoutes from "./finance.routes.js";
 
 const router = Router();
 
@@ -36,5 +40,9 @@ router.use("/audit", auditRoutes);
 router.use("/settings", settingsRoutes);
 router.use("/printers", printersRoutes);
 router.use("/shifts", shiftsRoutes);
+router.use("/backups", backupsRoutes);
+router.use("/expenses", expensesRoutes);
+router.use("/cash-withdrawals", cashWithdrawalsRoutes);
+router.use("/finance", financeRoutes);
 
 export default router;

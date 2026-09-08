@@ -4,8 +4,11 @@ import type {
   BusinessDay,
   CancellationRequest,
   CashierShift,
+  CashWithdrawal,
   Category,
   Discount,
+  Expense,
+  ExpenseCategory,
   KitchenOrder,
   KitchenOrderItem,
   MenuItem,
@@ -25,9 +28,13 @@ import type {
   BusinessDayDto,
   CancellationRequestDto,
   CancellationStatus,
+  CashWithdrawalDto,
   CategoryDto,
   DiscountDto,
   DiscountType,
+  ExpenseCategoryDto,
+  ExpenseDto,
+  ExpensePaymentMethod,
   KitchenOrderDto,
   KitchenStatus,
   MenuItemDto,
@@ -37,6 +44,7 @@ import type {
   PaymentDto,
   PaymentMethodCode,
   PrinterDto,
+  PrinterConnectionType,
   PrinterType,
   ReceiptDto,
   ShiftDto,
@@ -100,6 +108,7 @@ export function toOrderDto(order: OrderWithRelations): OrderDto {
     kotPrintFailedAt: order.kitchenOrder?.printFailedAt
       ? order.kitchenOrder.printFailedAt.toISOString()
       : null,
+    kotPrintFailReason: order.kitchenOrder?.printFailReason ?? null,
   };
 }
 
@@ -145,6 +154,7 @@ export function toKitchenOrderDto(kitchenOrder: KitchenOrderWithRelations): Kitc
     createdAt: kitchenOrder.createdAt.toISOString(),
     printedAt: kitchenOrder.printedAt ? kitchenOrder.printedAt.toISOString() : null,
     printFailedAt: kitchenOrder.printFailedAt ? kitchenOrder.printFailedAt.toISOString() : null,
+    printFailReason: kitchenOrder.printFailReason ?? null,
     items: kitchenOrder.items.map((item) => ({
       name: item.name,
       quantity: item.quantity,
@@ -189,6 +199,50 @@ export function toBusinessDayDto(day: BusinessDay & { openedBy: User; closedBy: 
     mpesaTotal: day.mpesaTotal ? day.mpesaTotal.toString() : null,
     cardTotal: day.cardTotal ? day.cardTotal.toString() : null,
     grandTotal: day.grandTotal ? day.grandTotal.toString() : null,
+    openingCash: day.openingCash.toString(),
+    expectedCash: day.expectedCash ? day.expectedCash.toString() : null,
+    actualCashCounted: day.actualCashCounted ? day.actualCashCounted.toString() : null,
+    cashDifference: day.cashDifference !== null ? day.cashDifference.toString() : null,
+  };
+}
+
+export function toExpenseCategoryDto(category: ExpenseCategory): ExpenseCategoryDto {
+  return { id: category.id, name: category.name, isDefault: category.isDefault };
+}
+
+export function toExpenseDto(
+  expense: Expense & { category: ExpenseCategory; recordedBy: User; voidedBy: User | null }
+): ExpenseDto {
+  return {
+    id: expense.id,
+    amount: expense.amount.toString(),
+    categoryId: expense.categoryId,
+    categoryName: expense.category.name,
+    description: expense.description,
+    paymentMethod: expense.paymentMethod as ExpensePaymentMethod,
+    note: expense.note,
+    recordedByName: expense.recordedBy.name,
+    createdAt: expense.createdAt.toISOString(),
+    voidedAt: expense.voidedAt ? expense.voidedAt.toISOString() : null,
+    voidedByName: expense.voidedBy?.name ?? null,
+    voidReason: expense.voidReason,
+  };
+}
+
+export function toCashWithdrawalDto(
+  withdrawal: CashWithdrawal & { recordedBy: User; voidedBy: User | null }
+): CashWithdrawalDto {
+  return {
+    id: withdrawal.id,
+    amount: withdrawal.amount.toString(),
+    paymentMethod: withdrawal.paymentMethod as PaymentMethodCode,
+    reason: withdrawal.reason,
+    note: withdrawal.note,
+    recordedByName: withdrawal.recordedBy.name,
+    createdAt: withdrawal.createdAt.toISOString(),
+    voidedAt: withdrawal.voidedAt ? withdrawal.voidedAt.toISOString() : null,
+    voidedByName: withdrawal.voidedBy?.name ?? null,
+    voidReason: withdrawal.voidReason,
   };
 }
 
@@ -292,8 +346,10 @@ export function toPrinterDto(printer: Printer): PrinterDto {
     id: printer.id,
     name: printer.name,
     type: printer.type as PrinterType,
+    connectionType: printer.connectionType as PrinterConnectionType,
     ip: printer.ip,
     port: printer.port,
+    windowsPrinterName: printer.windowsPrinterName,
     isEnabled: printer.isEnabled,
   };
 }
