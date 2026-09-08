@@ -10,6 +10,10 @@ export const createOrderSchema = z.object({
   tableId: z.string().uuid(),
   items: z.array(orderItemInputSchema).min(1, "An order needs at least one item"),
   notes: z.string().trim().max(280).optional(),
+  // Mirrors recordPaymentSchema's idempotencyKey — protects "Send Order"
+  // against a double-click, a flaky-connection retry, or the client
+  // replaying the same request (see orderService.createAndSendOrder).
+  idempotencyKey: z.string().min(1).optional(),
 });
 
 export type OrderItemInput = z.infer<typeof orderItemInputSchema>;

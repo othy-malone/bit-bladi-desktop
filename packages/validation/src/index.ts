@@ -8,3 +8,6 @@ export * from "./discount.js";
 export * from "./printer.js";
 export * from "./shift.js";
 export * from "./table.js";
+export * from "./settings.js";
+export * from "./finance.js";
+export * from "./businessDay.js";

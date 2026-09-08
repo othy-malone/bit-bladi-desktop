@@ -20,6 +20,11 @@ export const updateMenuItemSchema = z
     description: z.string().trim().max(500).optional(),
     price: z.number().positive().optional(),
     isAvailable: z.boolean().optional(),
+    // Nullable (not just optional) so a manager can explicitly clear a
+    // photo through the same endpoint — the actual upload sets this via
+    // menuImageService directly (a local file, not a pasted URL), this is
+    // only ever used to remove one.
+    imageUrl: z.string().nullable().optional(),
   })
   .refine((data) => Object.keys(data).length > 0, { message: "No fields to update" });
 

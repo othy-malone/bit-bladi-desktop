@@ -4,7 +4,6 @@ import { pinSchema } from "./auth.js";
 
 export const createUserSchema = z.object({
   name: z.string().trim().min(1).max(120),
-  email: z.string().trim().email(),
   pin: pinSchema,
   role: z.enum(ROLES),
 });

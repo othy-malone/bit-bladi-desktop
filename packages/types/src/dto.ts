@@ -1,10 +1,13 @@
 import type {
+  AnalyticsPeriod,
   BillStatus,
   CancellationStatus,
   DiscountType,
+  ExpensePaymentMethod,
   KitchenStatus,
   OrderStatus,
   PaymentMethodCode,
+  PrinterConnectionType,
   PrinterType,
   Role,
   ShiftStatus,
@@ -82,6 +85,8 @@ export interface OrderDto {
   kitchenOrderId: string | null;
   kotPrintedAt: string | null;
   kotPrintFailedAt: string | null;
+  /** Why the last print attempt failed (e.g. "connection refused", "No printer is configured for KOT"); null once printed, or if it never failed. */
+  kotPrintFailReason: string | null;
 }
 
 export interface TableDto {
@@ -130,6 +135,7 @@ export interface KitchenOrderDto {
   createdAt: string;
   printedAt: string | null;
   printFailedAt: string | null;
+  printFailReason: string | null;
   items: KitchenOrderItemDto[];
 }
 
@@ -275,6 +281,10 @@ export interface BusinessDayDto {
   mpesaTotal: string | null;
   cardTotal: string | null;
   grandTotal: string | null;
+  openingCash: string;
+  expectedCash: string | null;
+  actualCashCounted: string | null;
+  cashDifference: string | null;
 }
 
 // ── Reports ──────────────────────────────────────────────────────────
@@ -322,6 +332,131 @@ export interface CancellationReportRow {
   createdAt: string;
 }
 
+// ── Expenses & Cash Withdrawals ──────────────────────────────────────
+
+export interface ExpenseCategoryDto {
+  id: string;
+  name: string;
+  isDefault: boolean;
+}
+
+export interface ExpenseDto {
+  id: string;
+  amount: string;
+  categoryId: string;
+  categoryName: string;
+  description: string;
+  paymentMethod: ExpensePaymentMethod;
+  note: string | null;
+  recordedByName: string;
+  createdAt: string;
+  voidedAt: string | null;
+  voidedByName: string | null;
+  voidReason: string | null;
+}
+
+export interface CashWithdrawalDto {
+  id: string;
+  amount: string;
+  /** Which of the 3 payment balances this was taken from — see PaymentBalancesDto. */
+  paymentMethod: PaymentMethodCode;
+  reason: string;
+  note: string | null;
+  recordedByName: string;
+  createdAt: string;
+  voidedAt: string | null;
+  voidedByName: string | null;
+  voidReason: string | null;
+}
+
+// ── Financial analytics (Manager Dashboard) ─────────────────────────
+
+export interface SalesSeriesPointDto {
+  label: string;
+  gross: string;
+  net: string;
+}
+
+export interface ExpenseSeriesPointDto {
+  label: string;
+  amount: string;
+}
+
+export interface PaymentBreakdownRowDto {
+  methodCode: PaymentMethodCode;
+  amount: string;
+  percentage: number;
+}
+
+export interface SalesAnalyticsDto {
+  period: AnalyticsPeriod;
+  rangeLabel: string;
+  grossSales: string;
+  discounts: string;
+  netSales: string;
+  transactions: number;
+  averageTransaction: string;
+  cancelledOrders: number;
+  expenses: string;
+  cashWithdrawals: string;
+  /** netSales − expenses − cashWithdrawals — "what's actually left of the business's earnings" for this period, after money spent and money taken out. */
+  remainingEarnings: string;
+  series: SalesSeriesPointDto[];
+  paymentBreakdown: PaymentBreakdownRowDto[];
+  topSellingItems: { name: string; quantity: number; revenue: string }[];
+}
+
+export interface ExpenseCategoryBreakdownRowDto {
+  categoryName: string;
+  amount: string;
+  percentage: number;
+}
+
+export interface ExpenseAnalyticsDto {
+  period: AnalyticsPeriod;
+  rangeLabel: string;
+  totalExpenses: string;
+  series: ExpenseSeriesPointDto[];
+  byCategory: ExpenseCategoryBreakdownRowDto[];
+}
+
+/**
+ * Live preview of the current business day's cash position — used both by
+ * the dashboard (read-only) and the Close Business Day flow (where the
+ * manager then enters actualCashCounted). otherCashIncome is always "0.00"
+ * today: there is no feature yet for recording non-sales cash income, but
+ * the line is kept in the formula/UI for transparency (see
+ * financeAnalyticsService.cashBalance).
+ */
+export interface CashBalanceDto {
+  openingCash: string;
+  cashSales: string;
+  otherCashIncome: string;
+  cashExpenses: string;
+  cashWithdrawals: string;
+  expectedCash: string;
+  actualCashCounted: string | null;
+  cashDifference: string | null;
+}
+
+/**
+ * The business's current, all-time, actual balance in each payment channel
+ * — NOT scoped to the dashboard's Today/Week/Month/Year period selector
+ * (§ Payment Balances, product decision 2026-09-07). Each figure is
+ * cumulative-since-ever: total received via that method, minus every
+ * expense and withdrawal ever taken from that same method. Deliberately
+ * excludes BusinessDay.openingCash — that's a per-day physical-till float
+ * for Expected Cash reconciliation (see CashBalanceDto), not new money, and
+ * summing it across every day ever opened would double-count carried-over
+ * cash.
+ */
+export interface PaymentBalancesDto {
+  cash: string;
+  mpesa: string;
+  card: string;
+  total: string;
+}
+
 // ── Audit Log ────────────────────────────────────────────────────────
 
 export interface AuditLogDto {
@@ -346,8 +481,10 @@ export interface PrinterDto {
   id: string;
   name: string;
   type: PrinterType;
-  ip: string;
+  connectionType: PrinterConnectionType;
+  ip: string | null;
   port: number;
+  windowsPrinterName: string | null;
   isEnabled: boolean;
 }
 
@@ -359,6 +496,15 @@ export interface RestaurantSettingsDto {
   address: string;
   hours: Record<string, string>;
   socials: Record<string, string>;
+}
+
+// ── Database backups ─────────────────────────────────────────────────
+
+export interface BackupInfoDto {
+  fileName: string;
+  /** ISO timestamp */
+  createdAt: string;
+  sizeBytes: number;
 }
 
 // ── Cashier Shifts ───────────────────────────────────────────────────

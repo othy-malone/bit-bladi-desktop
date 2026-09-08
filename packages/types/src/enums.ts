@@ -61,11 +61,30 @@ export type InventoryTxType = (typeof INVENTORY_TX_TYPES)[number];
 export const PRINTER_TYPES = ["KOT", "RECEIPT", "ALL"] as const;
 export type PrinterType = (typeof PRINTER_TYPES)[number];
 
+// NETWORK: a real Wi-Fi/Ethernet thermal printer, reached over raw TCP at
+// ip:port. WINDOWS: any printer Windows already has installed under its
+// own name — the only way to reach a USB or LPT printer, which has no
+// network address at all (product decision 2026-09-07).
+export const PRINTER_CONNECTION_TYPES = ["NETWORK", "WINDOWS"] as const;
+export type PrinterConnectionType = (typeof PRINTER_CONNECTION_TYPES)[number];
+
 export const PRINT_DOCUMENT_TYPES = ["KOT", "RECEIPT"] as const;
 export type PrintDocumentType = (typeof PRINT_DOCUMENT_TYPES)[number];
 
 export const SHIFT_STATUSES = ["OPEN", "CLOSED"] as const;
 export type ShiftStatus = (typeof SHIFT_STATUSES)[number];
+
+// Product decision 2026-09-07: exactly the same 3 methods as
+// PAYMENT_METHOD_CODES — the business only ever moves money through Cash,
+// M-Pesa, or Card, and every payment-balance figure on the dashboard
+// (Payment Balances, Expected Cash) depends on that being a closed set.
+// Existing historical Expense rows with the old "OTHER" value are left
+// untouched in the database — this only stops new ones from being created.
+export const EXPENSE_PAYMENT_METHODS = PAYMENT_METHOD_CODES;
+export type ExpensePaymentMethod = PaymentMethodCode;
+
+export const ANALYTICS_PERIODS = ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"] as const;
+export type AnalyticsPeriod = (typeof ANALYTICS_PERIODS)[number];
 
 /** Permission matrix from docs/ARCHITECTURE.md §6 — enforced server-side by requireRole(). */
 export const ROLE_PERMISSIONS = {
@@ -73,13 +92,17 @@ export const ROLE_PERMISSIONS = {
   // Retrying a failed KOT print is done by whoever can create orders — there
   // is no kitchen screen/account to do it instead (§7, §9).
   RETRY_KOT_PRINT: ["OWNER", "MANAGER", "WAITER"],
-  // A waiter can also collect and record payment table-side, not only a
-  // cashier (product decision) — note this has a real accounting
-  // consequence: shiftService scopes a cashier's shift totals/expected-cash
-  // by Payment.cashierId, so a payment recorded by a WAITER (cashierId =
-  // that waiter's id) never counts toward any cashier's shift balance —
-  // only toward the day/business-day totals, which aren't shift-scoped.
-  SETTLE_PAYMENT: ["OWNER", "MANAGER", "CASHIER", "WAITER"],
+  // Cashier-side only (product decision, 2026-09-06 — reverted the earlier
+  // "waiter can also collect payment" decision): a waiter prints the bill
+  // and hands it to the customer, who pays at the cashier. A waiter must
+  // never be able to mark a bill paid or free up a table themselves.
+  SETTLE_PAYMENT: ["OWNER", "MANAGER", "CASHIER"],
+  // Deliberately narrower than SETTLE_PAYMENT — a cashier settles payment
+  // but must not be able to reprint the pre-payment bill itself (product
+  // decision, 2026-09-08: bill reprints are a manager-authorized exception,
+  // always with a reason, distinct from the waiter's one silent first
+  // print — see tableService.printBill).
+  BILL_REPRINT: ["OWNER", "MANAGER"],
   // Cancellation is manager-side only (product decision, 2026-09-03) —
   // waiters/cashiers can no longer request one; a manager cancels directly.
   REQUEST_CANCELLATION: ["OWNER", "MANAGER"],
@@ -89,7 +112,20 @@ export const ROLE_PERMISSIONS = {
   MANAGE_USERS: ["OWNER", "MANAGER"],
   MANAGE_BUSINESS_DAY: ["OWNER", "MANAGER"],
   MANAGE_PRINTERS: ["OWNER", "MANAGER"],
+  // The restaurant's name/phone/address/hours/socials shown on receipts and
+  // reports — editable, not just seeded once and left alone forever.
+  MANAGE_SETTINGS: ["OWNER", "MANAGER"],
+  // A manual "Backup Now" plus whatever triggers it automatically — same
+  // audience as the other MANAGE_* operational permissions.
+  MANAGE_BACKUP: ["OWNER", "MANAGER"],
   VIEW_REPORTS: ["OWNER", "MANAGER"],
+  // The financial dashboard (sales analytics, expenses, cash withdrawals,
+  // cash balance) — product decision 2026-09-07: manager/owner only, a
+  // waiter has no access at all and a cashier only via VIEW_DAILY_SALES's
+  // narrower today-only figures, never the full dashboard.
+  VIEW_FINANCIALS: ["OWNER", "MANAGER"],
+  MANAGE_EXPENSES: ["OWNER", "MANAGER"],
+  MANAGE_CASH_WITHDRAWALS: ["OWNER", "MANAGER"],
   // Narrower than VIEW_REPORTS on purpose: a cashier can see today's sales
   // total/transactions/payment breakdown, but not staff performance,
   // product-level, or cancellation reports (still manager/owner-only).
@@ -111,3 +147,9 @@ export const ROLE_PERMISSIONS = {
 } as const satisfies Record<string, readonly Role[]>;
 
 export type Permission = keyof typeof ROLE_PERMISSIONS;
+
+/** Client-side convenience for `ROLE_PERMISSIONS[permission].includes(role)` — the actual enforcement is always server-side (requireRole()). */
+export function hasPermission(role: Role | undefined, permission: Permission): boolean {
+  if (!role) return false;
+  return (ROLE_PERMISSIONS[permission] as readonly Role[]).includes(role);
+}
