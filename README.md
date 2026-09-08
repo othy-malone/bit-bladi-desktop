@@ -1,8 +1,10 @@
 # Bit Bladi — بت بلدي
 
-Restaurant POS and public website for Bit Bladi, a South Sudanese restaurant.
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full system design,
-database schema plan, and phased build-out.
+Restaurant POS + Kitchen + Cashier + Manager + Owner + Desktop/LAN management
+system for Bit Bladi, a South Sudanese restaurant. A public website is
+explicitly **not required** for this system — see "Public website — not
+required" below. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the
+full system design, database schema plan, and phased build-out.
 
 ## Status
 
@@ -13,14 +15,21 @@ role-based access control, base UI kit, environment configuration.
 send order → creates the order and its Kitchen Order Ticket atomically, and
 occupies the table. Verified end-to-end in a real browser, not just tests.
 
-**Phase 3 (Kitchen) complete**: kitchen queue screen with live updates over
-an authenticated, role-scoped WebSocket (falls back to polling if the
-socket drops), preparing/ready transitions, elapsed-ticket-age display, and
-a printer abstraction that honestly fails (with a Retry Print action) until
-a kitchen printer is configured — there's no real ESC/POS hardware in this
-environment, so this is the seam where that plugs in later. Verified
-end-to-end across two real browser tabs (waiter sends an order, it appears
-on the kitchen screen instantly with no manual refresh).
+**Phase 3 (Kitchen) complete, then later superseded** — kitchen queue
+screen with live updates over an authenticated, role-scoped WebSocket
+(falls back to polling if the socket drops), preparing/ready transitions,
+elapsed-ticket-age display, and a printer abstraction that honestly fails
+(with a Retry Print action) until a kitchen printer is configured. As
+originally written, "there's no real ESC/POS hardware in this environment"
+— that's no longer true (see "Real printing" below: both network and
+Windows/USB ESC/POS printing are now implemented and verified against a
+physical Xprinter XP-80). More importantly, the kitchen *screen* described
+here no longer exists: the 2026-09-03 product decision below (see
+"Post-launch changes") removed the KITCHEN role/login entirely — the
+kitchen now only ever receives a printed KOT, with no login and no screen
+of its own. Any reference elsewhere in this file to a "kitchen display" or
+"kitchen screen" describes this removed feature and should be read as
+historical, not current.
 
 **Phase 4 (Cashier) complete**: a `Bill` aggregates every unpaid order in a
 table's session (so multiple rounds settle together), supports split/partial
@@ -42,17 +51,23 @@ discounts (percentage or fixed, capped at the order subtotal), business day
 open/close with computed payment totals and a PDF report, four report views
 (product/staff/payment/cancellation), and a paginated audit log viewer.
 
-**Phase 6 (Public Website) complete**: `apps/web` is now a real site —
-Home (hero with generated food photography, brand tagline), Menu (live
-from the same `/menu` endpoint the POS uses — categories/prices always
-match), About, and Contact (phone/address/hours/socials from a new public
-`/settings` endpoint, plus an embedded OpenStreetMap view). Visually and
-architecturally separate from the POS (§46) — its own nav, its own layout,
-sharing only brand tokens and the `Button` primitive. Verified in a real
-browser across all four pages with live backend data.
+**Phase 6 (Public Website) — NOT REQUIRED / OUT OF SCOPE** (product scope
+decision, 2026-09-08 — see "Public website — not required" below).
+This section originally claimed `apps/web` was "now a real site" with
+Home/Menu/About/Contact pages sharing the `/menu` and `/settings`
+endpoints with the POS; that was false when written (corrected in the
+2026-09-07 full-system audit, §26 — `apps/web` never existed in this
+repo, only `apps/pos` and `apps/server` do) and is now moot regardless: a
+public website is an explicit non-goal for this system, not a pending
+gap. The public `/menu` and `/settings` endpoints this phase would have
+used do exist server-side and remain genuinely public/unauthenticated —
+harmless surface area, not something to remove — but no frontend for
+them is planned.
 
-**Phase 7 (Hardening) complete** except Tauri packaging (blocked — see
-"Known environment gaps" below):
+**Phase 7 (Hardening) complete**, including Tauri packaging (Rust/Cargo
+became available after this was originally written — see "Standalone
+offline desktop build" below for how `apps/pos` now ships as a real,
+self-contained Windows installer instead of a plain browser app):
 - **Security**: a general API rate limiter (in addition to the existing
   strict login limiter) and a request body size cap were added; a full
   manual pass found no hardcoded secrets, no XSS/injection surface (Prisma
@@ -70,11 +85,15 @@ browser across all four pages with live backend data.
   extracted into `apps/server/src/domain/` with dedicated unit tests
   (§39) — these run in single-digit milliseconds versus the ~1s+ of the
   integration tests that exercise the same logic through the API. A
-  Playwright E2E suite (`e2e/`) now automates the exact golden path from
-  §39 — waiter sends an order, kitchen marks it ready, cashier settles the
-  bill, table becomes available again — across three real browser
-  contexts against a dedicated, freshly-seeded database, so it's fully
-  repeatable and independent of whatever state manual testing left behind.
+  Playwright E2E suite (`e2e/`) automates the real golden path — waiter
+  sends an order, waiter prints the bill, cashier settles it, table becomes
+  available again — across two real browser contexts against a dedicated,
+  freshly-seeded database, so it's fully repeatable and independent of
+  whatever state manual testing left behind. (Corrected 2026-09-07 audit:
+  this originally described a three-context flow with a "kitchen marks it
+  ready" step; no KITCHEN role, login, or screen has ever existed in this
+  codebase — the kitchen only ever receives a printed KOT — so the test was
+  actually broken until this pass rewrote it to match reality.)
 - **Backup**: `npm run db:backup` copies the SQLite file with a timestamp
   and prunes anything older than the last 30 (see the script's own comment
   for why this is a plain-copy backup and when it's safe to run it).
@@ -104,35 +123,105 @@ Based on real usage feedback after Phase 7:
   request → separate-approve workflow. The Cancellations page is now a
   history log rather than a pending queue, since nothing is left pending.
 
-**Note on website imagery**: `apps/web/src/assets/hero.jpg` and
-`menu-header.jpg` are AI-generated placeholder photography, not real
-photos of Bit Bladi — swap them for real restaurant/food photography
-before this site goes live.
+**Note on website imagery**: moot — see "Public website — not required"
+directly below.
+
+## Public website — not required
+
+**This system does not need a public website, and building one is
+explicitly out of scope** (product scope decision, 2026-09-08). This is
+a deliberate non-goal, not a gap to fill:
+
+- `apps/web` — not required, not planned
+- Public restaurant/menu/ordering website — not required
+- SEO — not required
+- Public customer registration, contact/enquiry forms, online
+  reservations, marketing pages — not required
+
+Bit Bladi is a **Restaurant POS + Kitchen + Cashier + Manager + Owner +
+Desktop/LAN management system**. Every reference elsewhere in this file to
+"Phase 6," `apps/web`, or website imagery describes this deliberately
+out-of-scope, never-built feature — read those sections as historical
+context (what an earlier phase plan once described), not as a pending
+task. The public `/menu` and `/settings` API endpoints remain genuinely
+public/unauthenticated (harmless, and not worth removing), but nothing
+consumes them and nothing needs to.
 
 ## Known environment gaps
 
-This dev machine is missing three tools that block specific pieces of
-work — none of these are code problems, they're things to resolve on
-whatever machine picks this project up next:
-
-- **Git is not installed at all** — this project has never been under
-  version control. Install Git, then `git init`, add a first commit, and
-  treat that as priority zero before any further changes — six phases of
-  work currently exist with no history and no rollback safety net.
-- **No Rust/Cargo toolchain** — blocks packaging `apps/pos` as a Tauri
-  desktop app (§4). It runs fine as an ordinary browser app over the LAN
-  in the meantime. Once Rust is installed, follow the
-  [Tauri prerequisites guide](https://v2.tauri.app/start/prerequisites/)
-  and `npm create tauri-app` inside `apps/pos`.
 - **No Docker / local Postgres** — local dev runs on SQLite instead (see
   "Switching to Postgres" below). Install Docker (or a native Postgres)
   when it's time to move toward production.
+- **Two redundant backup mechanisms** (found in the 2026-09-07 full-system
+  audit, §26): `scripts/backup-db.mjs` is an older plain-file-copy of
+  `prisma/dev.db`, hardcoded to that path and only safe for LAN/dev use.
+  `backupService.ts`'s `VACUUM INTO`-based backup is newer, safe to run
+  against a live server (LAN or the Tauri desktop build) without risking a
+  torn read of the SQLite file, and is what the desktop app actually uses.
+  Both currently coexist undocumented as separate paths; prefer the
+  `VACUUM INTO` one, and treat `scripts/backup-db.mjs` as legacy pending a
+  decision to remove it.
+- ~~`apps/web` (the public website) does not exist~~ — not a gap, see
+  "Public website — not required" above. Listed here only because an
+  earlier audit pass first flagged it as a gap before the scope decision
+  that made it moot.
+
+(Git and Rust/Cargo were missing when this section was first written —
+both are available now: the repo is under version control, and
+`apps/pos` packages as a real Tauri desktop app, see below.)
+
+## Standalone offline desktop build
+
+`npm run tauri build` (from `apps/pos`) produces a Windows installer where
+**the server ships inside the app** — not a separate thing you run
+yourself. Concretely:
+
+- The installer bundles a portable Node.js runtime plus the built server
+  (Express, Prisma, SQLite and all) as a Tauri sidecar
+  (`apps/pos/src-tauri/src/lib.rs` spawns it on startup and kills it on
+  exit).
+- Each install gets its **own** SQLite database and JWT secrets, created
+  the first time the app runs, in that Windows user's app-data folder —
+  never anything shared with wherever it was built or with any other
+  install. Two people installing on two different computers never
+  collide, and neither needs internet access.
+- The very first launch (empty database) seeds the menu/tables/payment
+  methods with starter data and creates one **Owner** account with a
+  randomly generated PIN, written to `FIRST-RUN-OWNER-PIN.txt` next to the
+  database — there is no hardcoded/demo credential in the installer (see
+  `apps/server/src/bootstrap/firstRunSeed.ts`). Log in with that PIN, then
+  create real staff accounts from Users.
+- The embedded server binds `127.0.0.1` only (`HOST` in
+  `apps/server/src/standalone.ts`) — it is not reachable from any other
+  computer on the network, by design, unlike the LAN deployment below.
+
+To build it:
+
+```bash
+node scripts/fetch-node-sidecar.mjs   # one-time: downloads the sidecar Node runtime (not committed to git)
+cd apps/pos
+npm run tauri build
+```
+
+This runs `scripts/build-desktop.mjs` first (traces the server's actual
+runtime file graph with `@vercel/nft` into
+`apps/pos/src-tauri/resources/server` — see that script's comments for why
+a plain `npm install` there doesn't work for an npm-workspaces monorepo),
+then builds `apps/pos` itself with `VITE_API_URL` pointed at the embedded
+server (`.env.tauri`, `vite build --mode tauri`) instead of the shared
+`.env`'s LAN address. The installer lands under
+`apps/pos/src-tauri/target/release/bundle/`.
+
+`npm run tauri dev` still uses the ordinary LAN dev flow (`npm run dev`,
+a separately-running server on port 4000) — the embedded-sidecar path only
+applies to a real `tauri build`, since dev mode needs neither an installer
+nor an isolated per-install database.
 
 ## Stack
 
 - **apps/server** — Express + TypeScript API, Prisma ORM, Socket.IO
-- **apps/pos** — React + TypeScript + Vite (staff-facing; runs as a browser app for now — Tauri desktop packaging is blocked on this machine, see "Known environment gaps")
-- **apps/web** — React + TypeScript + Vite (public site)
+- **apps/pos** — React + TypeScript + Vite (staff-facing; packages as a real Windows desktop app via Tauri — see "Standalone offline desktop build" — and also still runs as an ordinary browser app for LAN deployment, see below)
+- **apps/web** — does not exist, and is not required (see "Public website — not required" above)
 - **packages/types**, **packages/validation**, **packages/ui**, **packages/config** — shared contracts/UI
 
 ## Prerequisites
@@ -157,11 +246,10 @@ node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
 npm run db:migrate   # creates prisma/dev.db and applies the schema
 npm run db:seed      # seeds dev users, tables, menu, payment methods
 
-npm run dev           # starts server (4000), pos (5173), web (5174) together
+npm run dev           # starts server (4000) and pos (5173) together
 # or individually:
 npm run dev:server
 npm run dev:pos
-npm run dev:web
 ```
 
 ### Development logins
@@ -224,46 +312,105 @@ Postgres:
 1. Run Postgres (e.g. `docker compose up -d`, which starts the instance
    defined in `docker-compose.yml`).
 2. In `prisma/schema.prisma`, change the datasource `provider` from
-   `"sqlite"` to `"postgresql"`, and convert the documented `String` enum
-   fields back to real Prisma `enum` types so Postgres enforces them
-   natively.
+   `"sqlite"` to `"postgresql"`. Converting the documented `String` enum
+   fields to real Prisma `enum` types is **optional hardening, not
+   required** — see "Actually verified against Postgres" below.
 3. Update `DATABASE_URL` in `.env` to the Postgres connection string.
-4. Run `npm run db:migrate` to generate a fresh Postgres-native migration.
+4. **The existing migration history in `prisma/migrations/` is SQLite-only
+   SQL** (`PRAGMA`, `RedefineTables`) **and cannot run against Postgres —
+   `prisma migrate deploy` will fail.** Use `npx prisma db push
+   --schema=prisma/schema.prisma` against the fresh Postgres database
+   instead (confirmed below); it applies the current schema directly
+   without needing per-database migration files. Generating a real
+   Postgres-native migration history from scratch (`prisma migrate dev`)
+   is a reasonable follow-up once Postgres is the actual target, but isn't
+   required to run correctly today.
+
+### Actually verified against Postgres (2026-09-07/08, § Phase 16 gap-rectification)
+
+This was previously an untested assumption — this pass actually did it: a
+temporary local Postgres 14 instance (portable binaries, no system
+install), `prisma db push` against it (succeeded with zero schema errors —
+every column type in this schema is already Postgres-compatible as-is),
+then the real test suite — auth, order creation (incl. idempotency and
+concurrent-request replay), kitchen, billing/payments (incl. two cashiers
+racing to settle the same bill), cancellation (incl. two managers racing
+to cancel the same order), and shift open/close — run against it for
+real. **102/102 passed.**
+
+This surfaced one genuine, previously-invisible bug, now fixed: every
+`{ isolationLevel: "Serializable" }` transaction in this codebase
+(`orderService`, `paymentService`, `cancellationService`,
+`businessDayService`, `shiftService`) is a no-op on SQLite (single-writer,
+nothing to conflict with) but a *real* isolation level on Postgres — and a
+genuine conflict there makes the losing transaction fail with Postgres's
+documented serialization-failure error (Prisma code `P2034`), which
+**nothing was catching**. On SQLite this path never fires, so it was
+invisible in all local/dev testing; on real Postgres, the losing side of
+any of these races returned a raw 500 instead of the correct outcome
+(join the table session that now exists, see the bill that's now PAID,
+etc.). Fixed with `apps/server/src/lib/serializableRetry.ts` — a small
+wrapper that retries a Serializable transaction on `P2034`, which is the
+standard, Prisma-documented way to use this isolation level; the retried
+transaction naturally re-reads the winner's committed state and produces
+the correct outcome. Verified fixed by the same 102 tests above.
+
+**Not verified**: the enum-hardening conversion (optional, see step 2
+above); a real Postgres-native migration history generated via `prisma
+migrate dev` (this pass used `db push`, which is sufficient for a fresh
+database but isn't how you'd evolve an existing production one over time);
+LAN deployment specifically with Postgres as the concurrent-multi-terminal
+backing store (verified: the schema and every service work correctly
+against Postgres, including the concurrency paths multi-terminal use would
+exercise; not separately verified: running the actual LAN topology with
+multiple real terminal processes against one Postgres instance).
 
 ## LAN deployment (restaurant server)
 
-The system is LAN-first by design (§31): the POS must keep working with
-no internet connection, since only the public website needs to be
-internet-reachable.
+The system is LAN-first by design (§31): the POS must keep working with no
+internet connection at all — there is no public website that would need
+internet-reachability (see "Public website — not required" above), so a
+fully offline LAN deployment is a complete, first-class setup, not a
+degraded one.
 
 1. On the restaurant's server machine (a small PC on the same network as
-   the POS terminals/kitchen display), install Node.js 20+, clone the
-   repo, and run through "Getting started" above — including switching to
-   Postgres per that section if this is a real deployment rather than a
-   single-terminal setup.
-2. Build for production and run the compiled server, not `npm run dev`:
+   the POS terminals), install Node.js 20+, clone the repo, and run through
+   "Getting started" above — including switching to Postgres per that
+   section if this is a real deployment rather than a single-terminal
+   setup.
+2. Build for production and run it, not `npm run dev`:
    ```bash
    npm run build
-   node --env-file=.env apps/server/dist/server.js
+   npm run start -w apps/server
    ```
+   (`start` runs via `tsx`, not the compiled `dist/server.js` directly —
+   `apps/server`'s own code is compiled by `npm run build`, but
+   `packages/types`/`packages/validation` are developed as raw TypeScript
+   with no build step of their own for the normal dev workflow, which a
+   plain `node dist/server.js` can't resolve. `tsx` handles that the same
+   way `npm run dev` already does.)
    Run this under a process manager that restarts it on crash/reboot —
-   `pm2` (`pm2 start apps/server/dist/server.js --name bitbladi`) on any
-   OS, or a native Windows Service / systemd unit.
+   `pm2` (`pm2 start "npm run start -w apps/server" --name bitbladi`) on
+   any OS, or a native Windows Service / systemd unit.
 3. Find the server machine's LAN IP (`ipconfig` / `ip addr`) and set
    `VITE_API_URL` in `.env` to `http://<that-ip>:4000/api/v1` before
    building `apps/pos`, so POS terminals on other devices can reach it.
 4. Serve the built `apps/pos/dist` (a static site) from any LAN-reachable
-   web server, or open `apps/pos/dist/index.html` directly on each
-   terminal once Tauri packaging is available (see "Known environment
-   gaps"). The kitchen display is just a browser tab pointed at the same
-   URL, per the Phase 3 design decision.
+   web server, and open that URL on each staff terminal's browser. There is
+   no separate kitchen terminal/display to set up — the kitchen only ever
+   receives a printed KOT (see the Phase 3 correction above). (This LAN
+   build is separate from the standalone Tauri installer above, which
+   embeds its own server instead of talking to one over the network — use
+   LAN mode when you actually want multiple terminals sharing one server,
+   use the Tauri installer for a single self-contained computer.)
 5. Schedule `npm run db:backup` (cron / Windows Task Scheduler) for
    after business-day close — see the script's own comment on why it
-   shouldn't run mid-shift.
-6. The public website (`apps/web`) is the one piece that should actually
-   be internet-reachable — deploy its build output to any static host,
-   separately from the LAN server, since it only ever calls the public
-   `/menu` and `/settings` endpoints.
+   shouldn't run mid-shift. Note there are currently two separate,
+   redundant backup mechanisms in this repo (`scripts/backup-db.mjs`, a
+   plain file copy, vs. `backupService.ts`'s `VACUUM INTO` used by both LAN
+   and the Tauri desktop build) — see "Known environment gaps" below.
+6. There is no public website to deploy (see "Public website — not
+   required" above) — the LAN server above is the whole deployment.
 
 ## Project structure
 
