@@ -1,30 +1,49 @@
 import { useCallback, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { Navigate, useLocation, useNavigate } from "react-router-dom";
-import { ROLE_PERMISSIONS } from "@bit-bladi/types";
-import type { Role } from "@bit-bladi/types";
-import { useAuth } from "../lib/AuthContext";
-import { ApiError } from "../lib/apiClient";
+import { hasPermission } from "@bit-bladi/types";
+import type { PublicUser } from "@bit-bladi/types";
+import { getLastSessionUserId, useAuth } from "../lib/AuthContext";
+import { ApiError, NetworkError } from "../lib/apiClient";
 import loginBg from "../assets/login-bg-restaurant.jpg";
 
+// MANUAL REGRESSION CHECK (apps/pos has no frontend test runner yet -- this
+// is the QA step until one exists): log in as a cashier/waiter, open a
+// table's order screen (a cashier/waiter-only page), leave that session's
+// access token expired long enough to force a real involuntary logout on
+// this page (or just use the explicit Log out button), then immediately log
+// in as a manager/owner. Expect: the manager dashboard shows immediately,
+// never the previous person's cashier/waiter screen. This exercises both
+// halves of the fix -- StaffHeader's explicit-logout path (never stashes
+// `from` at all) and canReturnToPath's same-user check (a stashed `from`
+// from an involuntary expiry is only honored for the same person logging
+// back in, never a different one).
 const PIN_LENGTH = 4;
 const PAD_KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "clear", "0", "back"] as const;
 
 // RequireAuth remembers whatever page bounced someone to the login screen
-// (session expired mid-shift, or the previous person logged out from there)
-// so a refresh-and-return works. But that "from" path belongs to whoever
-// was there before — blindly returning to it can drop a different, lower-
-// privileged user straight onto a page they have no access to (e.g. a
-// waiter landing on /manager or a cashier-only /bills/:id after a manager's
-// session expired there). Mirrors the same role checks the routes enforce
-// server-side (ROLE_PERMISSIONS), so login only returns you to a page your
-// own role can actually use.
-function canReturnToPath(role: Role, path: string): boolean {
+// (an involuntary session expiry mid-shift -- an explicit Log out never
+// stashes `from` at all, see StaffHeader) so that same person can pick back
+// up where they left off after logging back in. But this is a shared PIN
+// terminal: the *next* login is very often a completely different staff
+// member, and that stashed page belongs to whoever was there before, not
+// them. Two independent checks, both required:
+//   1. Same person: the id logging in now must match getLastSessionUserId()
+//      (recorded by AuthContext.clearSession right before the previous
+//      session was torn down). A different person always goes home ("/"),
+//      full stop, regardless of role or permissions.
+//   2. Even for the same person, mirror the role checks the routes enforce
+//      server-side (ROLE_PERMISSIONS) -- covers the rarer case where their
+//      own role was changed by an admin between the two logins.
+function canReturnToPath(loggedInUser: PublicUser, path: string): boolean {
+  if (loggedInUser.id !== getLastSessionUserId()) {
+    return false;
+  }
   if (path.startsWith("/manager")) {
-    return (ROLE_PERMISSIONS.VIEW_REPORTS as readonly Role[]).includes(role);
+    return hasPermission(loggedInUser.role, "VIEW_REPORTS");
   }
   if (path.startsWith("/bills/")) {
-    return (ROLE_PERMISSIONS.SETTLE_PAYMENT as readonly Role[]).includes(role);
+    return hasPermission(loggedInUser.role, "SETTLE_PAYMENT");
   }
   return true;
 }
@@ -40,7 +59,7 @@ export function LoginPage() {
     mutationFn: (value: string) => login(value),
     onSuccess: (loggedInUser) => {
       const from = (location.state as { from?: string } | null)?.from;
-      const redirectTo = from && canReturnToPath(loggedInUser.role, from) ? from : "/";
+      const redirectTo = from && canReturnToPath(loggedInUser, from) ? from : "/";
       navigate(redirectTo, { replace: true });
     },
     onError: () => setPin(""),
@@ -88,8 +107,8 @@ export function LoginPage() {
       {showPinPad ? (
         <div className="w-full max-w-lg animate-[fadeIn_0.3s_ease-out] rounded-2xl border border-white/30 bg-white/90 p-8 shadow-2xl backdrop-blur-md">
           <h1 className="text-center text-2xl font-semibold tracking-wide text-sage-green">BIT BLADI</h1>
-          <p className="text-center text-sm text-muted-gold">بت بلدي</p>
-          <div className="mx-auto my-3 h-px w-12 bg-muted-gold/50" />
+          <p className="text-center text-sm text-burgundy">بت بلدي</p>
+          <div className="mx-auto my-3 h-px w-12 bg-burgundy/50" />
           <p className="mb-4 text-center text-sm text-neutral-500">Enter your PIN</p>
 
           <div className="mb-4 flex justify-center gap-3" aria-live="polite" aria-label="PIN entry">
@@ -105,7 +124,11 @@ export function LoginPage() {
 
           {mutation.isError && (
             <p className="mb-3 text-center text-sm text-red-600" role="alert">
-              {mutation.error instanceof ApiError ? mutation.error.message : "Incorrect PIN. Try again."}
+              {mutation.error instanceof NetworkError
+                ? "Can't reach the server. Is the app still starting up?"
+                : mutation.error instanceof ApiError
+                  ? mutation.error.message
+                  : "Incorrect PIN. Try again."}
             </p>
           )}
 
@@ -117,9 +140,9 @@ export function LoginPage() {
                 onClick={() => pressKey(key)}
                 disabled={mutation.isPending}
                 aria-label={key === "back" ? "Backspace" : key === "clear" ? "Clear" : key}
-                className="flex min-h-16 items-center justify-center rounded-lg border border-soft-sage bg-white/80 text-lg font-medium text-neutral-700 transition hover:border-sage-green hover:bg-white active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sage-green disabled:opacity-50"
+                className="flex min-h-16 items-center justify-center rounded-lg border border-soft-sage bg-white/80 shadow-sm text-lg font-medium text-neutral-700 transition hover:border-sage-green hover:bg-white active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sage-green disabled:opacity-50"
               >
-                {key === "back" ? "⌫" : key === "clear" ? "C" : key}
+                {key === "back" ? "Del" : key === "clear" ? "C" : key}
               </button>
             ))}
           </div>

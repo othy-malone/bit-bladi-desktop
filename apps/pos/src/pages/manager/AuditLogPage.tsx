@@ -1,10 +1,12 @@
 import { useState } from "react";
 import { Button } from "@bit-bladi/ui";
-import { ManagerLayout } from "../../components/ManagerLayout";
+import { PageContainer } from "../../components/PageContainer";
+import { usePageHeader } from "../../lib/PageHeaderContext";
 import { useAuditLogQuery } from "../../lib/managerQueries";
 import type { AuditLogDto } from "@bit-bladi/types";
 
 export function AuditLogPage() {
+  usePageHeader(<h1 className="text-base font-semibold text-neutral-800">Audit Log</h1>);
   const [cursorStack, setCursorStack] = useState<(string | null)[]>([null]);
   const cursor = cursorStack[cursorStack.length - 1] ?? null;
   const page = useAuditLogQuery(cursor);
@@ -15,9 +17,7 @@ export function AuditLogPage() {
   const merged = page.data ? [...allItems, ...page.data.items.filter((i) => !seenIds.has(i.id))] : allItems;
 
   return (
-    <ManagerLayout>
-      <h1 className="mb-4 text-lg font-semibold text-neutral-800">Audit Log</h1>
-
+    <PageContainer wide>
       {page.isLoading && allItems.length === 0 && <p className="text-neutral-500">Loading audit log...</p>}
       {page.isError && (
         <p className="mb-3 rounded-lg bg-red-50 p-4 text-red-700" role="alert">
@@ -25,7 +25,7 @@ export function AuditLogPage() {
         </p>
       )}
 
-      <div className="overflow-x-auto rounded-lg border border-soft-sage bg-white">
+      <div className="overflow-x-auto rounded-lg border border-soft-sage bg-white shadow-sm">
         <table className="w-full text-sm">
           <thead>
             <tr className="border-b border-soft-sage text-left text-neutral-500">
@@ -61,6 +61,6 @@ export function AuditLogPage() {
           Load more
         </Button>
       )}
-    </ManagerLayout>
+    </PageContainer>
   );
 }

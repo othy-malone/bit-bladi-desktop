@@ -1,10 +1,11 @@
 import { formatMoney } from "@bit-bladi/types";
-import { StaffHeader } from "../components/StaffHeader";
+import { PageContainer } from "../components/PageContainer";
+import { usePageHeader } from "../lib/PageHeaderContext";
 import { useDailySummaryQuery } from "../lib/queries";
 
 function StatCard({ label, value }: { label: string; value: string | number }) {
   return (
-    <div className="rounded-lg border border-soft-sage bg-white p-4">
+    <div className="rounded-lg border border-soft-sage bg-white shadow-sm p-4">
       <div className="text-xs uppercase tracking-wide text-neutral-500">{label}</div>
       <div className="mt-1 text-2xl font-semibold text-neutral-800">{value}</div>
     </div>
@@ -13,14 +14,12 @@ function StatCard({ label, value }: { label: string; value: string | number }) {
 
 /** Cashier-facing view of today's sales (VIEW_DAILY_SALES) — narrower than the manager Dashboard/Reports pages, just what a cashier needs to see. */
 export function SalesTodayPage() {
+  usePageHeader(<h1 className="text-base font-semibold text-neutral-800">Sales Today</h1>);
   const summary = useDailySummaryQuery();
 
   return (
-    <div className="min-h-screen bg-warm-white">
-      <StaffHeader backTo="/tables" />
-      <main className="mx-auto max-w-xl px-4 py-6">
-        <h1 className="mb-4 text-lg font-semibold text-neutral-800">Sales Today</h1>
-
+    <PageContainer>
+      <div className="mx-auto max-w-xl">
         {summary.isLoading && <p className="text-neutral-500">Loading today's numbers...</p>}
         {summary.isError && (
           <p className="rounded-lg bg-red-50 p-4 text-red-700" role="alert">
@@ -35,7 +34,7 @@ export function SalesTodayPage() {
               <StatCard label="Transactions" value={summary.data.totalTransactions} />
             </div>
 
-            <div className="rounded-lg border border-soft-sage bg-white p-4">
+            <div className="rounded-lg border border-soft-sage bg-white shadow-sm p-4">
               <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">
                 Payment Breakdown
               </h2>
@@ -54,7 +53,7 @@ export function SalesTodayPage() {
             </div>
           </>
         )}
-      </main>
-    </div>
+      </div>
+    </PageContainer>
   );
 }

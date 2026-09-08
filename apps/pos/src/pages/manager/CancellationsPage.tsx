@@ -1,6 +1,7 @@
 import { formatMoney } from "@bit-bladi/types";
 import { StatusBadge } from "@bit-bladi/ui";
-import { ManagerLayout } from "../../components/ManagerLayout";
+import { PageContainer } from "../../components/PageContainer";
+import { usePageHeader } from "../../lib/PageHeaderContext";
 import { useAllCancellationsQuery } from "../../lib/managerQueries";
 
 /**
@@ -10,12 +11,11 @@ import { useAllCancellationsQuery } from "../../lib/managerQueries";
  * a queue.
  */
 export function CancellationsPage() {
+  usePageHeader(<h1 className="text-base font-semibold text-neutral-800">Cancellations</h1>);
   const cancellations = useAllCancellationsQuery();
 
   return (
-    <ManagerLayout>
-      <h1 className="mb-4 text-lg font-semibold text-neutral-800">Cancellations</h1>
-
+    <PageContainer>
       {cancellations.isLoading && <p className="text-neutral-500">Loading...</p>}
       {cancellations.isError && (
         <p className="rounded-lg bg-red-50 p-4 text-red-700" role="alert">
@@ -28,13 +28,13 @@ export function CancellationsPage() {
 
       <div className="space-y-3">
         {cancellations.data?.map((request) => (
-          <div key={request.id} className="rounded-lg border border-soft-sage bg-white p-4">
+          <div key={request.id} className="rounded-lg border border-soft-sage bg-white shadow-sm p-4">
             <div className="mb-1 flex items-center justify-between">
               <span className="font-medium">
                 Order #{request.orderNumber} · Table {request.tableNumber}
               </span>
               <div className="flex items-center gap-2">
-                <span className="text-muted-gold">{formatMoney(request.orderTotal)}</span>
+                <span className="text-burgundy">{formatMoney(request.orderTotal)}</span>
                 <StatusBadge status={request.status} />
               </div>
             </div>
@@ -43,6 +43,6 @@ export function CancellationsPage() {
           </div>
         ))}
       </div>
-    </ManagerLayout>
+    </PageContainer>
   );
 }

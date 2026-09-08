@@ -2,7 +2,8 @@ import { useState } from "react";
 import { ROLES } from "@bit-bladi/types";
 import type { Role } from "@bit-bladi/types";
 import { Button, StatusBadge } from "@bit-bladi/ui";
-import { ManagerLayout } from "../../components/ManagerLayout";
+import { PageContainer } from "../../components/PageContainer";
+import { usePageHeader } from "../../lib/PageHeaderContext";
 import { useAuth } from "../../lib/AuthContext";
 import { ApiError } from "../../lib/apiClient";
 import { useCreateUserMutation, useUpdateUserMutation, useUsersQuery } from "../../lib/managerQueries";
@@ -114,20 +115,19 @@ export function UserManagementPage() {
   const createUser = useCreateUserMutation();
   const updateUser = useUpdateUserMutation();
 
-  const [form, setForm] = useState({ name: "", email: "", pin: "", role: "WAITER" as Role });
+  const [form, setForm] = useState({ name: "", pin: "", role: "WAITER" as Role });
 
   function handleCreate() {
-    if (!form.name.trim() || !form.email.trim() || !PIN_PATTERN.test(form.pin)) return;
+    if (!form.name.trim() || !PIN_PATTERN.test(form.pin)) return;
     createUser.mutate(form, {
-      onSuccess: () => setForm({ name: "", email: "", pin: "", role: "WAITER" }),
+      onSuccess: () => setForm({ name: "", pin: "", role: "WAITER" }),
     });
   }
 
+  usePageHeader(<h1 className="text-base font-semibold text-neutral-800">Users</h1>);
   return (
-    <ManagerLayout>
-      <h1 className="mb-4 text-lg font-semibold text-neutral-800">Users</h1>
-
-      <div className="mb-6 rounded-lg border border-soft-sage bg-white p-4">
+    <PageContainer>
+      <div className="mb-6 rounded-lg border border-soft-sage bg-white shadow-sm p-4">
         <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">Add staff account</h2>
         {createUser.isError && (
           <p className="mb-2 text-sm text-red-700" role="alert">
@@ -139,13 +139,6 @@ export function UserManagementPage() {
             placeholder="Full name"
             value={form.name}
             onChange={(e) => setForm({ ...form, name: e.target.value })}
-            className="min-h-11 rounded-lg border border-soft-sage px-3 py-2"
-          />
-          <input
-            placeholder="Email"
-            type="email"
-            value={form.email}
-            onChange={(e) => setForm({ ...form, email: e.target.value })}
             className="min-h-11 rounded-lg border border-soft-sage px-3 py-2"
           />
           <input
@@ -178,7 +171,7 @@ export function UserManagementPage() {
 
       {users.isLoading && <p className="text-neutral-500">Loading users...</p>}
       {users.data && (
-        <div className="rounded-lg border border-soft-sage bg-white">
+        <div className="rounded-lg border border-soft-sage bg-white shadow-sm">
           {users.data.map((u) => {
             const isOwnerAndActorIsManager = u.role === "OWNER" && actor?.role === "MANAGER";
             return (
@@ -190,7 +183,6 @@ export function UserManagementPage() {
                   <div className="font-medium">
                     {u.name} <span className="text-sm text-neutral-500">({u.role})</span>
                   </div>
-                  <div className="text-sm text-neutral-500">{u.email}</div>
                 </div>
                 <div className="flex items-center gap-3">
                   <StatusBadge status={u.isActive ? "Active" : "Disabled"} tone={u.isActive ? "success" : "neutral"} />
@@ -211,6 +203,6 @@ export function UserManagementPage() {
           })}
         </div>
       )}
-    </ManagerLayout>
+    </PageContainer>
   );
 }

@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { Navigate, useNavigate, useParams } from "react-router-dom";
 import {
   DISCOUNT_TYPES,
   formatMoney,
+  hasPermission,
   moneyToDisplayNumber,
   type DiscountType,
   type PaymentMethodCode,
 } from "@bit-bladi/types";
 import { Button, StatusBadge } from "@bit-bladi/ui";
-import { StaffHeader } from "../components/StaffHeader";
+import { PageContainer } from "../components/PageContainer";
+import { usePageHeader } from "../lib/PageHeaderContext";
 import { useAuth } from "../lib/AuthContext";
 import { ApiError } from "../lib/apiClient";
 import { fetchReceiptPdf } from "../lib/receiptPdf";
@@ -115,6 +117,11 @@ export function BillPage() {
   const navigate = useNavigate();
   const { accessToken, user } = useAuth();
   const canApplyDiscounts = user?.role === "MANAGER" || user?.role === "OWNER";
+  // Defense in depth against a waiter reaching this screen by navigating to
+  // /bills/:id directly (the "Settle Bill" link itself is already hidden
+  // from them in TableOrderPage) — matches ROLE_PERMISSIONS.SETTLE_PAYMENT,
+  // which the server enforces regardless of what this page does anyway.
+  const canSettle = hasPermission(user?.role, "SETTLE_PAYMENT");
 
   const openBill = useOpenBillMutation();
   const [billId, setBillId] = useState<string | null>(null);
@@ -139,11 +146,11 @@ export function BillPage() {
   // billService), but there's no reason to fire the redundant request.
   const hasOpenedBill = useRef(false);
   useEffect(() => {
-    if (!tableId || hasOpenedBill.current) return;
+    if (!tableId || hasOpenedBill.current || !canSettle) return;
     hasOpenedBill.current = true;
     openBill.mutate(tableId, { onSuccess: (data) => setBillId(data.bill.id) });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tableId]);
+  }, [tableId, canSettle]);
 
   useEffect(() => {
     if (!bill.data) return;
@@ -176,27 +183,33 @@ export function BillPage() {
     }
   }
 
+  usePageHeader(
+    bill.data ? (
+      <>
+        <span className="text-neutral-400">/</span>
+        <span className="font-medium text-neutral-700">Table {bill.data.tableNumber}</span>
+        <StatusBadge status={bill.data.status} />
+      </>
+    ) : null
+  );
+
+  if (!canSettle) {
+    return <Navigate to={tableId ? `/tables/${tableId}` : "/"} replace />;
+  }
+
   if (openBill.isPending || bill.isLoading) {
-    return (
-      <div className="min-h-screen bg-warm-white">
-        <StaffHeader backTo="/tables" />
-        <p className="p-6 text-neutral-500">Loading bill...</p>
-      </div>
-    );
+    return <p className="p-6 text-neutral-500">Loading bill...</p>;
   }
 
   if (openBill.isError || bill.isError || !bill.data) {
     const err = openBill.error ?? bill.error;
     return (
-      <div className="min-h-screen bg-warm-white">
-        <StaffHeader backTo="/tables" />
-        <p className="p-6 text-red-700" role="alert">
-          {err instanceof ApiError ? err.message : "Couldn't load this bill."}{" "}
-          <button className="underline" onClick={() => navigate("/")}>
-            Back to tables
-          </button>
-        </p>
-      </div>
+      <p className="p-6 text-red-700" role="alert">
+        {err instanceof ApiError ? err.message : "Couldn't load this bill."}{" "}
+        <button className="underline" onClick={() => navigate("/")}>
+          Back to tables
+        </button>
+      </p>
     );
   }
 
@@ -206,19 +219,13 @@ export function BillPage() {
   const billNotYetPrinted = !billData.billPrintedAt;
 
   return (
-    <div className="min-h-screen bg-warm-white">
-      <StaffHeader backTo="/tables">
-        <span className="text-neutral-400">/</span>
-        <span className="font-medium text-neutral-700">Table {billData.tableNumber}</span>
-        <StatusBadge status={billData.status} />
-      </StaffHeader>
-
-      <main className="mx-auto max-w-2xl px-4 py-6">
+    <PageContainer>
+      <div className="mx-auto max-w-2xl">
         <button className="mb-4 text-sm text-sage-green underline" onClick={() => navigate("/")}>
           ← Back to tables
         </button>
 
-        <div className="mb-6 rounded-lg border border-soft-sage bg-white p-4">
+        <div className="mb-6 rounded-lg border border-soft-sage bg-white shadow-sm p-4">
           <h2 className="mb-3 text-center text-sm font-semibold uppercase tracking-wide text-neutral-500">
             Settle Bill
           </h2>
@@ -236,11 +243,11 @@ export function BillPage() {
           </div>
           <div className="mt-3 flex items-center justify-between border-t border-soft-sage pt-3">
             <span className="text-sm font-semibold uppercase tracking-wide text-neutral-500">Total</span>
-            <span className="text-xl font-semibold text-muted-gold">{formatMoney(billData.total)}</span>
+            <span className="text-xl font-semibold text-burgundy">{formatMoney(billData.total)}</span>
           </div>
         </div>
 
-        <div className="mb-6 rounded-lg border border-soft-sage bg-white p-4">
+        <div className="mb-6 rounded-lg border border-soft-sage bg-white shadow-sm p-4">
           <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">
             Orders on this bill
           </h2>
@@ -263,7 +270,7 @@ export function BillPage() {
                 ))}
               </ul>
               {Number(order.discountTotal) > 0 && (
-                <p className="mt-1 text-xs text-muted-gold">
+                <p className="mt-1 text-xs text-burgundy">
                   Discount applied: -{formatMoney(order.discountTotal)}
                 </p>
               )}
@@ -277,7 +284,7 @@ export function BillPage() {
 
           <div className="flex items-center justify-between border-t border-soft-sage pt-2 text-lg font-semibold">
             <span>Total</span>
-            <span className="text-muted-gold">{formatMoney(billData.total)}</span>
+            <span className="text-burgundy">{formatMoney(billData.total)}</span>
           </div>
           {Number(billData.amountPaid) > 0 && (
             <div className="mt-1 flex items-center justify-between text-sm text-neutral-500">
@@ -332,13 +339,13 @@ export function BillPage() {
           </div>
         ) : billNotYetPrinted ? (
           <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-amber-800" role="alert">
-            <p className="font-medium">⚠ Bill not printed yet</p>
+            <p className="font-medium">Bill not printed yet</p>
             <p className="mt-1 text-sm">
               The waiter needs to print this table's bill for the customer before payment can be settled.
             </p>
           </div>
         ) : (
-          <div className="rounded-lg border border-soft-sage bg-white p-4">
+          <div className="rounded-lg border border-soft-sage bg-white shadow-sm p-4">
             <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-neutral-500">
               Take payment
             </h2>
@@ -412,10 +419,10 @@ export function BillPage() {
             </Button>
           </div>
         )}
-      </main>
+      </div>
       {pdfPreview.preview && (
         <PdfPreviewOverlay url={pdfPreview.preview.url} title={pdfPreview.preview.title} onBack={pdfPreview.close} />
       )}
-    </div>
+    </PageContainer>
   );
 }

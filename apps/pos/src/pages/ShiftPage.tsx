@@ -2,7 +2,8 @@ import { useState } from "react";
 import { Navigate } from "react-router-dom";
 import { Button } from "@bit-bladi/ui";
 import { formatMoney } from "@bit-bladi/types";
-import { StaffHeader } from "../components/StaffHeader";
+import { PageContainer } from "../components/PageContainer";
+import { usePageHeader } from "../lib/PageHeaderContext";
 import { ApiError } from "../lib/apiClient";
 import { useAuth } from "../lib/AuthContext";
 import { fetchShiftReportPdf } from "../lib/receiptPdf";
@@ -38,6 +39,8 @@ export function ShiftPage() {
   // override, reset the instant a new shift actually opens.
   const [startingNewShift, setStartingNewShift] = useState(false);
 
+  usePageHeader(<h1 className="text-base font-semibold text-neutral-800">My Shift</h1>);
+
   if (user?.role !== "CASHIER") {
     return <Navigate to="/" replace />;
   }
@@ -45,11 +48,8 @@ export function ShiftPage() {
   const showOpenForm = !myShift.isLoading && (!shift || (shift.status === "CLOSED" && startingNewShift));
 
   return (
-    <div className="min-h-screen bg-warm-white">
-      <StaffHeader backTo="/tables" />
-      <main className="mx-auto max-w-xl px-4 py-6">
-        <h1 className="mb-4 text-lg font-semibold text-neutral-800">My Shift</h1>
-
+    <PageContainer>
+      <div className="mx-auto max-w-xl">
         {myShift.isLoading && <p className="text-neutral-500">Loading...</p>}
 
         {showOpenForm && <OpenShiftForm onOpened={() => setStartingNewShift(false)} />}
@@ -61,8 +61,8 @@ export function ShiftPage() {
             onStartNewShift={() => setStartingNewShift(true)}
           />
         )}
-      </main>
-    </div>
+      </div>
+    </PageContainer>
   );
 }
 
@@ -77,7 +77,7 @@ function OpenShiftForm({ onOpened }: { onOpened: () => void }) {
   }
 
   return (
-    <div className="rounded-lg border border-soft-sage bg-white p-4">
+    <div className="rounded-lg border border-soft-sage bg-white shadow-sm p-4">
       <p className="mb-3 text-sm text-neutral-600">
         No open shift yet. Enter the opening cash float to start one.
       </p>
@@ -121,13 +121,13 @@ function OpenShiftPanel({ shift }: { shift: { id: string; shiftNumber: number; o
 
   return (
     <div className="space-y-4">
-      <div className="rounded-lg border border-soft-sage bg-white p-4">
+      <div className="rounded-lg border border-soft-sage bg-white shadow-sm p-4">
         <p className="text-sm text-neutral-500">Shift #{shift.shiftNumber}</p>
         <p className="text-sm text-neutral-500">Opened: {new Date(shift.openedAt).toLocaleString()}</p>
         <p className="text-sm text-neutral-500">Opening cash: {formatMoney(shift.openingCash)}</p>
       </div>
 
-      <div className="rounded-lg border border-soft-sage bg-white p-4">
+      <div className="rounded-lg border border-soft-sage bg-white shadow-sm p-4">
         <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">Count Cash</h2>
         <input
           type="number"
@@ -171,7 +171,7 @@ function OpenShiftPanel({ shift }: { shift: { id: string; shiftNumber: number; o
                       Table {bill.tableNumber} · Waiter: {bill.waiterName ?? "-"}
                     </p>
                     <p>Total: {formatMoney(bill.total)}</p>
-                    <p>Bill: {bill.billPrintedAt ? "PRINTED ✓" : "not printed"}</p>
+                    <p>Bill: {bill.billPrintedAt ? "PRINTED" : "not printed"}</p>
                     <p>Payment: {bill.paymentStatus === "NOT_CONFIRMED" ? "NOT CONFIRMED" : "PARTIALLY PAID"}</p>
                   </li>
                 ))}
@@ -182,7 +182,7 @@ function OpenShiftPanel({ shift }: { shift: { id: string; shiftNumber: number; o
 
         {data && !data.canCloseOrPrint && (
           <div className="mt-3 rounded-lg bg-red-50 p-3 text-sm text-red-700" role="alert">
-            <p className="font-semibold">⚠ SHIFT CANNOT BE CLOSED</p>
+            <p className="font-semibold">SHIFT CANNOT BE CLOSED</p>
             <ul className="mt-1 list-disc pl-4">
               {data.blockReasons.map((reason) => (
                 <li key={reason}>{reason}</li>
@@ -192,7 +192,7 @@ function OpenShiftPanel({ shift }: { shift: { id: string; shiftNumber: number; o
         )}
 
         {data && data.canCloseOrPrint && (
-          <p className="mt-3 text-sm font-semibold text-emerald-700">✓ SHIFT BALANCED</p>
+          <p className="mt-3 text-sm font-semibold text-emerald-700">SHIFT BALANCED</p>
         )}
 
         {closeShift.isError && (
@@ -224,9 +224,9 @@ function ClosedShiftPanel({
   const data = report.data;
 
   return (
-    <div className="rounded-lg border border-soft-sage bg-white p-4">
+    <div className="rounded-lg border border-soft-sage bg-white shadow-sm p-4">
       <p className="mb-2 text-sm font-semibold text-emerald-700">
-        {data?.status === "OVERRIDDEN" ? "SHIFT CLOSED WITH MANAGER OVERRIDE" : "✓ SHIFT BALANCED"}
+        {data?.status === "OVERRIDDEN" ? "SHIFT CLOSED WITH MANAGER OVERRIDE" : "SHIFT BALANCED"}
       </p>
 
       {report.isLoading && <p className="text-neutral-500">Loading report...</p>}

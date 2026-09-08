@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { StatusBadge } from "@bit-bladi/ui";
-import { StaffHeader } from "../components/StaffHeader";
+import { PageContainer } from "../components/PageContainer";
+import { usePageHeader } from "../lib/PageHeaderContext";
 import { useFindOrderByNumberMutation, useTablesQuery } from "../lib/queries";
 import { useAuth } from "../lib/AuthContext";
 import { ApiError } from "../lib/apiClient";
@@ -26,7 +27,7 @@ function FindOrderByNumber() {
   }
 
   return (
-    <div className="mb-6 rounded-lg border border-soft-sage bg-white p-4">
+    <div className="mb-6 rounded-lg border border-soft-sage bg-white shadow-sm p-4">
       <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">Find by order #</h2>
       <div className="flex gap-2">
         <input
@@ -61,32 +62,16 @@ export function TablesPage() {
   const { user } = useAuth();
   const isCashierView = user?.role === "CASHIER";
   const canSearchOrder = user?.role === "CASHIER" || user?.role === "MANAGER" || user?.role === "OWNER";
-  // For WAITER/CASHIER this is their own role home (RoleHome) — nothing to
-  // go back to. For MANAGER/OWNER it's a screen reached via ManagerLayout's
-  // "Tables" tab, but this route renders outside ManagerLayout (no tab bar
-  // here), so without this they'd have no way back to the dashboard at all.
-  const isManagerView = user?.role === "MANAGER" || user?.role === "OWNER";
+
+  usePageHeader(
+    <h1 className="text-base font-semibold text-neutral-800">
+      {isCashierView ? "Tables — select one to settle its bill" : "Tables"}
+    </h1>
+  );
 
   return (
-    <div className="min-h-screen bg-warm-white">
-      <StaffHeader backTo={isManagerView ? "/manager" : undefined} />
-      <main className="mx-auto max-w-3xl px-4 py-6">
-        <div className="mb-4 flex items-center justify-between">
-          <h1 className="text-lg font-semibold text-neutral-800">
-            {isCashierView ? "Tables — select one to settle its bill" : "Tables"}
-          </h1>
-          {isCashierView && (
-            <div className="flex gap-3">
-              <button className="text-sm text-sage-green underline" onClick={() => navigate("/sales-today")}>
-                Sales Today
-              </button>
-              <button className="text-sm text-sage-green underline" onClick={() => navigate("/shift")}>
-                My Shift
-              </button>
-            </div>
-          )}
-        </div>
-
+    <PageContainer>
+      <div className="mx-auto max-w-3xl">
         {canSearchOrder && <FindOrderByNumber />}
 
         {isLoading && <p className="text-neutral-500">Loading tables...</p>}
@@ -110,7 +95,7 @@ export function TablesPage() {
                   key={table.id}
                   disabled={disabled}
                   onClick={() => navigate(isCashierView ? `/bills/${table.id}` : `/tables/${table.id}`)}
-                  className="flex min-h-24 flex-col items-center justify-center gap-2 rounded-xl border border-soft-sage bg-white p-4 text-center transition hover:border-sage-green focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sage-green disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-soft-sage"
+                  className="flex min-h-24 flex-col items-center justify-center gap-2 rounded-xl border border-soft-sage bg-white shadow-sm p-4 text-center transition hover:border-sage-green focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sage-green disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-soft-sage"
                 >
                   <span className="text-lg font-semibold text-neutral-800">{table.number}</span>
                   <StatusBadge status={table.status} />
@@ -119,7 +104,7 @@ export function TablesPage() {
             })}
           </div>
         )}
-      </main>
-    </div>
+      </div>
+    </PageContainer>
   );
 }

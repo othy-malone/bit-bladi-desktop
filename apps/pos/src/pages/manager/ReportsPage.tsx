@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
 import { formatMoney } from "@bit-bladi/types";
 import { Button, StatusBadge } from "@bit-bladi/ui";
-import { ManagerLayout } from "../../components/ManagerLayout";
+import { PageContainer } from "../../components/PageContainer";
+import { usePageHeader } from "../../lib/PageHeaderContext";
 import {
   useCancellationReportQuery,
   usePaymentReportQuery,
@@ -36,21 +37,22 @@ function SectionBody({
 }
 
 export function ReportsPage() {
+  usePageHeader(
+    <div className="flex w-full items-center justify-between">
+      <h1 className="text-base font-semibold text-neutral-800">Reports</h1>
+      <Button variant="secondary" onClick={() => window.print()}>
+        Print
+      </Button>
+    </div>
+  );
   const products = useProductReportQuery();
   const staff = useStaffReportQuery();
   const payments = usePaymentReportQuery();
   const cancellations = useCancellationReportQuery();
 
   return (
-    <ManagerLayout>
-      <div className="mb-4 flex items-center justify-between">
-        <h1 className="text-lg font-semibold text-neutral-800">Reports</h1>
-        <Button variant="secondary" onClick={() => window.print()}>
-          Print
-        </Button>
-      </div>
-
-      <section className="mb-6 rounded-lg border border-soft-sage bg-white p-4">
+    <PageContainer>
+      <section className="mb-6 rounded-lg border border-soft-sage bg-white shadow-sm p-4">
         <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">Product Report</h2>
         <SectionBody
           isLoading={products.isLoading}
@@ -79,7 +81,7 @@ export function ReportsPage() {
         </SectionBody>
       </section>
 
-      <section className="mb-6 rounded-lg border border-soft-sage bg-white p-4">
+      <section className="mb-6 rounded-lg border border-soft-sage bg-white shadow-sm p-4">
         <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">Staff Report</h2>
         <SectionBody
           isLoading={staff.isLoading}
@@ -110,7 +112,7 @@ export function ReportsPage() {
         </SectionBody>
       </section>
 
-      <section className="mb-6 rounded-lg border border-soft-sage bg-white p-4">
+      <section className="mb-6 rounded-lg border border-soft-sage bg-white shadow-sm p-4">
         <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">Payment Report</h2>
         <SectionBody
           isLoading={payments.isLoading}
@@ -131,7 +133,7 @@ export function ReportsPage() {
         </SectionBody>
       </section>
 
-      <section className="rounded-lg border border-soft-sage bg-white p-4">
+      <section className="rounded-lg border border-soft-sage bg-white shadow-sm p-4">
         <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">
           Cancellation Report
         </h2>
@@ -159,6 +161,6 @@ export function ReportsPage() {
           </div>
         </SectionBody>
       </section>
-    </ManagerLayout>
+    </PageContainer>
   );
 }

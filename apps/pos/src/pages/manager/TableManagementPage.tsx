@@ -1,7 +1,8 @@
 import { useState } from "react";
 import type { TableDto } from "@bit-bladi/types";
 import { Button, StatusBadge } from "@bit-bladi/ui";
-import { ManagerLayout } from "../../components/ManagerLayout";
+import { PageContainer } from "../../components/PageContainer";
+import { usePageHeader } from "../../lib/PageHeaderContext";
 import { ApiError } from "../../lib/apiClient";
 import { useCreateTableMutation, useTablesForManagementQuery, useUpdateTableMutation } from "../../lib/managerQueries";
 
@@ -49,16 +50,16 @@ export function TableManagementPage() {
     );
   }
 
+  usePageHeader(<h1 className="text-base font-semibold text-neutral-800">Tables</h1>);
   return (
-    <ManagerLayout>
-      <h1 className="mb-4 text-lg font-semibold text-neutral-800">Tables</h1>
+    <PageContainer>
       <p className="mb-4 text-sm text-neutral-500">
         Add or remove tables from the floor. Removing a table only hides it from the staff tables grid — its
         past orders/bills are kept, and it can be restored any time. A currently-occupied table can't be
         removed.
       </p>
 
-      <div className="mb-6 rounded-lg border border-soft-sage bg-white p-4">
+      <div className="mb-6 rounded-lg border border-soft-sage bg-white shadow-sm p-4">
         <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">Add a table</h2>
         {createTable.isError && (
           <p className="mb-2 text-sm text-red-700" role="alert">
@@ -86,7 +87,7 @@ export function TableManagementPage() {
         </div>
       </div>
 
-      <div className="rounded-lg border border-soft-sage bg-white p-4">
+      <div className="rounded-lg border border-soft-sage bg-white shadow-sm p-4">
         <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">All tables</h2>
         {tables.isLoading && <p className="text-sm text-neutral-500">Loading tables...</p>}
         {tables.isError && (
@@ -99,6 +100,6 @@ export function TableManagementPage() {
           <TableRow key={table.id} table={table} />
         ))}
       </div>
-    </ManagerLayout>
+    </PageContainer>
   );
 }

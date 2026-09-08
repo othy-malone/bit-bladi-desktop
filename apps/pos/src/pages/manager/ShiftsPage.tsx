@@ -2,7 +2,8 @@ import { useState } from "react";
 import { Button, StatusBadge } from "@bit-bladi/ui";
 import { formatMoney } from "@bit-bladi/types";
 import type { ShiftDto } from "@bit-bladi/types";
-import { ManagerLayout } from "../../components/ManagerLayout";
+import { PageContainer } from "../../components/PageContainer";
+import { usePageHeader } from "../../lib/PageHeaderContext";
 import { useAuth } from "../../lib/AuthContext";
 import { ApiError } from "../../lib/apiClient";
 import { fetchShiftReportPdf } from "../../lib/receiptPdf";
@@ -20,14 +21,13 @@ import {
  * with a reason, always audited (shiftService.overrideClose), never silent.
  */
 export function ShiftsPage() {
+  usePageHeader(<h1 className="text-base font-semibold text-neutral-800">Cashier Shifts</h1>);
   const { accessToken } = useAuth();
   const [filter, setFilter] = useState<"OPEN" | "CLOSED" | undefined>(undefined);
   const shifts = useShiftsQuery(filter);
 
   return (
-    <ManagerLayout>
-      <h1 className="mb-4 text-lg font-semibold text-neutral-800">Cashier Shifts</h1>
-
+    <PageContainer>
       <div className="mb-4 flex gap-2">
         {(["ALL", "OPEN", "CLOSED"] as const).map((option) => (
           <button
@@ -52,7 +52,7 @@ export function ShiftsPage() {
           <ShiftRow key={shift.id} shift={shift} accessToken={accessToken} />
         ))}
       </div>
-    </ManagerLayout>
+    </PageContainer>
   );
 }
 
@@ -61,7 +61,7 @@ function ShiftRow({ shift, accessToken }: { shift: ShiftDto; accessToken: string
   const pdfPreview = usePdfPreview();
 
   return (
-    <div className="rounded-lg border border-soft-sage bg-white p-4">
+    <div className="rounded-lg border border-soft-sage bg-white shadow-sm p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <p className="font-medium text-neutral-800">

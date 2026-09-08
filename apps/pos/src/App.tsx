@@ -4,6 +4,7 @@ import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { AuthProvider } from "./lib/AuthContext";
 import { RequireAuth } from "./components/RequireAuth";
 import { RoleHome } from "./components/RoleHome";
+import { AppShell } from "./components/AppShell";
 import { LoginPage } from "./pages/LoginPage";
 
 // Route-level code splitting (§44): a waiter never loads the manager
@@ -45,6 +46,12 @@ const ManagerShiftsPage = lazy(() =>
 const TableManagementPage = lazy(() =>
   import("./pages/manager/TableManagementPage").then((m) => ({ default: m.TableManagementPage }))
 );
+const SettingsPage = lazy(() =>
+  import("./pages/manager/SettingsPage").then((m) => ({ default: m.SettingsPage }))
+);
+const ExpensesPage = lazy(() =>
+  import("./pages/manager/ExpensesPage").then((m) => ({ default: m.ExpensesPage }))
+);
 
 function RouteLoading() {
   return <div className="flex min-h-screen items-center justify-center bg-warm-white text-neutral-500">Loading...</div>;
@@ -53,7 +60,9 @@ function RouteLoading() {
 function Protected({ children }: { children: ReactNode }) {
   return (
     <RequireAuth>
-      <Suspense fallback={<RouteLoading />}>{children}</Suspense>
+      <AppShell>
+        <Suspense fallback={<RouteLoading />}>{children}</Suspense>
+      </AppShell>
     </RequireAuth>
   );
 }
@@ -165,6 +174,22 @@ export function App() {
             element={
               <Protected>
                 <TableManagementPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/manager/settings"
+            element={
+              <Protected>
+                <SettingsPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/manager/expenses"
+            element={
+              <Protected>
+                <ExpensesPage />
               </Protected>
             }
           />
