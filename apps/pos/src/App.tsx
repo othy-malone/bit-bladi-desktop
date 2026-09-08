@@ -52,6 +52,9 @@ const SettingsPage = lazy(() =>
 const ExpensesPage = lazy(() =>
   import("./pages/manager/ExpensesPage").then((m) => ({ default: m.ExpensesPage }))
 );
+const InventoryPage = lazy(() =>
+  import("./pages/manager/InventoryPage").then((m) => ({ default: m.InventoryPage }))
+);
 
 function RouteLoading() {
   return <div className="flex min-h-screen items-center justify-center bg-warm-white text-neutral-500">Loading...</div>;
@@ -190,6 +193,14 @@ export function App() {
             element={
               <Protected>
                 <ExpensesPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/manager/inventory"
+            element={
+              <Protected>
+                <InventoryPage />
               </Protected>
             }
           />

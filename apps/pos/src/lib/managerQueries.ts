@@ -13,6 +13,8 @@ import type {
   ExpenseAnalyticsDto,
   ExpenseCategoryDto,
   ExpenseDto,
+  InventoryItemDto,
+  InventoryTransactionDto,
   MenuItemDto,
   PaginatedResponse,
   PaymentBalancesDto,
@@ -32,14 +34,17 @@ import type {
   CreateCategoryInput,
   CreateExpenseCategoryInput,
   CreateExpenseInput,
+  CreateInventoryItemInput,
   CreateMenuItemInput,
   CreatePrinterInput,
   CreateTableInput,
   CreateUserInput,
   CreateWithdrawalInput,
   OverrideCloseShiftInput,
+  RecordInventoryTransactionInput,
   RequestCancellationInput,
   UpdateExpenseInput,
+  UpdateInventoryItemInput,
   UpdateMenuItemInput,
   UpdatePrinterInput,
   UpdateSettingsInput,
@@ -569,5 +574,63 @@ export function useVoidWithdrawalMutation() {
       queryClient.invalidateQueries({ queryKey: ["finance"] });
       queryClient.invalidateQueries({ queryKey: ["business-day", "cash-balance"] });
     },
+  });
+}
+
+// ── Inventory (Owner/Manager stock tracking) ────────────────────────
+
+export function useInventoryItemsQuery(includeInactive = false) {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["inventory", "items", includeInactive],
+    queryFn: () => request<InventoryItemDto[]>(`/inventory/items${includeInactive ? "?includeInactive=true" : ""}`),
+  });
+}
+
+export function useCreateInventoryItemMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: CreateInventoryItemInput) =>
+      request<InventoryItemDto>("/inventory/items", { method: "POST", body: input }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["inventory"] }),
+  });
+}
+
+export function useUpdateInventoryItemMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, input }: { id: string; input: UpdateInventoryItemInput }) =>
+      request<InventoryItemDto>(`/inventory/items/${id}`, { method: "PATCH", body: input }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["inventory"] }),
+  });
+}
+
+export interface InventoryTransactionFilters {
+  itemId?: string;
+  from?: string;
+  to?: string;
+  [key: string]: string | undefined;
+}
+
+export function useInventoryTransactionsQuery(filters: InventoryTransactionFilters) {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["inventory", "transactions", filters],
+    queryFn: () => request<InventoryTransactionDto[]>(`/inventory/transactions${toQueryString(filters)}`),
+  });
+}
+
+export function useRecordInventoryTransactionMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ itemId, input }: { itemId: string; input: RecordInventoryTransactionInput }) =>
+      request<{ item: InventoryItemDto; transaction: InventoryTransactionDto }>(
+        `/inventory/items/${itemId}/transactions`,
+        { method: "POST", body: input }
+      ),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["inventory"] }),
   });
 }
