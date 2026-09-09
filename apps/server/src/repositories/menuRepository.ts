@@ -48,3 +48,16 @@ export function updateMenuItem(
 export function findMenuItemById(id: string) {
   return prisma.menuItem.findUnique({ where: { id } });
 }
+
+/** OrderItem.menuItemId has no onDelete: SetNull — a real hard delete while order history exists would just throw a raw FK error, so the service checks this first and turns it into a clear conflict instead. */
+export function countOrderItemsForMenuItem(id: string) {
+  return prisma.orderItem.count({ where: { menuItemId: id } });
+}
+
+/** Only ever reachable once the order-history check above has passed — MenuItemModifier rows carry no history of their own (OrderItemModifier already snapshots name/price), safe to drop alongside the item itself. */
+export function deleteMenuItem(id: string) {
+  return prisma.$transaction([
+    prisma.menuItemModifier.deleteMany({ where: { menuItemId: id } }),
+    prisma.menuItem.delete({ where: { id } }),
+  ]);
+}

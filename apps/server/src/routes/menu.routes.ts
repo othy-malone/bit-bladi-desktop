@@ -34,6 +34,7 @@ router.patch(
   validateBody(updateMenuItemSchema),
   asyncHandler(menuController.updateMenuItemHandler)
 );
+router.delete("/items/:id", requireAuth, canManageMenu, asyncHandler(menuController.deleteMenuItemHandler));
 
 // Raw image bytes, not JSON — scoped to just this route so the app-wide
 // express.json() parser (which ignores non-JSON content types anyway) never

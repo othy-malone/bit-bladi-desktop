@@ -10,6 +10,7 @@ import {
   useCreateCategoryMutation,
   useCreateMenuItemMutation,
   useDeleteMenuItemImageMutation,
+  useDeleteMenuItemMutation,
   useMenuManagementQuery,
   useUpdateMenuItemMutation,
   useUploadMenuItemImageMutation,
@@ -100,6 +101,47 @@ function ItemPhotoControl({ item, categoryName }: { item: MenuItemDto; categoryN
   );
 }
 
+/**
+ * Only ever shown on an already-disabled item (see MenuItemCard below) —
+ * the server independently refuses to delete an available item, or one
+ * with real order history, but surfacing the "Disable" step as a
+ * precondition here means a manager only hits that second, less obvious
+ * rejection (order history) on an item actually worth trying to delete.
+ */
+function DeleteItemControl({ item }: { item: MenuItemDto }) {
+  const deleteItem = useDeleteMenuItemMutation();
+  const [confirming, setConfirming] = useState(false);
+
+  if (!confirming) {
+    return (
+      <button className="text-xs font-medium text-red-600 underline" onClick={() => setConfirming(true)}>
+        Delete
+      </button>
+    );
+  }
+
+  return (
+    <div className="flex items-center gap-1.5">
+      <span className="text-xs text-neutral-500">Delete permanently?</span>
+      <button
+        className="text-xs font-medium text-red-600 underline disabled:text-neutral-300"
+        disabled={deleteItem.isPending}
+        onClick={() => deleteItem.mutate(item.id)}
+      >
+        {deleteItem.isPending ? "Deleting..." : "Confirm"}
+      </button>
+      <button className="text-xs text-neutral-500 underline" onClick={() => setConfirming(false)} disabled={deleteItem.isPending}>
+        Cancel
+      </button>
+      {deleteItem.isError && (
+        <p className="w-full text-xs text-red-600" role="alert">
+          {deleteItem.error instanceof ApiError ? deleteItem.error.message : "Couldn't delete this item."}
+        </p>
+      )}
+    </div>
+  );
+}
+
 function MenuItemCard({ item, categoryName }: { item: MenuItemDto; categoryName: string }) {
   const updateItem = useUpdateMenuItemMutation();
   const [editing, setEditing] = useState(false);
@@ -148,6 +190,11 @@ function MenuItemCard({ item, categoryName }: { item: MenuItemDto; categoryName:
             {item.isAvailable ? "Disable" : "Enable"}
           </button>
         </div>
+        {!item.isAvailable && (
+          <div className="border-t border-soft-sage/60 pt-2">
+            <DeleteItemControl item={item} />
+          </div>
+        )}
       </div>
     </div>
   );

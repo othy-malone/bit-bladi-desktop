@@ -79,3 +79,8 @@ export async function deleteMenuItemImageHandler(req: Request, res: Response) {
   const item = await menuImageService.deleteMenuItemImage(req.params.id!, req.user!.id, requestContext(req));
   res.json({ data: item });
 }
+
+export async function deleteMenuItemHandler(req: Request, res: Response) {
+  await menuService.deleteMenuItem(req.params.id!, req.user!.id, requestContext(req));
+  res.status(204).send();
+}

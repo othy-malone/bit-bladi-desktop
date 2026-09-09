@@ -127,6 +127,95 @@ describe("Menu management", () => {
       .find((i: { id: string }) => i.id === item.body.data.id);
     expect(found.isAvailable).toBe(false);
   });
+
+  it("rejects a waiter deleting an item, and rejects deleting one that's still available", async () => {
+    const cat = await request(app)
+      .post("/api/v1/menu/categories")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ name: "Delete Test Category A" });
+    const item = await request(app)
+      .post("/api/v1/menu/items")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ categoryId: cat.body.data.id, name: "Never Ordered Dish", price: 200 });
+
+    const waiterAttempt = await request(app)
+      .delete(`/api/v1/menu/items/${item.body.data.id}`)
+      .set("Authorization", `Bearer ${waiterToken}`);
+    expect(waiterAttempt.status).toBe(403);
+
+    const stillAvailable = await request(app)
+      .delete(`/api/v1/menu/items/${item.body.data.id}`)
+      .set("Authorization", `Bearer ${managerToken}`);
+    expect(stillAvailable.status).toBe(409);
+  });
+
+  it("rejects deleting a disabled item that has real order history", async () => {
+    const cat = await request(app)
+      .post("/api/v1/menu/categories")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ name: "Delete Test Category B" });
+    const item = await request(app)
+      .post("/api/v1/menu/items")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ categoryId: cat.body.data.id, name: "Discontinued Dish", price: 300 });
+    const itemId = item.body.data.id;
+
+    const tableId = await createTable("MENU-DELETE-HISTORY-01");
+    await request(app)
+      .post("/api/v1/orders")
+      .set("Authorization", `Bearer ${waiterToken}`)
+      .send({ tableId, items: [{ menuItemId: itemId, quantity: 1 }] });
+
+    await request(app)
+      .patch(`/api/v1/menu/items/${itemId}`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ isAvailable: false });
+
+    const deleteAttempt = await request(app)
+      .delete(`/api/v1/menu/items/${itemId}`)
+      .set("Authorization", `Bearer ${managerToken}`);
+    expect(deleteAttempt.status).toBe(409);
+    expect(deleteAttempt.body.error.message).toMatch(/ordered before/);
+
+    // Confirmed still there — the rejected attempt must not have removed it.
+    const managementView = await request(app)
+      .get("/api/v1/menu/manage")
+      .set("Authorization", `Bearer ${managerToken}`);
+    const stillExists = managementView.body.data
+      .flatMap((c: { items: { id: string }[] }) => c.items)
+      .some((i: { id: string }) => i.id === itemId);
+    expect(stillExists).toBe(true);
+  });
+
+  it("lets a manager delete a disabled item that was never ordered", async () => {
+    const cat = await request(app)
+      .post("/api/v1/menu/categories")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ name: "Delete Test Category C" });
+    const item = await request(app)
+      .post("/api/v1/menu/items")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ categoryId: cat.body.data.id, name: "Duplicate Entry Mistake", price: 100 });
+    const itemId = item.body.data.id;
+
+    await request(app)
+      .patch(`/api/v1/menu/items/${itemId}`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ isAvailable: false });
+
+    const deleteRes = await request(app)
+      .delete(`/api/v1/menu/items/${itemId}`)
+      .set("Authorization", `Bearer ${managerToken}`);
+    expect(deleteRes.status).toBe(204);
+
+    const managementView = await request(app)
+      .get("/api/v1/menu/manage")
+      .set("Authorization", `Bearer ${managerToken}`);
+    const stillExists = managementView.body.data
+      .flatMap((c: { items: { id: string }[] }) => c.items)
+      .some((i: { id: string }) => i.id === itemId);
+    expect(stillExists).toBe(false);
+  });
 });
 
 describe("User management", () => {

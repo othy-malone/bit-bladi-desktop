@@ -69,3 +69,41 @@ export async function updateMenuItem(
 
   return updated;
 }
+
+/**
+ * Never allowed on an item still available for ordering (disable it first —
+ * that alone already removes it from every ordering screen) and never
+ * allowed once it has real order history, which would corrupt receipts and
+ * reports referencing it — those already store their own name/price
+ * snapshot independent of this row, but the row itself is still the FK
+ * target OrderItem.menuItemId points at, so deleting it would break every
+ * past order that included it. A mistakenly-created item that was never
+ * actually ordered has no such history and can be removed outright.
+ */
+export async function deleteMenuItem(id: string, actorId: string, ctx: RequestContext) {
+  const existing = await menuRepository.findMenuItemById(id);
+  if (!existing) {
+    throw AppError.notFound("Menu item not found");
+  }
+  if (existing.isAvailable) {
+    throw AppError.conflict("Disable this item before deleting it");
+  }
+  const orderCount = await menuRepository.countOrderItemsForMenuItem(id);
+  if (orderCount > 0) {
+    throw AppError.conflict(
+      "This item has been ordered before, so it can't be deleted — its order history depends on it. It can stay disabled."
+    );
+  }
+
+  await menuRepository.deleteMenuItem(id);
+
+  await recordAuditLog({
+    userId: actorId,
+    action: "MENU_ITEM_DELETED",
+    entityType: "MenuItem",
+    entityId: id,
+    oldValue: { name: existing.name, price: existing.price.toString() },
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
+}

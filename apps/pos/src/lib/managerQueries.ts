@@ -94,6 +94,16 @@ export function useUpdateMenuItemMutation() {
   });
 }
 
+/** Only ever succeeds for an already-disabled item with no order history — see menuService.deleteMenuItem for why. */
+export function useDeleteMenuItemMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => request<void>(`/menu/items/${id}`, { method: "DELETE" }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["menu"] }),
+  });
+}
+
 /**
  * Not built on useAuthedRequest (that helper only ever sends JSON) — photo
  * upload is a raw binary POST, see receiptPdf.ts's uploadMenuItemImage for
