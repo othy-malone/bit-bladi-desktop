@@ -112,11 +112,21 @@ model TableSession {
   openedBy         User            @relation("SessionOpenedBy", fields: [openedById], references: [id])
   // The waiter's pre-payment bill printout. First print is silent; any
   // print after that is a reprint and requires the waiter to confirm on
-  // screen first (§11) — mirrors Receipt.reprintCount below.
-  billPrintedAt     DateTime?
-  billPrintedById   String?
-  billPrintedBy     User?           @relation("SessionBillPrintedBy", fields: [billPrintedById], references: [id])
-  billReprintCount  Int             @default(0)
+  // screen first (§11) — mirrors Receipt.reprintCount below. billPrintedAt
+  // is set the moment printing is first *attempted* (not first succeeds) —
+  // deliberately, so two concurrent print requests for the same session
+  // can't both slip past the "already printed, needs a reason" gate while
+  // one is still in flight. billPrintFailedAt/Reason track whether that
+  // most recent physical print attempt actually reached the printer,
+  // mirroring KitchenOrder.printFailedAt/printFailReason — an honest-fail
+  // signal distinct from "was an attempt made", same as everywhere else in
+  // this app that talks to real printer hardware.
+  billPrintedAt      DateTime?
+  billPrintedById    String?
+  billPrintedBy      User?           @relation("SessionBillPrintedBy", fields: [billPrintedById], references: [id])
+  billReprintCount   Int             @default(0)
+  billPrintFailedAt  DateTime?
+  billPrintFailReason String?
   orders           Order[]
   bills            Bill[]
 

@@ -104,7 +104,16 @@ export interface TableDto {
     billPrintedAt: string | null;
     billPrintedByName: string | null;
     billReprintCount: number;
+    billPrintFailedAt: string | null;
+    /** Why the most recent bill print attempt failed; null once it succeeds, or if it never failed. */
+    billPrintFailReason: string | null;
   } | null;
+}
+
+export interface PrintBillResponseBody {
+  success: boolean;
+  reason: string | null;
+  table: TableDto;
 }
 
 export interface CreateOrderResponseBody {
