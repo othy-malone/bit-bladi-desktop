@@ -485,7 +485,12 @@ describe("POST /api/v1/tables/:id/bill/print — waiter's pre-payment bill", () 
       .post(`/api/v1/tables/${tableId}/bill/print`)
       .set("Authorization", `Bearer ${waiterToken}`);
     expect(first.status).toBe(200);
-    expect(first.headers["content-type"]).toContain("application/pdf");
+    // The "Receipts" describe block above already set up a real RECEIPT-
+    // type test printer that stays configured for the rest of this file
+    // (only cleaned up in the file's own afterAll) — bill printing shares
+    // that same RECEIPT-or-ALL printer, so this genuinely succeeds.
+    expect(first.body.data.success).toBe(true);
+    expect(first.body.data.reason).toBeNull();
 
     const table = await request(app).get(`/api/v1/tables/${tableId}`).set("Authorization", `Bearer ${waiterToken}`);
     expect(table.body.data.activeSession.billPrintedAt).not.toBeNull();
@@ -579,7 +584,7 @@ describe("Bill reprint permission (§ product decision 2026-09-08: manager/owner
       .set("Authorization", `Bearer ${managerToken}`)
       .send({ reprint: true, reason: "Original bill damaged" });
     expect(firstReprint.status).toBe(200);
-    expect(firstReprint.headers["content-type"]).toContain("application/pdf");
+    expect(firstReprint.body.data.success).toBe(true); // real test printer configured earlier in this file (see "Receipts" above)
 
     const secondReprint = await request(app)
       .post(`/api/v1/tables/${tableId}/bill/print`)

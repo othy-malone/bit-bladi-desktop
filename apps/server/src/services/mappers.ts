@@ -138,6 +138,8 @@ export function toTableDto(table: TableWithRelations): TableDto {
           billPrintedAt: activeSession.billPrintedAt ? activeSession.billPrintedAt.toISOString() : null,
           billPrintedByName: activeSession.billPrintedBy?.name ?? null,
           billReprintCount: activeSession.billReprintCount,
+          billPrintFailedAt: activeSession.billPrintFailedAt ? activeSession.billPrintFailedAt.toISOString() : null,
+          billPrintFailReason: activeSession.billPrintFailReason,
         }
       : null,
   };

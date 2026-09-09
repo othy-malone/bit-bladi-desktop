@@ -9,13 +9,16 @@ import { CategoryGlyph } from "../components/CategoryGlyph";
 import { MenuItemImage } from "../components/MenuItemImage";
 import { usePageHeader } from "../lib/PageHeaderContext";
 import { useAuth } from "../lib/AuthContext";
-import { useCreateOrderMutation, useMenuQuery, useRetryKotPrintMutation, useTableQuery } from "../lib/queries";
+import {
+  useCreateOrderMutation,
+  useMenuQuery,
+  usePrintBillMutation,
+  useRetryKotPrintMutation,
+  useTableQuery,
+} from "../lib/queries";
 import { useRequestCancellationMutation } from "../lib/managerQueries";
 import { cartReducer } from "../lib/cartReducer";
 import { ApiError } from "../lib/apiClient";
-import { fetchBillPdf } from "../lib/receiptPdf";
-import { usePdfPreview } from "../lib/usePdfPreview";
-import { PdfPreviewOverlay } from "../components/PdfPreviewOverlay";
 import { toKotView } from "../components/KitchenOrderTicket";
 import { KotPreviewOverlay } from "../components/KotPreviewOverlay";
 
@@ -245,22 +248,17 @@ function BillReprintPanel({
  * persistently-mounted component, instead of the caller switching between
  * two entirely separate components based on `billPrintedAt` alone.
  *
- * Root cause of "button disappears immediately, no bill, no error": the
- * server marks the bill printed (`billPrintedAt`) as its very first action,
- * *before* it finishes generating/streaming the actual PDF (see
- * tableService.printBill) -- so anything that independently refetches this
- * table (React Query's default `refetchOnWindowFocus`, for one) could see
- * the new flag and flip the caller's ternary over to the "printed" summary
- * component while this component's own `fetchBillPdf` call was still in
- * flight (or had already failed) -- unmounting the very component tracking
- * that attempt's `state`/`error`, destroying the feedback before it could
- * ever render. From the cashier's side: click -> button vanishes -> nothing
- * -> no error, exactly this bug.
- *
- * Fix: `billPrintedAt` only decides what to show when there's no local
- * attempt in flight or freshly failed -- `state` always wins over it while
- * printing or in error, so a race with the server-driven flag can no
- * longer yank this out from under an attempt that hasn't resolved yet.
+ * Prints straight to the configured printer — same one-press flow as a
+ * KOT, no PDF preview step (§ product decision 2026-09-09). Status is read
+ * directly from server state (`billPrintedAt`/`billPrintFailedAt`/
+ * `billPrintFailReason`, refreshed by the mutation's own `onSuccess`
+ * writing the same table cache key this reads from), matching
+ * KotPrintStatus's honest-fail pattern rather than tracking a separate
+ * local "did my own request succeed" flag — the old PDF-based version had
+ * to do that because a *different* attempt's PDF fetch could still be in
+ * flight when a stale refetch flipped `billPrintedAt`; direct printing
+ * doesn't have that failure mode, the mutation and the table state update
+ * together.
  *
  * Reprinting (§ product decision 2026-09-08) is a deliberately separate
  * branch below, not folded into the same generic printing/error UI as the
@@ -272,6 +270,8 @@ function PrintBillControl({
   tableId,
   billPrintedAt,
   billPrintedByName,
+  billPrintFailedAt,
+  billPrintFailReason,
   canSettle,
   canReprint,
   onSettle,
@@ -279,83 +279,63 @@ function PrintBillControl({
   tableId: string;
   billPrintedAt: string | null;
   billPrintedByName: string | null;
+  billPrintFailedAt: string | null;
+  billPrintFailReason: string | null;
   canSettle: boolean;
   canReprint: boolean;
   onSettle: () => void;
 }) {
-  const { accessToken } = useAuth();
-  const queryClient = useQueryClient();
-  const [state, setState] = useState<"idle" | "printing" | "error">("idle");
-  const [error, setError] = useState<string | null>(null);
+  const printBill = usePrintBillMutation();
   const [showReprintPanel, setShowReprintPanel] = useState(false);
-  const pdfPreview = usePdfPreview();
 
-  async function handlePrint(reprint: boolean, reason?: string) {
-    if (!accessToken) {
-      setState("error");
-      setError("Your session isn't ready yet. Please wait a moment and try again.");
-      return;
-    }
-    setState("printing");
-    setError(null);
-    try {
-      const url = await fetchBillPdf(tableId, accessToken, reprint, reason);
-      await queryClient.invalidateQueries({ queryKey: ["tables", tableId] });
-      setState("idle");
-      setShowReprintPanel(false);
-      pdfPreview.open(url, reprint ? "Bill Preview (reprint)" : "Bill Preview");
-    } catch (err) {
-      setState("error");
-      setError(err instanceof ApiError ? err.message : "Couldn't print the bill. Please try again.");
-    }
+  function handlePrint(reprint: boolean, reason?: string) {
+    printBill.mutate({ tableId, reprint, reason }, { onSuccess: () => setShowReprintPanel(false) });
   }
 
-  const preview = pdfPreview.preview && (
-    <PdfPreviewOverlay url={pdfPreview.preview.url} title={pdfPreview.preview.title} onBack={pdfPreview.close} />
-  );
+  const requestError = printBill.isError
+    ? printBill.error instanceof ApiError
+      ? printBill.error.message
+      : "Couldn't reach the printer. Please try again."
+    : null;
 
   // The bill isn't printed yet — the plain, unrestricted first-print flow.
   if (!billPrintedAt) {
     return (
       <div>
-        <Button
-          variant="secondary"
-          className="w-full"
-          onClick={() => handlePrint(false)}
-          disabled={state === "printing"}
-        >
-          {state === "printing" ? "Printing..." : "Print Bill"}
+        <Button variant="secondary" className="w-full" onClick={() => handlePrint(false)} disabled={printBill.isPending}>
+          {printBill.isPending ? "Printing..." : "Print Bill"}
         </Button>
-        {state === "error" && (
+        {requestError && (
           <p className="mt-2 text-sm text-red-700" role="alert">
-            {error}
+            {requestError}
           </p>
         )}
-        {preview}
       </div>
     );
   }
 
-  // Bill already printed — locked summary, settle link, and (manager/owner
-  // only) a reprint action that always demands a reason first.
+  // Bill printing has been attempted — locked summary, honest print
+  // status, settle link, and (manager/owner only) a reprint/retry action.
+  const printFailed = billPrintFailedAt !== null;
+
   return (
     <div>
-      <div className="flex items-center justify-between">
-        <p className="text-xs text-neutral-500">
-          Bill printed by {billPrintedByName}
-          {!canSettle && " — take it to the cashier to pay."}
-        </p>
-        <div className="flex items-center gap-3">
+      <div className="flex items-start justify-between gap-2">
+        <div>
+          <p className="text-xs text-neutral-500">
+            Bill printed by {billPrintedByName}
+            {!canSettle && " — take it to the cashier to pay."}
+          </p>
+          {printFailed && (
+            <p className="text-xs font-medium text-red-600">
+              PRINT FAILED{billPrintFailReason ? ` — ${billPrintFailReason}` : ""}
+            </p>
+          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-3">
           {canReprint && !showReprintPanel && (
-            <button
-              className="text-xs text-neutral-500 underline"
-              onClick={() => {
-                setState("idle");
-                setError(null);
-                setShowReprintPanel(true);
-              }}
-            >
-              Reprint Bill
+            <button className="text-xs text-neutral-500 underline" onClick={() => setShowReprintPanel(true)}>
+              {printFailed ? "Retry Print" : "Reprint Bill"}
             </button>
           )}
           {canSettle && (
@@ -367,17 +347,12 @@ function PrintBillControl({
       </div>
       {canReprint && showReprintPanel && (
         <BillReprintPanel
-          isPending={state === "printing"}
-          error={state === "error" ? error : null}
-          onCancel={() => {
-            setShowReprintPanel(false);
-            setState("idle");
-            setError(null);
-          }}
+          isPending={printBill.isPending}
+          error={requestError}
+          onCancel={() => setShowReprintPanel(false)}
           onConfirm={(reason) => handlePrint(true, reason)}
         />
       )}
-      {preview}
     </div>
   );
 }
@@ -546,6 +521,8 @@ export function TableOrderPage() {
                 tableId={id!}
                 billPrintedAt={table.data.activeSession?.billPrintedAt ?? null}
                 billPrintedByName={table.data.activeSession?.billPrintedByName ?? null}
+                billPrintFailedAt={table.data.activeSession?.billPrintFailedAt ?? null}
+                billPrintFailReason={table.data.activeSession?.billPrintFailReason ?? null}
                 canSettle={canSettle}
                 canReprint={hasPermission(user?.role, "BILL_REPRINT")}
                 onSettle={() => navigate(`/bills/${id}`)}

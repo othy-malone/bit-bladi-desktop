@@ -8,6 +8,7 @@ import type {
   FindOrderByNumberResponseBody,
   KitchenOrderDto,
   PendingBillRow,
+  PrintBillResponseBody,
   ReceiptDto,
   RecordPaymentResponseBody,
   ShiftBalanceDto,
@@ -69,6 +70,28 @@ export function useRetryKotPrintMutation() {
     mutationFn: (kitchenOrderId: string) =>
       request<KitchenOrderDto>(`/kitchen/orders/${kitchenOrderId}/retry-print`, { method: "POST" }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["tables"] }),
+  });
+}
+
+/**
+ * Prints the waiter's pre-payment bill straight to the configured printer —
+ * same one-press-and-it's-sent-to-hardware flow as a KOT, no PDF preview
+ * step (§ product decision 2026-09-09). `reprint`/`reason` only apply once
+ * the bill has already been printed once (§11: reprints are manager-only,
+ * always with a reason) — the first press never needs either.
+ */
+export function usePrintBillMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ tableId, reprint, reason }: { tableId: string; reprint?: boolean; reason?: string }) =>
+      request<PrintBillResponseBody>(`/tables/${tableId}/bill/print`, {
+        method: "POST",
+        body: { reprint: Boolean(reprint), reason },
+      }),
+    onSuccess: (data) => {
+      queryClient.setQueryData(["tables", data.table.id], data.table);
+    },
   });
 }
 

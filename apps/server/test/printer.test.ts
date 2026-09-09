@@ -226,6 +226,30 @@ describe("One printer handles both KOT and RECEIPT (one-printer mode)", () => {
     expect(payment.body.data.receipt.printedAt).not.toBeNull();
     expect(payment.body.data.receipt.printFailedAt).toBeNull();
   });
+
+  it("prints the waiter's pre-payment bill directly to the printer — no PDF, no preview step (§ product decision 2026-09-09)", async () => {
+    receivedByTestPrinter.length = 0;
+    const tableId = await createTable("PRINTER-ONE-03");
+    await sendOrder(tableId, 2); // 2x Printer Test Chicken @ 500 = 1000
+
+    const printBill = await request(app)
+      .post(`/api/v1/tables/${tableId}/bill/print`)
+      .set("Authorization", `Bearer ${waiterToken}`);
+
+    expect(printBill.status).toBe(200);
+    expect(printBill.body.data.success).toBe(true);
+    expect(printBill.body.data.reason).toBeNull();
+    // The table state reflects a successful print — no failure recorded.
+    expect(printBill.body.data.table.activeSession.billPrintedAt).not.toBeNull();
+    expect(printBill.body.data.table.activeSession.billPrintFailedAt).toBeNull();
+
+    await new Promise((r) => setTimeout(r, 50));
+    const receivedText = Buffer.concat(receivedByTestPrinter).toString("utf-8");
+    expect(receivedText).toContain("BILL");
+    expect(receivedText).toContain("PRINTER-ONE-03");
+    expect(receivedText).toContain("Printer Test Chicken");
+    expect(receivedText).toContain("1,000");
+  });
 });
 
 describe("Additional items on an already-sent table", () => {

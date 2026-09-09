@@ -298,3 +298,62 @@ export async function printShiftReportTicket(
 
   return dispatchToPrinter(printer, formatShiftReportTicket(report), "shift report printer");
 }
+
+interface BillTicketInput {
+  tableNumber: string;
+  waiterName: string;
+  printedAt: Date;
+  lines: { name: string; quantity: number; price: string }[];
+  total: string;
+}
+
+function formatBillTicket(input: BillTicketInput): string {
+  return [
+    "BIT BLADI",
+    "بت بلدي",
+    "S. Sudanese Restaurant",
+    "Tel: 0798022831",
+    "",
+    "BILL",
+    "",
+    `Table: ${input.tableNumber}`,
+    `Waiter: ${input.waiterName}`,
+    `Date: ${input.printedAt.toLocaleDateString()}`,
+    `Time: ${input.printedAt.toLocaleTimeString()}`,
+    "",
+    ...input.lines.map(
+      (line) =>
+        `${line.name}${line.quantity > 1 ? ` x${line.quantity}` : ""}  ${formatMoney(
+          Number(line.price) * line.quantity,
+          { withSymbol: false }
+        )}`
+    ),
+    "--------------------------",
+    `TOTAL  ${formatMoney(input.total, { withSymbol: false })}`,
+    "",
+    "This is not a payment receipt.",
+    "Please pay at the cashier",
+  ].join("\n");
+}
+
+/**
+ * The waiter's pre-payment bill (§ product decision 2026-09-03), printed
+ * directly to hardware instead of generated as a PDF for on-screen preview
+ * (§ product decision 2026-09-09 — matches how a KOT prints: press the
+ * button once, it goes straight to the printer, no intermediate preview
+ * step). Reuses the RECEIPT-or-ALL printer, same reasoning as the shift
+ * report above — this is a customer-facing business document, not a
+ * kitchen ticket. Same honest-fail pattern as every other printer* function
+ * here: no printer configured, or a real transport failure, is a failure
+ * the caller must surface, never a faked success.
+ */
+export async function printBillTicket(input: BillTicketInput): Promise<{ success: boolean; reason?: string }> {
+  const printer = await prisma.printer.findFirst({
+    where: { isEnabled: true, OR: [{ type: "RECEIPT" }, { type: "ALL" }] },
+  });
+  if (!printer) {
+    return { success: false, reason: "No printer is configured for bills/receipts" };
+  }
+
+  return dispatchToPrinter(printer, formatBillTicket(input), "bill printer");
+}

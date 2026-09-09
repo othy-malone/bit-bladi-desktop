@@ -124,25 +124,6 @@ export function fetchShiftReportPdf(shiftId: string, accessToken: string): Promi
 }
 
 /**
- * Marks the bill printed (or reprinted) and streams the PDF in one request
- * (see tableService.printBill) — there is deliberately no separate "fetch
- * the PDF" call. Pass `reprint: true` only after the user has confirmed the
- * "Bill already printed — print again?" dialog (§11); without it, a second
- * print attempt is rejected with BILL_ALREADY_PRINTED. `reason` is required
- * by the backend whenever `reprint` is true (product decision 2026-09-08:
- * bill reprints are manager-only and always need a reason) — the caller is
- * responsible for collecting it first (see BillReprintDialog).
- */
-export function fetchBillPdf(
-  tableId: string,
-  accessToken: string,
-  reprint = false,
-  reason?: string
-): Promise<string> {
-  return fetchPdfBlobUrl(`/tables/${tableId}/bill/print`, accessToken, "POST", { reprint, reason });
-}
-
-/**
  * A menu item's uploaded photo (§ product decision 2026-09-09) — despite
  * the file/module name, `fetchPdfBlobUrl` above is generic binary-fetch
  * machinery, not actually PDF-specific, so it's reused as-is rather than

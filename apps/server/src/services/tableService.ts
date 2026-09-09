@@ -1,13 +1,11 @@
-import type { Response } from "express";
 import { prisma } from "../lib/prisma.js";
 import { AppError } from "../lib/AppError.js";
-import { logger } from "../lib/logger.js";
 import * as tableRepository from "../repositories/tableRepository.js";
 import { findAllTables, findTableById } from "../repositories/tableRepository.js";
 import { toTableDto } from "./mappers.js";
 import { recordAuditLog } from "./auditService.js";
 import { aggregateSessionLines } from "./receiptLines.js";
-import { streamPreBillPdf } from "../printing/PreBillPdf.js";
+import { printBillTicket } from "../printing/PrinterService.js";
 import type { RequestContext } from "./authService.js";
 import type { CreateTableInput, UpdateTableInput } from "@bit-bladi/validation";
 import { hasPermission } from "@bit-bladi/types";
@@ -105,13 +103,28 @@ export async function updateTable(id: string, input: UpdateTableInput, actorId: 
  * print (broader roles) or a reprint (manager-only) since both hit the
  * same endpoint.
  */
+/**
+ * Prints the waiter's pre-payment bill directly to the configured printer
+ * (§ product decision 2026-09-09 — no more generate-a-PDF-for-preview step;
+ * press the button once, same as a KOT). billPrintedAt is still set eagerly
+ * before the print attempt, exactly as before this change, so the
+ * concurrency-safety this comment always had (a second concurrent
+ * non-reprint request can't slip past the BILL_ALREADY_PRINTED gate while
+ * one is still in flight) is untouched. What's new is billPrintFailedAt/
+ * Reason, which record whether that physical attempt actually reached the
+ * printer — an honest-fail signal the old PDF path never had a way to
+ * express (a browser can always render a PDF; a thermal printer can be
+ * off, out of paper, or unplugged). A failed attempt does not throw: the
+ * business fact (bill printed / reprinted, table session state) already
+ * happened and stands regardless of whether the paper came out, matching
+ * every other printer* call site in this app.
+ */
 export async function printBill(
   tableId: string,
   actor: { id: string; role: Role },
   reprint: boolean,
   reason: string | undefined,
-  ctx: RequestContext,
-  res: Response
+  ctx: RequestContext
 ) {
   const table = await prisma.restaurantTable.findUnique({ where: { id: tableId } });
   if (!table) {
@@ -168,32 +181,21 @@ export async function printBill(
     userAgent: ctx.userAgent,
   });
 
-  // Was previously fire-and-forget (never awaited, no error handling) --
-  // see streamPreBillPdf's doc comment for what that let through silently.
-  // billPrintedAt above is already committed by this point (so a second,
-  // concurrent non-reprint request can't also slip past the
-  // BILL_ALREADY_PRINTED check while this one is still generating/writing),
-  // so a failure here can no longer be silently swallowed, but genuinely
-  // can't be "undone" as a business fact either -- it's logged loudly so
-  // it's actually visible, and errors out to the client with a real
-  // message instead of leaving the request hanging with no response.
-  try {
-    await streamPreBillPdf(res, {
-      tableNumber: table.number,
-      waiterName: actorRecord?.name ?? "-",
-      printedAt: new Date(),
-      lines: aggregateSessionLines(session.orders),
-      total: total.toString(),
-    });
-  } catch (err) {
-    logger.error({ err, tableId, sessionId: session.id }, "Failed to generate/stream the pre-payment bill PDF");
-    if (!res.headersSent) {
-      throw new AppError(500, "BILL_PDF_FAILED", "Couldn't generate the bill. Please try again.");
-    }
-    // Headers (and possibly some body bytes) already went out -- can't
-    // send a clean JSON error on top of a partial PDF response. Just end
-    // the connection; the client's fetch will see it as a failed/truncated
-    // response and surface its own network-level error.
-    res.end();
-  }
+  const printResult = await printBillTicket({
+    tableNumber: table.number,
+    waiterName: actorRecord?.name ?? "-",
+    printedAt: new Date(),
+    lines: aggregateSessionLines(session.orders),
+    total: total.toString(),
+  });
+
+  await prisma.tableSession.update({
+    where: { id: session.id },
+    data: printResult.success
+      ? { billPrintFailedAt: null, billPrintFailReason: null }
+      : { billPrintFailedAt: new Date(), billPrintFailReason: printResult.reason ?? "Unknown printer error" },
+  });
+
+  const updatedTable = await findTableById(tableId);
+  return { success: printResult.success, reason: printResult.reason ?? null, table: toTableDto(updatedTable!) };
 }
