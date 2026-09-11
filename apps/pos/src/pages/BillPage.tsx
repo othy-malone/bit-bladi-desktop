@@ -13,17 +13,51 @@ import { PageContainer } from "../components/PageContainer";
 import { usePageHeader } from "../lib/PageHeaderContext";
 import { useAuth } from "../lib/AuthContext";
 import { ApiError } from "../lib/apiClient";
-import { fetchReceiptPdf } from "../lib/receiptPdf";
-import { usePdfPreview } from "../lib/usePdfPreview";
-import { PdfPreviewOverlay } from "../components/PdfPreviewOverlay";
-import { useBillQuery, useOpenBillMutation, useRecordPaymentMutation, useVoidPaymentMutation } from "../lib/queries";
+import { DocumentPreviewOverlay } from "../components/DocumentPreviewOverlay";
+import {
+  useBillQuery,
+  useCompleteRefundMutation,
+  useConfirmPaymentMutation,
+  useOpenBillMutation,
+  usePrintReceiptMutation,
+  useRecordPaymentMutation,
+  useRequestRefundMutation,
+  useVoidPaymentMutation,
+} from "../lib/queries";
 import { useApplyDiscountMutation } from "../lib/managerQueries";
+import type { PaymentDto, RefundRequestDto } from "@bit-bladi/types";
 
 const METHOD_LABELS: Record<PaymentMethodCode, string> = {
   CASH: "Cash",
   MPESA: "M-Pesa",
   CARD: "Card",
 };
+
+/**
+ * [ RECEIPT ] preview. Print sends it to the receipt printer through the
+ * existing audited print (RECEIPT_PRINTED / RECEIPT_REPRINTED) — the same
+ * receipt, same R-number, every time.
+ */
+function ReceiptPreview({ receiptId, onBack }: { receiptId: string; onBack: () => void }) {
+  const printReceipt = usePrintReceiptMutation();
+  const message = printReceipt.isError
+    ? { tone: "error" as const, text: printReceipt.error instanceof ApiError ? printReceipt.error.message : "Couldn't reach the printer. Please try again." }
+    : printReceipt.data
+      ? printReceipt.data.printFailedAt
+        ? { tone: "error" as const, text: "PRINT FAILED — check the receipt printer." }
+        : { tone: "ok" as const, text: "Receipt sent to the printer." }
+      : null;
+  return (
+    <DocumentPreviewOverlay
+      kind="RECEIPT"
+      path={`/documents/receipts/${receiptId}`}
+      onBack={onBack}
+      onPrint={() => printReceipt.mutate(receiptId)}
+      printing={printReceipt.isPending}
+      printMessage={message}
+    />
+  );
+}
 
 interface PaymentOption {
   key: string;
@@ -167,10 +201,159 @@ function VoidPaymentControl({ paymentId }: { paymentId: string }) {
   );
 }
 
+/** Who recorded a payment and who confirmed the money arrived — with a Confirm action for anyone else allowed to. */
+function PaymentAccountabilityLine({ payment, viewerId, canConfirm }: { payment: PaymentDto; viewerId?: string; canConfirm: boolean }) {
+  const confirm = useConfirmPaymentMutation();
+  const mayConfirm = canConfirm && !payment.voidedAt && !payment.confirmedAt && payment.cashierId !== viewerId;
+
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 text-xs text-neutral-600">
+      <span>Recorded by {payment.cashierName}</span>
+      {payment.confirmedByName ? (
+        <span className="text-emerald-700">Confirmed by {payment.confirmedByName}</span>
+      ) : (
+        !payment.voidedAt &&
+        // M-Pesa/card are only a reference typed in at the till — nothing has
+        // checked the money arrived until someone confirms it.
+        (payment.methodCode === "CASH" ? (
+          <span className="text-amber-700">Not confirmed yet</span>
+        ) : (
+          <span className="font-semibold text-amber-700">
+            UNVERIFIED — not yet checked against the {payment.methodCode === "MPESA" ? "M-Pesa statement" : "card terminal"}
+          </span>
+        ))
+      )}
+      {mayConfirm && (
+        <button
+          className="text-sage-green underline disabled:text-neutral-300"
+          disabled={confirm.isPending}
+          onClick={() => confirm.mutate(payment.id)}
+        >
+          {confirm.isPending ? "Confirming..." : "Confirm received"}
+        </button>
+      )}
+      {confirm.isError && (
+        <span className="text-red-700" role="alert">
+          {confirm.error instanceof ApiError ? confirm.error.message : "Couldn't confirm."}
+        </span>
+      )}
+    </div>
+  );
+}
+
+const REFUND_STATUS_TEXT: Record<RefundRequestDto["status"], string> = {
+  PENDING: "WAITING FOR MANAGER",
+  APPROVED: "APPROVED — NOT YET PAID OUT",
+  REJECTED: "REJECTED",
+  COMPLETED: "REFUNDED",
+};
+
+/**
+ * A cashier can never refund a paid bill directly (§ refunds): they
+ * REQUEST one with a mandatory reason, a manager approves or rejects it
+ * from the Accountability page, and only then can it be completed here.
+ */
+function RefundControls({ payment, refunds, canRequest }: { payment: PaymentDto; refunds: RefundRequestDto[]; canRequest: boolean }) {
+  const requestRefund = useRequestRefundMutation();
+  const completeRefund = useCompleteRefundMutation();
+  const [open, setOpen] = useState(false);
+  const [amount, setAmount] = useState("");
+  const [reason, setReason] = useState("");
+  const mine = refunds.filter((r) => r.paymentId === payment.id);
+
+  return (
+    <div className="mt-1 space-y-1">
+      {mine.map((refund) => (
+        <div key={refund.id} className="rounded-md bg-white/70 p-2 text-xs text-neutral-700">
+          <p className="font-semibold">
+            Refund {formatMoney(refund.amount)} — {REFUND_STATUS_TEXT[refund.status]}
+          </p>
+          <p>
+            Asked by {refund.requestedByName}: "{refund.reason}"
+          </p>
+          {refund.decidedByName && (
+            <p>
+              {refund.status === "REJECTED" ? "Rejected" : "Approved"} by {refund.decidedByName}: "{refund.decisionReason}"
+            </p>
+          )}
+          {refund.completedByName && <p>Paid out by {refund.completedByName}</p>}
+          {refund.status === "APPROVED" && canRequest && (
+            <button
+              className="mt-1 font-medium text-burgundy underline disabled:text-neutral-300"
+              disabled={completeRefund.isPending}
+              onClick={() => completeRefund.mutate(refund.id)}
+            >
+              {completeRefund.isPending ? "Completing..." : `Complete refund — hand back ${formatMoney(refund.amount)}`}
+            </button>
+          )}
+        </div>
+      ))}
+      {completeRefund.isError && (
+        <p className="text-xs text-red-700" role="alert">
+          {completeRefund.error instanceof ApiError ? completeRefund.error.message : "Couldn't complete the refund."}
+        </p>
+      )}
+
+      {canRequest && !payment.voidedAt && !open && (
+        <button className="text-xs text-burgundy underline" onClick={() => setOpen(true)}>
+          Request refund
+        </button>
+      )}
+      {open && (
+        <div className="rounded-md bg-white/70 p-2 text-xs">
+          <p className="mb-1 text-neutral-600">A manager must approve before any money is given back.</p>
+          <input
+            type="number"
+            min="0"
+            placeholder="Amount to refund"
+            value={amount}
+            onChange={(e) => setAmount(e.target.value)}
+            className="mb-1 min-h-8 w-full rounded border border-soft-sage px-2"
+          />
+          <input
+            placeholder="Reason (required)"
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            className="mb-1 min-h-8 w-full rounded border border-soft-sage px-2"
+          />
+          <div className="flex gap-3">
+            <button
+              className="font-medium text-burgundy underline disabled:text-neutral-300"
+              disabled={!(Number(amount) > 0) || reason.trim().length < 3 || requestRefund.isPending}
+              onClick={() =>
+                requestRefund.mutate(
+                  { paymentId: payment.id, amount: Number(amount), reason: reason.trim() },
+                  {
+                    onSuccess: () => {
+                      setOpen(false);
+                      setAmount("");
+                      setReason("");
+                    },
+                  }
+                )
+              }
+            >
+              {requestRefund.isPending ? "Sending..." : "Send to manager"}
+            </button>
+            <button className="text-neutral-500 underline" onClick={() => setOpen(false)}>
+              Cancel
+            </button>
+          </div>
+          {requestRefund.isError && (
+            <p className="mt-1 text-red-700" role="alert">
+              {requestRefund.error instanceof ApiError ? requestRefund.error.message : "Couldn't send the request."}
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function BillPage() {
   const { id: tableId } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { accessToken, user } = useAuth();
+  const { user } = useAuth();
   const canApplyDiscounts = user?.role === "MANAGER" || user?.role === "OWNER";
   // Defense in depth against a waiter reaching this screen by navigating to
   // /bills/:id directly (the "Settle Bill" link itself is already hidden
@@ -178,12 +361,14 @@ export function BillPage() {
   // which the server enforces regardless of what this page does anyway.
   const canSettle = hasPermission(user?.role, "SETTLE_PAYMENT");
   const canVoidPayment = hasPermission(user?.role, "VOID_PAYMENT");
+  const canConfirmPayment = hasPermission(user?.role, "CONFIRM_PAYMENT");
+  const canRequestRefund = hasPermission(user?.role, "REQUEST_REFUND");
 
   const openBill = useOpenBillMutation();
   const [billId, setBillId] = useState<string | null>(null);
   const bill = useBillQuery(billId);
   const recordPayment = useRecordPaymentMutation();
-  const pdfPreview = usePdfPreview();
+  const [preview, setPreview] = useState<{ kind: "BILL" } | { kind: "RECEIPT"; receiptId: string } | null>(null);
 
   const [selectedOptionKey, setSelectedOptionKey] = useState<string>("CASH");
   const selectedOption = PAYMENT_OPTIONS.find((o) => o.key === selectedOptionKey)!;
@@ -301,6 +486,13 @@ export function BillPage() {
             <span className="text-sm font-semibold uppercase tracking-wide text-neutral-500">Total</span>
             <span className="text-xl font-semibold text-burgundy">{formatMoney(billData.total)}</span>
           </div>
+          {!isSettled && !isVoided && (
+            <div className="mt-2 text-right">
+              <button className="text-sm text-sage-green underline" onClick={() => setPreview({ kind: "BILL" })}>
+                Preview Bill
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="mb-6 rounded-lg border border-soft-sage bg-white shadow-sm p-4">
@@ -354,6 +546,39 @@ export function BillPage() {
           </div>
         </div>
 
+        {!isSettled && billData.payments.length > 0 && (
+          <div className="mb-6 rounded-lg border border-soft-sage bg-white shadow-sm p-4">
+            <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">Payments so far</h2>
+            {billData.payments.map((payment) => (
+              <div key={payment.id} className="mb-2 border-b border-soft-sage/60 pb-2 text-sm last:border-0 last:pb-0">
+                <div className="flex items-center justify-between">
+                  <span className={payment.voidedAt ? "text-neutral-400 line-through" : undefined}>
+                    {payment.channel ?? METHOD_LABELS[payment.methodCode]} · {formatMoney(payment.amount)}
+                    {Number(payment.change) > 0 &&
+                      ` (handed over ${formatMoney(payment.amountTendered)}, change ${formatMoney(payment.change)})`}
+                    {payment.reference && ` · Ref: ${payment.reference}`}
+                  </span>
+                  <span className="flex items-center gap-3 text-xs text-neutral-500">
+                    {payment.receipt && (
+                      <button
+                        className="underline"
+                        onClick={() => setPreview({ kind: "RECEIPT", receiptId: payment.receipt!.id })}
+                      >
+                        Receipt
+                      </button>
+                    )}
+                    {new Date(payment.createdAt).toLocaleTimeString()}
+                  </span>
+                </div>
+                <PaymentAccountabilityLine payment={payment} viewerId={user?.id} canConfirm={canConfirmPayment} />
+              </div>
+            ))}
+            <p className="mt-1 text-xs text-neutral-500">
+              This bill is still owed {formatMoney(billData.balance)} — it stays pending until fully paid.
+            </p>
+          </div>
+        )}
+
         {lastResult && Number(lastResult.change) > 0 && (
           <p className="mb-4 rounded-lg bg-emerald-50 p-3 text-sm font-medium text-emerald-800">
             Change due: {formatMoney(lastResult.change)}
@@ -375,19 +600,18 @@ export function BillPage() {
                     <div className="flex items-center justify-between">
                       <span className={payment.voidedAt ? "text-neutral-400 line-through" : undefined}>
                         Receipt #{payment.receipt.receiptNumber} — {payment.channel ?? METHOD_LABELS[payment.methodCode]}{" "}
-                        ({formatMoney(payment.amount)})
+                        ({formatMoney(payment.amount)}
+                        {Number(payment.change) > 0 &&
+                          ` — handed over ${formatMoney(payment.amountTendered)}, change ${formatMoney(payment.change)}`}
+                        )
                         {payment.reference && ` · Ref: ${payment.reference}`}
                       </span>
                       <div className="flex items-center gap-3">
                         <button
                           className="underline"
-                          onClick={async () => {
-                            if (!accessToken) return;
-                            const url = await fetchReceiptPdf(payment.receipt!.id, accessToken);
-                            pdfPreview.open(url, "Receipt");
-                          }}
+                          onClick={() => setPreview({ kind: "RECEIPT", receiptId: payment.receipt!.id })}
                         >
-                          Print
+                          Preview / Print
                         </button>
                         {canVoidPayment && !payment.voidedAt && <VoidPaymentControl paymentId={payment.id} />}
                       </div>
@@ -397,6 +621,8 @@ export function BillPage() {
                         Voided by {payment.voidedByName} — {payment.voidReason}
                       </p>
                     )}
+                    <PaymentAccountabilityLine payment={payment} viewerId={user?.id} canConfirm={canConfirmPayment} />
+                    <RefundControls payment={payment} refunds={billData.refunds} canRequest={canRequestRefund} />
                   </div>
                 )
             )}
@@ -484,8 +710,10 @@ export function BillPage() {
           </div>
         )}
       </div>
-      {pdfPreview.preview && (
-        <PdfPreviewOverlay url={pdfPreview.preview.url} title={pdfPreview.preview.title} onBack={pdfPreview.close} />
+      {preview?.kind === "RECEIPT" && <ReceiptPreview receiptId={preview.receiptId} onBack={() => setPreview(null)} />}
+      {/* Read-only here: printing the bill stays the waiter's audited Print Bill on the table screen. */}
+      {preview?.kind === "BILL" && tableId && (
+        <DocumentPreviewOverlay kind="BILL" path={`/documents/bills/table/${tableId}`} onBack={() => setPreview(null)} />
       )}
     </PageContainer>
   );

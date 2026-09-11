@@ -1,4 +1,4 @@
-import type { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import { prisma } from "../lib/prisma.js";
 import { isSqlite } from "../lib/env.js";
 import { withSerializableRetry } from "../lib/serializableRetry.js";
@@ -8,9 +8,9 @@ import { emitBroadcast } from "../websocket/realtime.js";
 import { printReceiptTicket } from "../printing/PrinterService.js";
 import * as billRepository from "../repositories/billRepository.js";
 import { findTableById } from "../repositories/tableRepository.js";
-import { toBillDto, toPaymentDto, toReceiptDto, toTableDto } from "./mappers.js";
-import { aggregateReceiptLines, summarizeBillOrders } from "./receiptLines.js";
-import { calculatePaymentSplit, isFullyPaid } from "../domain/paymentMath.js";
+import { originalWaiter, toBillDto, toPaymentDto, toReceiptDto, toTableDto } from "./mappers.js";
+import { getReceiptDocument } from "./documentService.js";
+import { calculatePaymentSplit, isFullyPaid, netPaymentAmount, sumNetPayments } from "../domain/paymentMath.js";
 import type { RecordPaymentInput } from "@bit-bladi/validation";
 import type { RequestContext } from "./authService.js";
 
@@ -62,12 +62,19 @@ export async function recordPayment(input: RecordPaymentInput, cashierId: string
       throw AppError.badRequest(`Payment method ${input.methodCode} is not available`);
     }
 
-    const amountPaidSoFar = bill.payments
-      .filter((p) => !p.voidedAt)
-      .reduce((sum, p) => sum + Number(p.amount), 0);
+    // What the bill has actually received so far (tendered − change).
+    const amountPaidSoFar = sumNetPayments(bill.payments.filter((p) => !p.voidedAt));
     const balance = Number(bill.total) - amountPaidSoFar;
     if (balance <= 0) {
       throw AppError.conflict("This bill is already fully paid");
+    }
+    // Change only exists for cash: money sent over M-Pesa or charged to a
+    // card can't be handed back across the counter, so a non-cash payment
+    // may never exceed what is owed.
+    if (method.code !== "CASH" && input.amount > balance + 0.005) {
+      throw AppError.badRequest(
+        `${method.label} payments can't be more than the balance of KES ${balance.toFixed(2)} — no change is given on ${method.label}`
+      );
     }
 
     const { applied: appliedAmount, change } = calculatePaymentSplit(input.amount, balance);
@@ -115,9 +122,8 @@ export async function recordPayment(input: RecordPaymentInput, cashierId: string
 
   const payment = await prisma.payment.findUniqueOrThrow({
     where: { id: committed.paymentId },
-    include: { method: true, cashier: true, receipt: true, voidedBy: true },
+    include: { method: true, cashier: true, receipt: true, voidedBy: true, confirmedBy: true },
   });
-  const bill = await billRepository.findBillById(payment.billId);
 
   if (!committed.replayed) {
     await recordAuditLog({
@@ -126,7 +132,10 @@ export async function recordPayment(input: RecordPaymentInput, cashierId: string
       entityType: "Payment",
       entityId: payment.id,
       newValue: {
-        amount: payment.amount.toString(),
+        // amount = what was actually received; the tendered/change split is kept alongside it.
+        amount: netPaymentAmount(payment).toFixed(2),
+        amountTendered: payment.amount.toString(),
+        change: payment.change.toString(),
         methodCode: payment.method.code,
         channel: payment.channel,
         reference: payment.reference,
@@ -135,23 +144,9 @@ export async function recordPayment(input: RecordPaymentInput, cashierId: string
       userAgent: ctx.userAgent,
     });
 
-    const { orderNumbers, subtotal, discountTotal } = summarizeBillOrders(bill!.orders);
-    const printResult = await printReceiptTicket({
-      receiptNumber: payment.receipt!.receiptNumber,
-      orderNumbers,
-      tableNumber: bill!.tableSession.table.number,
-      waiterName: bill!.orders[0]?.order.waiter.name ?? "-",
-      cashierName: payment.cashier.name,
-      methodLabel: payment.channel ?? payment.method.label,
-      reference: payment.reference,
-      createdAt: payment.createdAt,
-      lines: aggregateReceiptLines(bill!),
-      subtotal,
-      discountTotal,
-      billTotal: bill!.total.toString(),
-      amountPaid: payment.amount.toString(),
-      change: payment.change.toString(),
-    });
+    // The same RECEIPT document the preview shows (documentService) — the
+    // complete bill, and what this payment brought in.
+    const printResult = await printReceiptTicket(await getReceiptDocument(payment.receipt!.id));
 
     await prisma.receipt.update({
       where: { id: payment.receipt!.id },
@@ -172,7 +167,7 @@ export async function recordPayment(input: RecordPaymentInput, cashierId: string
 
   const finalPayment = await prisma.payment.findUniqueOrThrow({
     where: { id: committed.paymentId },
-    include: { method: true, cashier: true, receipt: true, voidedBy: true },
+    include: { method: true, cashier: true, receipt: true, voidedBy: true, confirmedBy: true },
   });
   const finalBill = await billRepository.findBillById(payment.billId);
   const table = await findTableById(finalBill!.tableSession.table.id);
@@ -231,21 +226,40 @@ export async function voidPayment(paymentId: string, reason: string, actor: { id
         if (bill.status === "VOIDED") {
           throw AppError.conflict("This bill was voided — there's no settlement to reverse a payment against");
         }
+        // A refund already asked for, approved or paid out against this
+        // payment would be counted twice if the payment itself also vanished.
+        const activeRefund = await tx.refundRequest.findFirst({
+          where: { paymentId, status: { in: ["PENDING", "APPROVED", "COMPLETED"] } },
+        });
+        if (activeRefund) {
+          throw AppError.conflict(
+            `This payment has a ${activeRefund.status.toLowerCase()} refund on it — it can't also be voided`
+          );
+        }
 
         const voided = await tx.payment.update({
           where: { id: paymentId },
           data: { voidedAt: new Date(), voidedById: actor.id, voidReason: reason },
         });
 
-        const remainingPaid = bill.payments
-          .filter((p) => p.id !== paymentId && !p.voidedAt)
-          .reduce((sum, p) => sum + Number(p.amount), 0);
+        const remainingPaid = sumNetPayments(bill.payments.filter((p) => p.id !== paymentId && !p.voidedAt));
         const balance = Number(bill.total) - remainingPaid;
         const orderIds = bill.orders.map((bo) => bo.orderId);
         const wasFullyPaid = bill.status === "PAID";
         const stillFullyPaid = balance <= 0;
 
         if (wasFullyPaid && !stillFullyPaid) {
+          // Reopening the table's old session must never create a second open
+          // session if new customers are already seated there (the database
+          // refuses that too — see the integrity_guards migration).
+          const newerOpenSession = await tx.tableSession.findFirst({
+            where: { tableId: bill.tableSession.table.id, closedAt: null, id: { not: bill.tableSessionId } },
+          });
+          if (newerOpenSession) {
+            throw AppError.conflict(
+              "This table already has new customers. Settle or clear that table first, then void this payment."
+            );
+          }
           await tx.bill.update({ where: { id: bill.id }, data: { status: "OPEN" } });
           await tx.order.updateMany({
             where: { id: { in: orderIds } },
@@ -275,7 +289,7 @@ export async function voidPayment(paymentId: string, reason: string, actor: { id
 
   const finalPayment = await prisma.payment.findUniqueOrThrow({
     where: { id: result.voidedPaymentId },
-    include: { method: true, cashier: true, receipt: true, voidedBy: true },
+    include: { method: true, cashier: true, receipt: true, voidedBy: true, confirmedBy: true },
   });
   const finalBill = await billRepository.findBillById(finalPayment.billId);
   const table = await findTableById(finalBill!.tableSession.table.id);
@@ -285,7 +299,12 @@ export async function voidPayment(paymentId: string, reason: string, actor: { id
     action: "PAYMENT_VOIDED",
     entityType: "Payment",
     entityId: finalPayment.id,
-    oldValue: { amount: finalPayment.amount.toString(), methodCode: finalPayment.method.code },
+    oldValue: {
+      amount: netPaymentAmount(finalPayment).toFixed(2),
+      amountTendered: finalPayment.amount.toString(),
+      change: finalPayment.change.toString(),
+      methodCode: finalPayment.method.code,
+    },
     newValue: { reason },
     ip: ctx.ip,
     userAgent: ctx.userAgent,
@@ -300,4 +319,80 @@ export async function voidPayment(paymentId: string, reason: string, actor: { id
   }
 
   return { payment: toPaymentDto(finalPayment), bill: billDto, table: tableDto };
+}
+
+/**
+ * Marks that a recorded payment's money really arrived — the M-Pesa line is
+ * on the statement, the card slip matches, the cash is in the drawer. This
+ * is a separate act from recording it, by a different person: whoever
+ * recorded a payment can never also confirm it, or the confirmation would
+ * prove nothing. Nothing about the payment's amount or method changes.
+ */
+export async function confirmPayment(paymentId: string, actor: { id: string }, ctx: RequestContext) {
+  const payment = await prisma.payment.findUnique({
+    where: { id: paymentId },
+    include: {
+      method: true,
+      cashier: true,
+      confirmedBy: true,
+      bill: {
+        include: {
+          tableSession: { include: { table: true } },
+          orders: { include: { order: { include: { waiter: true } } } },
+        },
+      },
+    },
+  });
+  if (!payment) {
+    throw AppError.notFound("Payment not found");
+  }
+  if (payment.voidedAt) {
+    throw AppError.conflict("A voided payment can't be confirmed");
+  }
+  if (payment.confirmedAt) {
+    throw AppError.conflict(`This payment was already confirmed by ${payment.confirmedBy?.name ?? "someone"}`);
+  }
+  if (payment.cashierId === actor.id) {
+    throw AppError.forbidden(
+      "You recorded this payment, so you can't also confirm it — another cashier or a manager has to"
+    );
+  }
+
+  let updated;
+  try {
+    updated = await prisma.payment.update({
+      // confirmedAt: null makes two people confirming at once a clean 409, not a silent overwrite.
+      where: { id: paymentId, confirmedAt: null },
+      data: { confirmedById: actor.id, confirmedAt: new Date() },
+      include: { method: true, cashier: true, receipt: true, voidedBy: true, confirmedBy: true },
+    });
+  } catch (err) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2025") {
+      throw AppError.conflict("This payment was already confirmed");
+    }
+    throw err;
+  }
+
+  const waiter = originalWaiter(payment.bill.orders);
+  await recordAuditLog({
+    userId: actor.id,
+    action: "PAYMENT_CONFIRMED",
+    entityType: "Payment",
+    entityId: payment.id,
+    newValue: {
+      billNumber: payment.bill.billNumber,
+      tableNumber: payment.bill.tableSession.table.number,
+      waiter: waiter?.name ?? null,
+      recordedBy: payment.cashier.name,
+      methodCode: payment.method.code,
+      channel: payment.channel,
+      reference: payment.reference,
+      amount: netPaymentAmount(payment).toFixed(2),
+    },
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
+
+  emitBroadcast("payment.confirmed", { paymentId: payment.id, billId: payment.billId });
+  return toPaymentDto(updated);
 }

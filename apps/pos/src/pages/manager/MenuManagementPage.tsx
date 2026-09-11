@@ -1,9 +1,10 @@
 import { useRef, useState } from "react";
 import { formatMoney } from "@bit-bladi/types";
-import type { CategoryDto, MenuItemDto } from "@bit-bladi/types";
+import type { ManagedCategoryDto, ManagedMenuItemDto, MenuItemDto } from "@bit-bladi/types";
 import { Button, StatusBadge } from "@bit-bladi/ui";
 import { PageContainer } from "../../components/PageContainer";
 import { MenuItemImage } from "../../components/MenuItemImage";
+import { UnitPicker } from "../../components/UnitPicker";
 import { ApiError } from "../../lib/apiClient";
 import { usePageHeader } from "../../lib/PageHeaderContext";
 import {
@@ -11,6 +12,10 @@ import {
   useCreateMenuItemMutation,
   useDeleteMenuItemImageMutation,
   useDeleteMenuItemMutation,
+  useInventoryCategoriesQuery,
+  useInventoryItemsQuery,
+  useCreateInventoryItemMutation,
+  useSetMenuItemRecipeMutation,
   useMenuManagementQuery,
   useUpdateMenuItemMutation,
   useUploadMenuItemImageMutation,
@@ -142,7 +147,131 @@ function DeleteItemControl({ item }: { item: MenuItemDto }) {
   );
 }
 
-function MenuItemCard({ item, categoryName }: { item: MenuItemDto; categoryName: string }) {
+interface DraftLine {
+  inventoryItemId: string;
+  quantityPerSale: string;
+}
+
+/**
+ * The dish's stock recipe (§ recipe support): which stock items one sale
+ * draws down and how much of each. A drink is a single line; Fresh Juice
+ * is several. A dish with no lines sells without touching inventory at
+ * all, which is what keeps this opt-in per dish.
+ */
+function RecipeControl({ item }: { item: ManagedMenuItemDto }) {
+  const stockItems = useInventoryItemsQuery();
+  const setRecipe = useSetMenuItemRecipeMutation();
+  const [editing, setEditing] = useState(false);
+  const [lines, setLines] = useState<DraftLine[]>(
+    item.ingredients.map((i) => ({ inventoryItemId: i.inventoryItemId, quantityPerSale: i.quantityPerSale }))
+  );
+
+  if (!editing) {
+    return (
+      <button
+        className="text-left text-[11px] text-neutral-500 underline decoration-dotted"
+        onClick={() => {
+          setLines(
+            item.ingredients.map((i) => ({ inventoryItemId: i.inventoryItemId, quantityPerSale: i.quantityPerSale }))
+          );
+          setEditing(true);
+        }}
+      >
+        {item.ingredients.length === 0
+          ? "Set recipe"
+          : item.ingredients.map((i) => `${i.inventoryItemName} × ${i.quantityPerSale}`).join(", ")}
+      </button>
+    );
+  }
+
+  const available = stockItems.data ?? [];
+  const canSave = lines.every((l) => l.inventoryItemId && Number(l.quantityPerSale) > 0);
+  const hasDuplicate = new Set(lines.map((l) => l.inventoryItemId)).size !== lines.length;
+
+  return (
+    <div className="flex flex-col gap-1.5 rounded-md border border-soft-sage bg-soft-sage/10 p-2">
+      <span className="text-[10px] font-semibold uppercase tracking-wide text-neutral-500">
+        Uses per one sold
+      </span>
+      {lines.map((line, index) => (
+        <div key={index} className="flex items-center gap-1">
+          <select
+            value={line.inventoryItemId}
+            onChange={(e) =>
+              setLines((prev) => prev.map((l, i) => (i === index ? { ...l, inventoryItemId: e.target.value } : l)))
+            }
+            className="min-h-8 min-w-0 flex-1 rounded border border-soft-sage bg-white px-1 text-[11px]"
+          >
+            <option value="">Choose stock item...</option>
+            {available.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name} ({s.unit})
+              </option>
+            ))}
+          </select>
+          <input
+            type="number"
+            min="0"
+            step="any"
+            value={line.quantityPerSale}
+            onChange={(e) =>
+              setLines((prev) => prev.map((l, i) => (i === index ? { ...l, quantityPerSale: e.target.value } : l)))
+            }
+            className="min-h-8 w-14 rounded border border-soft-sage bg-white px-1 text-[11px]"
+          />
+          <button
+            className="px-1 text-[13px] leading-none text-neutral-400"
+            title="Remove this ingredient"
+            onClick={() => setLines((prev) => prev.filter((_, i) => i !== index))}
+          >
+            ×
+          </button>
+        </div>
+      ))}
+      <button
+        className="self-start text-[11px] font-medium text-sage-green"
+        onClick={() => setLines((prev) => [...prev, { inventoryItemId: "", quantityPerSale: "1" }])}
+      >
+        + Add ingredient
+      </button>
+      {hasDuplicate && (
+        <p className="text-[11px] text-red-600">The same stock item is listed twice — combine those lines.</p>
+      )}
+      <div className="flex gap-2 border-t border-soft-sage/60 pt-1.5">
+        <button
+          className="text-[11px] font-medium text-sage-green disabled:opacity-40"
+          disabled={!canSave || hasDuplicate || setRecipe.isPending}
+          onClick={() =>
+            setRecipe.mutate(
+              {
+                id: item.id,
+                input: {
+                  ingredients: lines.map((l) => ({
+                    inventoryItemId: l.inventoryItemId,
+                    quantityPerSale: Number(l.quantityPerSale),
+                  })),
+                },
+              },
+              { onSuccess: () => setEditing(false) }
+            )
+          }
+        >
+          {setRecipe.isPending ? "Saving..." : "Save recipe"}
+        </button>
+        <button className="text-[11px] text-neutral-500" onClick={() => setEditing(false)}>
+          Cancel
+        </button>
+      </div>
+      {setRecipe.isError && (
+        <p className="text-[11px] text-red-600" role="alert">
+          {setRecipe.error instanceof ApiError ? setRecipe.error.message : "Couldn't save that recipe."}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function MenuItemCard({ item, categoryName }: { item: ManagedMenuItemDto; categoryName: string }) {
   const updateItem = useUpdateMenuItemMutation();
   const [editing, setEditing] = useState(false);
   const [price, setPrice] = useState(item.price);
@@ -154,6 +283,15 @@ function MenuItemCard({ item, categoryName }: { item: MenuItemDto; categoryName:
         <div className="flex items-start justify-between gap-2">
           <span className="min-w-0 truncate text-sm font-medium text-neutral-800">{item.name}</span>
           {!item.isAvailable && <StatusBadge status="Disabled" tone="neutral" />}
+          {/* Automatic, from stock — never hides or disables the dish, only stops it being sold. */}
+          {item.isOutOfStock && (
+            <span className="rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
+              Out of stock
+            </span>
+          )}
+          {!item.isOutOfStock && item.availableQuantity !== null && (
+            <span className="text-[11px] font-semibold text-emerald-700">{item.availableQuantity} available</span>
+          )}
         </div>
 
         <div className="mt-auto flex items-center justify-between gap-2">
@@ -190,6 +328,9 @@ function MenuItemCard({ item, categoryName }: { item: MenuItemDto; categoryName:
             {item.isAvailable ? "Disable" : "Enable"}
           </button>
         </div>
+        <div className="border-t border-soft-sage/60 pt-2">
+          <RecipeControl item={item} />
+        </div>
         {!item.isAvailable && (
           <div className="border-t border-soft-sage/60 pt-2">
             <DeleteItemControl item={item} />
@@ -210,13 +351,32 @@ function MenuItemCard({ item, categoryName }: { item: MenuItemDto; categoryName:
  */
 function AddItemCard({ categoryId }: { categoryId: string }) {
   const createItem = useCreateMenuItemMutation();
+  const createStockItem = useCreateInventoryItemMutation();
+  const setRecipe = useSetMenuItemRecipeMutation();
+  const stockItems = useInventoryItemsQuery();
+  const stockCategories = useInventoryCategoriesQuery();
   const uploadImage = useUploadMenuItemImageMutation();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [name, setName] = useState("");
   const [price, setPrice] = useState("");
+  const [trackStock, setTrackStock] = useState(false);
+  const [stockMode, setStockMode] = useState<"existing" | "new">("existing");
+  const [existingStockId, setExistingStockId] = useState("");
+  const [newStockName, setNewStockName] = useState("");
+  const [newStockUnit, setNewStockUnit] = useState("plate");
+  const [qtyPerSale, setQtyPerSale] = useState("1");
+  const [busy, setBusy] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // A new stock item has to land in some stock category (the API requires
+  // one). "Prepared Dishes" is the right home for anything sold by the
+  // plate; the manager can move it later with the Stock page's own
+  // "Change category" control, and the hint below says so.
+  const categories = stockCategories.data ?? [];
+  const defaultStockCategory = categories.find((c) => c.name === "Prepared Dishes") ?? categories[0];
+  const defaultStockCategoryId = defaultStockCategory?.id ?? "";
 
   function pickFile() {
     setError(null);
@@ -244,6 +404,12 @@ function AddItemCard({ categoryId }: { categoryId: string }) {
   function resetForm() {
     setName("");
     setPrice("");
+    setTrackStock(false);
+    setStockMode("existing");
+    setExistingStockId("");
+    setNewStockName("");
+    setNewStockUnit("plate");
+    setQtyPerSale("1");
     setFile(null);
     setPreviewUrl((prev) => {
       if (prev) URL.revokeObjectURL(prev);
@@ -251,20 +417,54 @@ function AddItemCard({ categoryId }: { categoryId: string }) {
     });
   }
 
-  function handleSubmit() {
+  /**
+   * Creates the stock item (only when it's a new one), then the menu item,
+   * then attaches the recipe — in that order, because the recipe needs both
+   * ids. Three calls rather than one endpoint, so they are not a single
+   * transaction: if the menu item fails after a new stock item was created,
+   * the leftover is a stock item sitting at 0 with nothing using it, which
+   * is visible on the Stock page and deletable in a click. That is the
+   * mildest failure of the three possible orderings.
+   */
+  async function handleSubmit() {
     if (!name.trim() || !price) return;
-    createItem.mutate(
-      { categoryId, name: name.trim(), price: Number(price) },
-      {
-        onSuccess: (created) => {
-          if (file) uploadImage.mutate({ itemId: created.id, file });
-          resetForm();
-        },
+    if (trackStock && stockMode === "existing" && !existingStockId) return;
+    if (trackStock && stockMode === "new" && (!newStockName.trim() || !newStockUnit.trim())) return;
+    if (trackStock && !(Number(qtyPerSale) > 0)) return;
+
+    setError(null);
+    setBusy(true);
+    try {
+      let inventoryItemId = existingStockId;
+
+      if (trackStock && stockMode === "new") {
+        const created = await createStockItem.mutateAsync({
+          name: newStockName.trim(),
+          unit: newStockUnit.trim(),
+          categoryId: defaultStockCategoryId,
+          lowStockThreshold: 0,
+        });
+        inventoryItemId = created.id;
       }
-    );
+
+      const item = await createItem.mutateAsync({ categoryId, name: name.trim(), price: Number(price) });
+
+      if (trackStock && inventoryItemId) {
+        await setRecipe.mutateAsync({
+          id: item.id,
+          input: { ingredients: [{ inventoryItemId, quantityPerSale: Number(qtyPerSale) }] },
+        });
+      }
+      if (file) uploadImage.mutate({ itemId: item.id, file });
+      resetForm();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Couldn't create that item.");
+    } finally {
+      setBusy(false);
+    }
   }
 
-  const isPending = createItem.isPending || uploadImage.isPending;
+  const isPending = busy || uploadImage.isPending;
 
   return (
     <div className="flex flex-col overflow-hidden rounded-xl border-2 border-dashed border-soft-sage bg-soft-sage/5">
@@ -304,17 +504,93 @@ function AddItemCard({ categoryId }: { categoryId: string }) {
           onChange={(e) => setPrice(e.target.value)}
           className="min-h-9 rounded-md border border-soft-sage bg-white px-2 py-1 text-sm"
         />
+        <label className="flex items-center gap-1.5 border-t border-soft-sage/60 pt-2 text-[11px] text-neutral-600">
+          <input
+            type="checkbox"
+            checked={trackStock}
+            onChange={(e) => setTrackStock(e.target.checked)}
+            className="h-3.5 w-3.5 accent-[#5B786D]"
+          />
+          Track stock for this item
+        </label>
+
+        {trackStock && (
+          <div className="flex flex-col gap-1.5 rounded-md border border-soft-sage bg-soft-sage/10 p-2">
+            <select
+              value={stockMode}
+              onChange={(e) => setStockMode(e.target.value as "existing" | "new")}
+              className="min-h-8 rounded border border-soft-sage bg-white px-1.5 text-[11px]"
+            >
+              <option value="existing">Use an existing stock item</option>
+              <option value="new">Create a new stock item</option>
+            </select>
+
+            {stockMode === "existing" ? (
+              <select
+                value={existingStockId}
+                onChange={(e) => setExistingStockId(e.target.value)}
+                className="min-h-8 rounded border border-soft-sage bg-white px-1.5 text-[11px]"
+              >
+                <option value="">Choose stock item...</option>
+                {(stockItems.data ?? []).map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name} ({s.unit})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <>
+                <input
+                  placeholder="Stock item name"
+                  value={newStockName}
+                  onChange={(e) => setNewStockName(e.target.value)}
+                  className="min-h-8 rounded border border-soft-sage bg-white px-1.5 text-[11px]"
+                />
+                <UnitPicker
+                  value={newStockUnit}
+                  onChange={setNewStockUnit}
+                  selectClassName="min-h-8 min-w-0 flex-1 rounded border border-soft-sage bg-white px-1 text-[11px]"
+                  inputClassName="min-h-8 w-20 rounded border border-soft-sage px-1 text-[11px]"
+                />
+                <span className="text-[10px] leading-tight text-neutral-500">
+                  Starts at 0 in {defaultStockCategory?.name ?? "your first stock category"} — record the real count on
+                  the Stock page.
+                </span>
+              </>
+            )}
+
+            <label className="flex items-center gap-1.5 text-[11px] text-neutral-600">
+              Uses per sale
+              <input
+                type="number"
+                step="any"
+                min="0"
+                value={qtyPerSale}
+                onChange={(e) => setQtyPerSale(e.target.value)}
+                className="min-h-8 w-16 rounded border border-soft-sage bg-white px-1.5 text-[11px]"
+              />
+            </label>
+          </div>
+        )}
+
         <Button
           variant="secondary"
           className="mt-auto w-full"
           onClick={handleSubmit}
-          disabled={!name.trim() || !price || isPending}
+          disabled={
+            !name.trim() ||
+            !price ||
+            isPending ||
+            (trackStock &&
+              (!(Number(qtyPerSale) > 0) ||
+                (stockMode === "existing" ? !existingStockId : !newStockName.trim() || !newStockUnit.trim())))
+          }
         >
           {isPending ? "Adding..." : "Add item"}
         </Button>
-        {(error || createItem.isError) && (
-          <p className="text-xs text-red-600">
-            {error ?? (createItem.error instanceof ApiError ? createItem.error.message : "Couldn't add the item.")}
+        {error && (
+          <p className="text-xs text-red-600" role="alert">
+            {error}
           </p>
         )}
       </div>
@@ -322,7 +598,7 @@ function AddItemCard({ categoryId }: { categoryId: string }) {
   );
 }
 
-function CategorySection({ category }: { category: CategoryDto }) {
+function CategorySection({ category }: { category: ManagedCategoryDto }) {
   return (
     <div className="mb-8">
       <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-neutral-500">{category.name}</h2>

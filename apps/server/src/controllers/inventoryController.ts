@@ -12,6 +12,16 @@ function parseDateQuery(value: unknown): Date | undefined {
   return Number.isNaN(date.getTime()) ? undefined : date;
 }
 
+export async function listCategoriesHandler(_req: Request, res: Response) {
+  res.json({ data: await inventoryService.listCategories() });
+}
+
+export async function createCategoryHandler(req: Request, res: Response) {
+  const { name } = req.body as { name: string };
+  const category = await inventoryService.createCategory(name, req.user!, requestContext(req));
+  res.status(201).json({ data: category });
+}
+
 export async function listItemsHandler(req: Request, res: Response) {
   const includeInactive = req.query.includeInactive === "true";
   res.json({ data: await inventoryService.listItems(includeInactive) });

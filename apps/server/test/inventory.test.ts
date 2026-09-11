@@ -3,6 +3,7 @@ import bcrypt from "bcryptjs";
 import request from "supertest";
 import { createApp } from "../src/app.js";
 import { prisma } from "../src/lib/prisma.js";
+import { ensureDefaultCategories } from "../src/services/inventoryService.js";
 
 const app = createApp();
 
@@ -17,6 +18,8 @@ const OWNER = { email: "inv-owner@bitbladi.dev", pin: "1803" };
 let waiterToken: string;
 let managerToken: string;
 let ownerToken: string;
+let grainsCategoryId: string;
+let dairyCategoryId: string;
 
 async function login(actor: { email: string; pin: string }) {
   const res = await request(app).post("/api/v1/auth/login").send(actor);
@@ -30,6 +33,12 @@ beforeAll(async () => {
   await prisma.user.create({ data: { name: "Inv Waiter", email: WAITER.email, pinHash: waiterPinHash, role: "WAITER" } });
   await prisma.user.create({ data: { name: "Inv Manager", email: MANAGER.email, pinHash: managerPinHash, role: "MANAGER" } });
   await prisma.user.create({ data: { name: "Inv Owner", email: OWNER.email, pinHash: ownerPinHash, role: "OWNER" } });
+
+  await ensureDefaultCategories();
+  const grains = await prisma.inventoryCategory.findUniqueOrThrow({ where: { name: "Grains & Dry Foods" } });
+  grainsCategoryId = grains.id;
+  const dairy = await prisma.inventoryCategory.findUniqueOrThrow({ where: { name: "Dairy & Eggs" } });
+  dairyCategoryId = dairy.id;
 
   waiterToken = await login(WAITER);
   managerToken = await login(MANAGER);
@@ -48,25 +57,62 @@ describe("Inventory — access control", () => {
     const create = await request(app)
       .post("/api/v1/inventory/items")
       .set("Authorization", `Bearer ${waiterToken}`)
-      .send({ name: "Should Not Exist", unit: "kg", lowStockThreshold: 5 });
+      .send({ name: "Should Not Exist", unit: "kg", categoryId: grainsCategoryId, lowStockThreshold: 5 });
     expect(create.status).toBe(403);
+
+    const listCategories = await request(app)
+      .get("/api/v1/inventory/categories")
+      .set("Authorization", `Bearer ${waiterToken}`);
+    expect(listCategories.status).toBe(403);
+  });
+});
+
+describe("Inventory — categories", () => {
+  it("seeds the 8 default stock categories, idempotently, in the given display order", async () => {
+    await ensureDefaultCategories();
+    const list = await request(app).get("/api/v1/inventory/categories").set("Authorization", `Bearer ${managerToken}`);
+    expect(list.status).toBe(200);
+    const names = list.body.data.map((c: { name: string }) => c.name);
+    expect(names).toEqual([
+      "Meat & Poultry",
+      "Fish & Seafood",
+      "Grains & Dry Foods",
+      "Vegetables",
+      "Dairy & Eggs",
+      "Spices, Sauces & Cooking Ingredients",
+      "Drinks",
+      "Packaging & Consumables",
+    ]);
+  });
+
+  it("lets a manager create a custom category, and rejects a duplicate", async () => {
+    const create = await request(app)
+      .post("/api/v1/inventory/categories")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ name: "Bakery" });
+    expect(create.status).toBe(201);
+
+    const list = await request(app).get("/api/v1/inventory/categories").set("Authorization", `Bearer ${ownerToken}`);
+    expect(list.body.data.some((c: { name: string }) => c.name === "Bakery")).toBe(true);
   });
 });
 
 describe("Inventory — items", () => {
-  it("lets a manager create an item, rejects a duplicate name, and an owner can also manage it", async () => {
+  it("lets a manager create an item under a category, rejects a duplicate name, and an owner can also manage it", async () => {
     const create = await request(app)
       .post("/api/v1/inventory/items")
       .set("Authorization", `Bearer ${managerToken}`)
-      .send({ name: "Rice", unit: "kg", lowStockThreshold: 10 });
+      .send({ name: "Rice", unit: "kg", categoryId: grainsCategoryId, lowStockThreshold: 10 });
     expect(create.status).toBe(201);
     expect(create.body.data.quantityOnHand).toBe("0");
     expect(create.body.data.isActive).toBe(true);
+    expect(create.body.data.categoryId).toBe(grainsCategoryId);
+    expect(create.body.data.categoryName).toBe("Grains & Dry Foods");
 
     const duplicate = await request(app)
       .post("/api/v1/inventory/items")
       .set("Authorization", `Bearer ${ownerToken}`)
-      .send({ name: "Rice", unit: "kg", lowStockThreshold: 10 });
+      .send({ name: "Rice", unit: "kg", categoryId: grainsCategoryId, lowStockThreshold: 10 });
     expect(duplicate.status).toBe(409);
 
     const list = await request(app).get("/api/v1/inventory/items").set("Authorization", `Bearer ${ownerToken}`);
@@ -74,11 +120,35 @@ describe("Inventory — items", () => {
     expect(list.body.data.some((item: { name: string }) => item.name === "Rice")).toBe(true);
   });
 
+  it("rejects creating an item against an unknown category", async () => {
+    const create = await request(app)
+      .post("/api/v1/inventory/items")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ name: "Ghost Item", unit: "kg", categoryId: "00000000-0000-0000-0000-000000000000", lowStockThreshold: 1 });
+    expect(create.status).toBe(400);
+  });
+
+  it("lets a manager move an item to a different category", async () => {
+    const create = await request(app)
+      .post("/api/v1/inventory/items")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ name: "Recategorize Me", unit: "kg", categoryId: grainsCategoryId, lowStockThreshold: 1 });
+    const itemId = create.body.data.id;
+
+    const moved = await request(app)
+      .patch(`/api/v1/inventory/items/${itemId}`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ categoryId: dairyCategoryId });
+    expect(moved.status).toBe(200);
+    expect(moved.body.data.categoryId).toBe(dairyCategoryId);
+    expect(moved.body.data.categoryName).toBe("Dairy & Eggs");
+  });
+
   it("deactivating then recreating with the same name reactivates the original item instead of erroring", async () => {
     await request(app)
       .post("/api/v1/inventory/items")
       .set("Authorization", `Bearer ${managerToken}`)
-      .send({ name: "Cooking Oil", unit: "litres", lowStockThreshold: 2 });
+      .send({ name: "Cooking Oil", unit: "litres", categoryId: grainsCategoryId, lowStockThreshold: 2 });
     const list1 = await request(app).get("/api/v1/inventory/items").set("Authorization", `Bearer ${managerToken}`);
     const item = list1.body.data.find((i: { name: string }) => i.name === "Cooking Oil");
 
@@ -90,7 +160,7 @@ describe("Inventory — items", () => {
     const recreated = await request(app)
       .post("/api/v1/inventory/items")
       .set("Authorization", `Bearer ${managerToken}`)
-      .send({ name: "Cooking Oil", unit: "litres", lowStockThreshold: 3 });
+      .send({ name: "Cooking Oil", unit: "litres", categoryId: grainsCategoryId, lowStockThreshold: 3 });
     expect(recreated.status).toBe(201);
     expect(recreated.body.data.id).toBe(item.id); // same row reactivated, not a second one
     expect(recreated.body.data.isActive).toBe(true);
@@ -103,7 +173,7 @@ describe("Inventory — stock transactions", () => {
     const res = await request(app)
       .post("/api/v1/inventory/items")
       .set("Authorization", `Bearer ${managerToken}`)
-      .send({ name, unit: "kg", lowStockThreshold });
+      .send({ name, unit: "kg", categoryId: grainsCategoryId, lowStockThreshold });
     return res.body.data as { id: string; name: string };
   }
 

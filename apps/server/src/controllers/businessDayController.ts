@@ -13,6 +13,10 @@ export async function getCurrentHandler(_req: Request, res: Response) {
   res.json({ data: day });
 }
 
+export async function getStatusHandler(_req: Request, res: Response) {
+  res.json({ data: await businessDayService.getStatus() });
+}
+
 export async function getPdfHandler(req: Request, res: Response) {
   const day = await businessDayService.getById(req.params.id!);
   streamBusinessDayPdf(res, day);

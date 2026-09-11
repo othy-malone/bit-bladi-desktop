@@ -6,5 +6,9 @@ export async function listBackupsHandler(_req: Request, res: Response) {
 }
 
 export async function createBackupHandler(_req: Request, res: Response) {
-  res.status(201).json({ data: await backupService.createBackup() });
+  res.status(201).json({ data: await backupService.createBackup("MANUAL") });
+}
+
+export async function backupStatusHandler(_req: Request, res: Response) {
+  res.json({ data: await backupService.getBackupStatus() });
 }

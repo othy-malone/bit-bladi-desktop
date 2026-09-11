@@ -2,29 +2,19 @@ import { AppError } from "../lib/AppError.js";
 import { recordAuditLog } from "./auditService.js";
 import { printKitchenTicket } from "../printing/PrinterService.js";
 import * as kitchenOrderRepository from "../repositories/kitchenOrderRepository.js";
+import { getKotDocument } from "./documentService.js";
 import { toKitchenOrderDto } from "./mappers.js";
 import type { RequestContext } from "./authService.js";
 
-/** The kitchen has no screen (§7) — this is the waiter's retry action for a KOT that failed to print. */
+/** The kitchen has no screen (§7) — this is the waiter's retry/reprint action for a KOT. */
 export async function retryPrint(id: string, actorId: string, ctx: RequestContext) {
   const kitchenOrder = await kitchenOrderRepository.findKitchenOrderById(id);
   if (!kitchenOrder) {
     throw AppError.notFound("Kitchen order not found");
   }
 
-  const result = await printKitchenTicket({
-    orderNumber: kitchenOrder.order.orderNumber,
-    tableNumber: kitchenOrder.order.tableSession.table.number,
-    waiterName: kitchenOrder.order.waiter.name,
-    createdAt: kitchenOrder.order.createdAt,
-    kitchenNote: kitchenOrder.order.notes,
-    items: kitchenOrder.order.items.map((item) => ({
-      name: item.nameSnapshot,
-      quantity: item.quantity,
-      price: item.priceSnapshot.toString(),
-      notes: item.notes,
-    })),
-  });
+  // The very same KOT (same K-number, same items) — never a new order or KOT.
+  const result = await printKitchenTicket(await getKotDocument(id));
 
   const updated = await kitchenOrderRepository.updatePrintStatus(
     id,

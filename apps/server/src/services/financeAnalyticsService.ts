@@ -1,6 +1,7 @@
 import { prisma } from "../lib/prisma.js";
 import * as businessDayRepository from "../repositories/businessDayRepository.js";
 import { periodRangeFor } from "../domain/periodRanges.js";
+import { moneyReceivedByMethod } from "./paymentTotals.js";
 import { PAYMENT_METHOD_CODES } from "@bit-bladi/types";
 import type {
   AnalyticsPeriod,
@@ -31,10 +32,8 @@ export async function salesAnalytics(period: AnalyticsPeriod, ref: Date = new Da
     where: { createdAt: { gte: start, lt: end } },
     include: { items: true },
   });
-  const payments = await prisma.payment.findMany({
-    where: { createdAt: { gte: start, lt: end }, voidedAt: null },
-    include: { method: true },
-  });
+  // Money received per method: tendered − change, less completed refunds.
+  const money = await moneyReceivedByMethod({ gte: start, lt: end });
   const expenses = await prisma.expense.findMany({
     where: { createdAt: { gte: start, lt: end }, voidedAt: null },
   });
@@ -49,9 +48,10 @@ export async function salesAnalytics(period: AnalyticsPeriod, ref: Date = new Da
   const discounts = salesOrders.reduce((sum, o) => sum + Number(o.discountTotal), 0);
   const netSales = grossSales - discounts;
 
-  const transactions = payments.length;
-  const paymentsTotal = payments.reduce((sum, p) => sum + Number(p.amount), 0);
-  const averageTransaction = transactions > 0 ? paymentsTotal / transactions : 0;
+  const transactions = money.total.count;
+  // Average of what each payment actually brought in (tendered − change).
+  const averageTransaction = transactions > 0 ? money.total.received / transactions : 0;
+  const paymentsTotal = money.total.net;
 
   const expensesTotal = expenses.reduce((sum, e) => sum + Number(e.amount), 0);
   const withdrawalsTotal = withdrawals.reduce((sum, w) => sum + Number(w.amount), 0);
@@ -72,16 +72,13 @@ export async function salesAnalytics(period: AnalyticsPeriod, ref: Date = new Da
     net: netByBucket[i].toFixed(2),
   }));
 
-  const paymentTotals = new Map<PaymentMethodCode, number>();
-  for (const payment of payments) {
-    const code = payment.method.code as PaymentMethodCode;
-    paymentTotals.set(code, (paymentTotals.get(code) ?? 0) + Number(payment.amount));
-  }
-  const paymentBreakdown = [...paymentTotals.entries()].map(([methodCode, amount]) => ({
-    methodCode,
-    amount: amount.toFixed(2),
-    percentage: paymentsTotal > 0 ? Math.round((amount / paymentsTotal) * 1000) / 10 : 0,
-  }));
+  const paymentBreakdown = PAYMENT_METHOD_CODES.filter((code) => money[code].count > 0 || money[code].refunded > 0).map(
+    (methodCode) => ({
+      methodCode,
+      amount: money[methodCode].net.toFixed(2),
+      percentage: paymentsTotal > 0 ? Math.round((money[methodCode].net / paymentsTotal) * 1000) / 10 : 0,
+    })
+  );
 
   const itemTotals = new Map<string, { quantity: number; revenue: number }>();
   for (const order of salesOrders) {
@@ -165,9 +162,6 @@ export async function computeCashWindow(
   day: { openingCash: unknown; openedAt: Date },
   windowEnd: Date
 ): Promise<{ openingCash: number; cashSales: number; cashExpenses: number; cashWithdrawals: number; expectedCash: number }> {
-  const cashPayments = await prisma.payment.findMany({
-    where: { createdAt: { gte: day.openedAt, lte: windowEnd }, voidedAt: null, method: { code: "CASH" } },
-  });
   const cashExpenseRows = await prisma.expense.findMany({
     where: { createdAt: { gte: day.openedAt, lte: windowEnd }, voidedAt: null, paymentMethod: "CASH" },
   });
@@ -178,9 +172,14 @@ export async function computeCashWindow(
   const withdrawalRows = await prisma.cashWithdrawal.findMany({
     where: { createdAt: { gte: day.openedAt, lte: windowEnd }, voidedAt: null, paymentMethod: "CASH" },
   });
+  // Cash sales = cash actually kept: tendered − change, less completed cash
+  // refunds (money that physically went back out of the till). Netted into
+  // cash sales rather than added as new lines, so the opening + sales −
+  // expenses − withdrawals equation on the dashboard still adds up exactly.
+  const money = await moneyReceivedByMethod({ gte: day.openedAt, lte: windowEnd });
 
   const openingCash = Number(day.openingCash);
-  const cashSales = cashPayments.reduce((sum, p) => sum + Number(p.amount), 0);
+  const cashSales = money.CASH.net;
   const cashExpenses = cashExpenseRows.reduce((sum, e) => sum + Number(e.amount), 0);
   const cashWithdrawals = withdrawalRows.reduce((sum, w) => sum + Number(w.amount), 0);
   const expectedCash = openingCash + cashSales - cashExpenses - cashWithdrawals;
@@ -234,18 +233,16 @@ export async function cashBalance(): Promise<CashBalanceDto> {
  * deliberately excluded).
  */
 export async function paymentBalances(): Promise<PaymentBalancesDto> {
-  const payments = await prisma.payment.findMany({
-    where: { voidedAt: null },
-    include: { method: true },
-  });
+  // All-time money received (tendered − change, less completed refunds).
+  const money = await moneyReceivedByMethod();
   const expenses = await prisma.expense.findMany({ where: { voidedAt: null } });
   const withdrawals = await prisma.cashWithdrawal.findMany({ where: { voidedAt: null } });
 
-  const balances: Record<PaymentMethodCode, number> = { CASH: 0, MPESA: 0, CARD: 0 };
-  for (const payment of payments) {
-    const code = payment.method.code as PaymentMethodCode;
-    if (code in balances) balances[code] += Number(payment.amount);
-  }
+  const balances: Record<PaymentMethodCode, number> = {
+    CASH: money.CASH.net,
+    MPESA: money.MPESA.net,
+    CARD: money.CARD.net,
+  };
   for (const expense of expenses) {
     const code = expense.paymentMethod as PaymentMethodCode;
     if (code in balances) balances[code] -= Number(expense.amount);

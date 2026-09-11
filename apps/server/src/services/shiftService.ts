@@ -6,9 +6,25 @@ import { AppError } from "../lib/AppError.js";
 import * as businessDayRepository from "../repositories/businessDayRepository.js";
 import { recordAuditLog } from "./auditService.js";
 import { printShiftReportTicket } from "../printing/PrinterService.js";
-import { toShiftDto } from "./mappers.js";
+import { PAYMENT_RAILS, railForPayment, type PaymentRail } from "../domain/paymentRails.js";
+import { netPaymentAmount } from "../domain/paymentMath.js";
+import {
+  originalWaiter,
+  toReconciliationTransactionRow,
+  toShiftDto,
+  transactionPaymentInclude,
+  type TransactionPayment,
+} from "./mappers.js";
+import * as discrepancyService from "./discrepancyService.js";
 import type { RequestContext } from "./authService.js";
-import type { PendingBillRow, ShiftBalanceDto, ShiftReportDto } from "@bit-bladi/types";
+import type {
+  MethodReconciliationRow,
+  PaymentDiscrepancyDto,
+  PendingBillRow,
+  ReconciliationTransactionRow,
+  ShiftBalanceDto,
+  ShiftReportDto,
+} from "@bit-bladi/types";
 
 const shiftInclude = { cashier: true, closedBy: true, overrideBy: true } as const;
 
@@ -113,11 +129,14 @@ export async function open(cashierId: string, openingCash: number, ctx: RequestC
   return toShiftDto(shift);
 }
 
-const MPESA_CHANNELS = {
-  PAYBILL: "M-Pesa Paybill",
-  SEND_MONEY: "M-Pesa Send Money",
-  POCHI: "M-Pesa Pochi la Biashara",
-} as const;
+interface RailTotals {
+  rail: PaymentRail;
+  /** What the POS recorded on this rail. */
+  gross: number;
+  /** Completed refunds handed back out of this rail during the shift. */
+  refunds: number;
+  transactions: ReconciliationTransactionRow[];
+}
 
 /**
  * A shift's financial activity is everything this cashier rang up between
@@ -125,36 +144,64 @@ const MPESA_CHANNELS = {
  * cashierId columns rather than a new FK (§ design decision: no schema
  * duplication). Shared by the live balance preview, the close attempt, and
  * the final report, so all three always agree on the numbers.
+ *
+ * Refunds this cashier completed during the shift come back out of the rail
+ * the original payment was on — the money physically left the drawer (or
+ * went back over M-Pesa/card), so the expected figure has to drop with it.
  */
 async function computeTotals(shift: { cashierId: string; openedAt: Date; closedAt: Date | null; openingCash: Prisma.Decimal }) {
   const windowEnd = shift.closedAt ?? new Date();
 
-  const payments = await prisma.payment.findMany({
+  const payments = (await prisma.payment.findMany({
     where: {
       cashierId: shift.cashierId,
       createdAt: { gte: shift.openedAt, lte: windowEnd },
       voidedAt: null,
     },
-    include: { method: true },
+    include: transactionPaymentInclude,
+    orderBy: { createdAt: "asc" },
+  })) as TransactionPayment[];
+
+  const completedRefunds = await prisma.refundRequest.findMany({
+    where: {
+      status: "COMPLETED",
+      completedById: shift.cashierId,
+      completedAt: { gte: shift.openedAt, lte: windowEnd },
+    },
+    include: { payment: { include: { method: true } } },
   });
 
-  const cashSales = payments
-    .filter((p) => p.method.code === "CASH")
-    .reduce((sum, p) => sum + Number(p.amount), 0);
-  const mpesaPayments = payments.filter((p) => p.method.code === "MPESA");
-  const cardSales = payments
-    .filter((p) => p.method.code === "CARD")
-    .reduce((sum, p) => sum + Number(p.amount), 0);
+  const rails = new Map<PaymentRail["key"], RailTotals>(
+    PAYMENT_RAILS.map((rail) => [rail.key, { rail, gross: 0, refunds: 0, transactions: [] }])
+  );
+  // Payment.amount is what the customer TENDERED; change handed back came
+  // out of the same drawer. What the rail actually kept is amount − change
+  // (netPaymentAmount) — counting the tendered figure would show a cashier
+  // short by exactly the change they correctly gave.
+  const kept = netPaymentAmount;
+  for (const payment of payments) {
+    const rail = railForPayment(payment.method.code, payment.channel);
+    if (!rail) continue;
+    const totals = rails.get(rail.key)!;
+    totals.gross += kept(payment);
+    totals.transactions.push(toReconciliationTransactionRow(payment));
+  }
+  for (const refund of completedRefunds) {
+    const rail = railForPayment(refund.payment.method.code, refund.payment.channel);
+    if (rail) rails.get(rail.key)!.refunds += Number(refund.amount);
+  }
 
-  const byChannel = (channel: string) =>
-    mpesaPayments.filter((p) => p.channel === channel).reduce((sum, p) => sum + Number(p.amount), 0);
-  const mpesaPaybill = byChannel(MPESA_CHANNELS.PAYBILL);
-  const mpesaSendMoney = byChannel(MPESA_CHANNELS.SEND_MONEY);
-  const mpesaPochi = byChannel(MPESA_CHANNELS.POCHI);
-  const mpesaTotal = mpesaPayments.reduce((sum, p) => sum + Number(p.amount), 0);
+  const cashSales = rails.get("CASH")!.gross;
+  const cardSales = rails.get("CARD")!.gross;
+  const mpesaPaybill = rails.get("MPESA_PAYBILL")!.gross;
+  const mpesaSendMoney = rails.get("MPESA_SEND_MONEY")!.gross;
+  const mpesaPochi = rails.get("MPESA_POCHI")!.gross;
+  const mpesaPayments = payments.filter((p) => p.method.code === "MPESA");
+  const mpesaTotal = mpesaPayments.reduce((sum, p) => sum + kept(p), 0);
 
   const totalSales = cashSales + mpesaTotal + cardSales;
-  const expectedCash = Number(shift.openingCash) + cashSales;
+  const refundsTotal = completedRefunds.reduce((sum, r) => sum + Number(r.amount), 0);
+  const expectedCash = Number(shift.openingCash) + cashSales - rails.get("CASH")!.refunds;
 
   // Defense in depth: the record-payment schema already refuses to create
   // an M-Pesa payment with no reference, so this should never find rows —
@@ -165,7 +212,7 @@ async function computeTotals(shift: { cashierId: string; openedAt: Date; closedA
   const pendingBillRows = await prisma.bill.findMany({
     where: { cashierId: shift.cashierId, status: "OPEN" },
     include: {
-      payments: true,
+      payments: { include: { cashier: true } },
       tableSession: { include: { table: true } },
       orders: { include: { order: { include: { waiter: true } } } },
     },
@@ -173,17 +220,18 @@ async function computeTotals(shift: { cashierId: string; openedAt: Date; closedA
   });
 
   const pendingBills: PendingBillRow[] = pendingBillRows.map((bill) => {
-    const amountPaid = bill.payments
-      .filter((p) => !p.voidedAt)
-      .reduce((sum, p) => sum + Number(p.amount), 0);
+    const livePayments = bill.payments.filter((p) => !p.voidedAt);
+    const amountPaid = livePayments.reduce((sum, p) => sum + kept(p), 0);
     return {
       billId: bill.id,
       billNumber: bill.billNumber,
       orderNumbers: bill.orders.map((bo) => bo.order.orderNumber),
       tableNumber: bill.tableSession.table.number,
-      waiterName: bill.orders[0]?.order.waiter.name ?? null,
+      waiterName: originalWaiter(bill.orders)?.name ?? null,
       total: bill.total.toString(),
       amountPaid: amountPaid.toString(),
+      balance: Math.max(0, Number(bill.total) - amountPaid).toFixed(2),
+      recordedByNames: [...new Set(livePayments.map((p) => p.cashier.name))],
       billPrintedAt: bill.tableSession.billPrintedAt ? bill.tableSession.billPrintedAt.toISOString() : null,
       paymentStatus: amountPaid > 0 ? "PARTIALLY_PAID" : "NOT_CONFIRMED",
       createdAt: bill.createdAt.toISOString(),
@@ -217,6 +265,8 @@ async function computeTotals(shift: { cashierId: string; openedAt: Date; closedA
     mpesaTotal,
     cardSales,
     totalSales,
+    refundsTotal,
+    rails,
     invalidPaymentsCount: invalidPayments.length,
     pendingBills,
     paidOrders,
@@ -225,13 +275,77 @@ async function computeTotals(shift: { cashierId: string; openedAt: Date; closedA
   };
 }
 
+/** Actual amounts entered at close, per rail. Null means "not counted yet". */
+export interface ShiftActuals {
+  cashCounted: number | null;
+  mpesaPaybillCounted?: number | null;
+  mpesaSendMoneyCounted?: number | null;
+  mpesaPochiCounted?: number | null;
+  cardCounted?: number | null;
+}
+
+function actualFor(key: PaymentRail["key"], actuals: ShiftActuals): number | null {
+  switch (key) {
+    case "CASH":
+      return actuals.cashCounted;
+    case "MPESA_PAYBILL":
+      return actuals.mpesaPaybillCounted ?? null;
+    case "MPESA_SEND_MONEY":
+      return actuals.mpesaSendMoneyCounted ?? null;
+    case "MPESA_POCHI":
+      return actuals.mpesaPochiCounted ?? null;
+    case "CARD":
+      return actuals.cardCounted ?? null;
+  }
+}
+
+/**
+ * Expected vs actual for every payment rail, not just cash — the POS knows
+ * what it took on each, and reconciliation is only meaningful once someone
+ * says what actually arrived (§ M-Pesa reconciliation). A rail carrying
+ * nothing and counted as nothing is balanced; a rail with money on it and
+ * no count is simply "not counted yet" rather than a discrepancy.
+ *
+ * The expected figure is never adjusted to match the count: a mismatch
+ * stays a mismatch, and every payment behind it is listed so it can be
+ * traced line by line.
+ */
+function buildReconciliation(
+  totals: Awaited<ReturnType<typeof computeTotals>>,
+  actuals: ShiftActuals
+): MethodReconciliationRow[] {
+  return PAYMENT_RAILS.map((rail) => {
+    const railTotals = totals.rails.get(rail.key)!;
+    const expected = rail.key === "CASH" ? totals.expectedCash : railTotals.gross - railTotals.refunds;
+    const actual = actualFor(rail.key, actuals);
+    const difference = actual !== null ? actual - expected : null;
+    return {
+      key: rail.key,
+      label: rail.label,
+      expected: expected.toFixed(2),
+      actual: actual !== null ? actual.toFixed(2) : null,
+      difference: difference !== null ? difference.toFixed(2) : null,
+      // A rail nobody took money on needs no count to be considered settled.
+      isBalanced: difference !== null ? Math.abs(difference) < 0.005 : Math.abs(expected) < 0.005,
+      refunds: railTotals.refunds.toFixed(2),
+      transactions: railTotals.transactions,
+    };
+  });
+}
+
 async function balanceFor(
   shift: Awaited<ReturnType<typeof findShiftOrThrow>>,
-  cashCounted: number | null
+  actuals: ShiftActuals
 ): Promise<ShiftBalanceDto> {
   const totals = await computeTotals(shift);
+  const cashCounted = actuals.cashCounted;
   const isCashBalanced = cashCounted !== null && Math.abs(cashCounted - totals.expectedCash) < 0.005;
   const cashDifference = cashCounted !== null ? cashCounted - totals.expectedCash : null;
+  const reconciliation = buildReconciliation(totals, actuals);
+  const openDiscrepancies = await discrepancyService.openForShift(shift.id);
+  const managerReviewRequired = openDiscrepancies.filter((d: PaymentDiscrepancyDto) => d.accountability === "UNASSIGNED");
+  const outstandingBills = totals.pendingBills.filter((b) => b.paymentStatus === "PARTIALLY_PAID");
+  const missingBills = totals.pendingBills.filter((b) => b.paymentStatus === "NOT_CONFIRMED");
 
   const blockReasons: string[] = [];
   if (cashCounted === null) {
@@ -239,11 +353,35 @@ async function balanceFor(
   } else if (!isCashBalanced) {
     blockReasons.push(`Cash difference of KES ${cashDifference!.toFixed(2)} must be resolved`);
   }
-  if (totals.pendingBills.length > 0) {
-    blockReasons.push(`${totals.pendingBills.length} bill(s) are still pending payment`);
+  // Every non-cash rail that actually took money has to be reconciled too.
+  for (const rail of reconciliation) {
+    if (rail.key === "CASH") continue;
+    if (Math.abs(Number(rail.expected)) < 0.005 && rail.actual === null) continue;
+    if (rail.actual === null) {
+      blockReasons.push(`${rail.label} actual received has not been entered`);
+    } else if (!rail.isBalanced) {
+      blockReasons.push(`${rail.label} differs by KES ${rail.difference} and must be resolved`);
+    }
+  }
+  if (outstandingBills.length > 0) {
+    const owing = outstandingBills.reduce((sum, b) => sum + Number(b.balance), 0);
+    blockReasons.push(
+      `${outstandingBills.length} outstanding bill(s) are only part-paid — KES ${owing.toFixed(2)} still owing`
+    );
+  }
+  if (missingBills.length > 0) {
+    blockReasons.push(`${missingBills.length} bill(s) are still pending payment with nothing recorded (missing)`);
   }
   if (totals.invalidPaymentsCount > 0) {
     blockReasons.push(`${totals.invalidPaymentsCount} payment(s) have a missing or invalid reference`);
+  }
+  // An unresolved discrepancy can never be hidden by closing the shift.
+  if (openDiscrepancies.length > 0) {
+    blockReasons.push(
+      managerReviewRequired.length > 0
+        ? `${openDiscrepancies.length} unresolved discrepancy(ies) — ${managerReviewRequired.length} need manager review`
+        : `${openDiscrepancies.length} unresolved discrepancy(ies) must be resolved`
+    );
   }
 
   return {
@@ -251,18 +389,55 @@ async function balanceFor(
     cashCounted: cashCounted !== null ? cashCounted.toFixed(2) : null,
     cashDifference: cashDifference !== null ? cashDifference.toFixed(2) : null,
     isCashBalanced,
+    reconciliation,
     pendingBills: totals.pendingBills,
+    outstandingBills,
+    missingBills,
     invalidPaymentsCount: totals.invalidPaymentsCount,
+    refundsTotal: totals.refundsTotal.toFixed(2),
+    openDiscrepancies,
+    managerReviewRequired,
     canCloseOrPrint: blockReasons.length === 0,
     blockReasons,
   };
 }
 
-export async function getBalance(shiftId: string, actor: ShiftActor, cashCounted?: number) {
+/** Whatever has already been saved on the shift row, as the actuals baseline. */
+function storedActuals(shift: Awaited<ReturnType<typeof findShiftOrThrow>>): ShiftActuals {
+  const num = (v: Prisma.Decimal | null) => (v !== null ? Number(v) : null);
+  return {
+    cashCounted: num(shift.cashCounted),
+    mpesaPaybillCounted: num(shift.mpesaPaybillCounted),
+    mpesaSendMoneyCounted: num(shift.mpesaSendMoneyCounted),
+    mpesaPochiCounted: num(shift.mpesaPochiCounted),
+    cardCounted: num(shift.cardCounted),
+  };
+}
+
+/** Only the counts someone actually typed — an omitted field must never wipe an earlier count. */
+function enteredActuals(input: Partial<ShiftActuals>): Partial<ShiftActuals> {
+  const out: Partial<ShiftActuals> = {};
+  for (const key of ["cashCounted", "mpesaPaybillCounted", "mpesaSendMoneyCounted", "mpesaPochiCounted", "cardCounted"] as const) {
+    if (input[key] !== undefined && input[key] !== null) out[key] = input[key];
+  }
+  return out;
+}
+
+/** The counted figures as stored on the shift row (null = not counted). */
+function countColumns(actuals: ShiftActuals) {
+  return {
+    cashCounted: actuals.cashCounted,
+    mpesaPaybillCounted: actuals.mpesaPaybillCounted ?? null,
+    mpesaSendMoneyCounted: actuals.mpesaSendMoneyCounted ?? null,
+    mpesaPochiCounted: actuals.mpesaPochiCounted ?? null,
+    cardCounted: actuals.cardCounted ?? null,
+  };
+}
+
+export async function getBalance(shiftId: string, actor: ShiftActor, entered: Partial<ShiftActuals> = {}) {
   const shift = await findShiftOrThrow(shiftId);
   assertOwnShiftOrManager(shift, actor);
-  const counted = cashCounted ?? (shift.cashCounted !== null ? Number(shift.cashCounted) : null);
-  return balanceFor(shift, counted);
+  return balanceFor(shift, { ...storedActuals(shift), ...enteredActuals(entered) });
 }
 
 export async function getPendingBills(shiftId: string, actor: ShiftActor) {
@@ -273,21 +448,51 @@ export async function getPendingBills(shiftId: string, actor: ShiftActor) {
 }
 
 /**
- * Normal close: the cashier reports what they counted, the backend checks
- * it against §CRITICAL — cash balanced, no pending bills, no invalid
- * payments. Any failure leaves the shift OPEN and rejects with the reasons
- * (this is the actual enforcement point; the frontend disabling the button
- * is UX only, same convention as requireAuth/requireRole elsewhere).
+ * Normal close: the cashier reports what they counted on every rail, the
+ * backend checks it against §CRITICAL — every rail balanced, no
+ * outstanding or missing bills, no invalid payments, no open discrepancy.
+ * Any failure leaves the shift OPEN and rejects with the reasons (this is
+ * the actual enforcement point; the frontend disabling the button is UX
+ * only, same convention as requireAuth/requireRole elsewhere).
+ *
+ * A blocked attempt still saves what was counted and audits it: those are
+ * real facts about the drawer and the statements at that moment, and a
+ * later manager override must not lose them (it reconciles against them).
  */
-export async function close(shiftId: string, cashCounted: number, actor: ShiftActor, ctx: RequestContext) {
+export async function close(
+  shiftId: string,
+  input: { cashCounted: number } & Partial<Omit<ShiftActuals, "cashCounted">>,
+  actor: ShiftActor,
+  ctx: RequestContext
+) {
   const shift = await findShiftOrThrow(shiftId);
   assertOwnShiftOrManager(shift, actor);
   if (shift.status === "CLOSED") {
     throw AppError.conflict("This shift is already closed");
   }
 
-  const balance = await balanceFor(shift, cashCounted);
+  const actuals: ShiftActuals = { ...storedActuals(shift), ...enteredActuals(input) };
+  const balance = await balanceFor(shift, actuals);
   if (!balance.canCloseOrPrint) {
+    await prisma.cashierShift.update({ where: { id: shift.id }, data: countColumns(actuals) });
+    await recordAuditLog({
+      userId: actor.id,
+      action: "SHIFT_CLOSE_BLOCKED",
+      entityType: "CashierShift",
+      entityId: shift.id,
+      newValue: {
+        shiftNumber: shift.shiftNumber,
+        reconciliation: balance.reconciliation.map((r) => ({
+          rail: r.label,
+          expected: r.expected,
+          actual: r.actual,
+          difference: r.difference,
+        })),
+        blockReasons: balance.blockReasons,
+      },
+      ip: ctx.ip,
+      userAgent: ctx.userAgent,
+    });
     throw AppError.conflict(balance.blockReasons.join("; "));
   }
 
@@ -296,7 +501,7 @@ export async function close(shiftId: string, cashCounted: number, actor: ShiftAc
     data: {
       status: "CLOSED",
       closedAt: new Date(),
-      cashCounted,
+      ...countColumns(actuals),
       cashDifference: 0,
       closedById: actor.id,
     },
@@ -308,7 +513,11 @@ export async function close(shiftId: string, cashCounted: number, actor: ShiftAc
     action: "SHIFT_CLOSED",
     entityType: "CashierShift",
     entityId: shift.id,
-    newValue: { cashCounted, expectedCash: balance.expectedCash },
+    newValue: {
+      cashCounted: input.cashCounted,
+      expectedCash: balance.expectedCash,
+      reconciliation: balance.reconciliation.map((r) => ({ rail: r.label, expected: r.expected, actual: r.actual })),
+    },
     ip: ctx.ip,
     userAgent: ctx.userAgent,
   });
@@ -322,10 +531,14 @@ export async function close(shiftId: string, cashCounted: number, actor: ShiftAc
  * override, the unresolved cash difference, and the unresolved pending
  * bill count are all written to the audit log alongside the acting
  * manager's id and the timestamp auditService already stamps.
+ *
+ * Forcing the close must never make a money problem disappear with it:
+ * every rail that didn't balance and every bill still owing becomes a
+ * permanent, reviewable discrepancy on this shift.
  */
 export async function overrideClose(
   shiftId: string,
-  input: { cashCounted?: number; reason: string },
+  input: Partial<ShiftActuals> & { reason: string },
   actor: ShiftActor,
   ctx: RequestContext
 ) {
@@ -334,16 +547,16 @@ export async function overrideClose(
     throw AppError.conflict("This shift is already closed");
   }
 
-  const counted = input.cashCounted ?? null;
-  const balance = await balanceFor(shift, counted);
+  const actuals: ShiftActuals = { ...storedActuals(shift), ...enteredActuals(input) };
+  const balance = await balanceFor(shift, actuals);
 
   const updated = await prisma.cashierShift.update({
     where: { id: shift.id },
     data: {
       status: "CLOSED",
       closedAt: new Date(),
-      cashCounted: counted,
-      cashDifference: counted !== null ? Number(balance.cashDifference) : null,
+      ...countColumns(actuals),
+      cashDifference: actuals.cashCounted !== null ? Number(balance.cashDifference) : null,
       closedById: actor.id,
       isOverride: true,
       overrideReason: input.reason,
@@ -352,6 +565,47 @@ export async function overrideClose(
     },
     include: shiftInclude,
   });
+
+  // Each counted rail that didn't balance becomes a discrepancy — the
+  // override itself behaves exactly as it always has (mandatory reason,
+  // audited, closes the shift regardless).
+  const alreadyRaised = new Set(
+    balance.openDiscrepancies.filter((d) => !d.billId).map((d) => `${d.methodCode}:${d.channel ?? ""}`)
+  );
+  let raised = 0;
+  for (const rail of balance.reconciliation) {
+    if (rail.actual === null || rail.isBalanced) continue;
+    const def = PAYMENT_RAILS.find((r) => r.key === rail.key)!;
+    const channel = def.methodCode === "MPESA" ? def.label : null;
+    if (alreadyRaised.has(`${def.methodCode}:${channel ?? ""}`)) continue;
+    await discrepancyService.createForShiftMethod(
+      prisma,
+      {
+        shiftId: shift.id,
+        cashierId: shift.cashierId,
+        methodCode: def.methodCode,
+        channel,
+        expected: Number(rail.expected),
+        actual: Number(rail.actual),
+        createdById: actor.id,
+      },
+      ctx
+    );
+    raised += 1;
+  }
+
+  // Every bill still owing (part-paid or nothing recorded) is carried as a
+  // discrepancy — unless one is already open for it.
+  const withOpen = await discrepancyService.billIdsWithOpenDiscrepancy(balance.pendingBills.map((b) => b.billId));
+  for (const bill of balance.pendingBills) {
+    if (withOpen.has(bill.billId)) continue;
+    await discrepancyService.createForOutstandingBill(
+      prisma,
+      { billId: bill.billId, shiftId: shift.id, createdById: actor.id },
+      ctx
+    );
+    raised += 1;
+  }
 
   await recordAuditLog({
     userId: actor.id,
@@ -365,6 +619,13 @@ export async function overrideClose(
       unresolvedCashDifference: balance.cashDifference,
       unresolvedPendingBills: balance.pendingBills.length,
       unresolvedInvalidPayments: balance.invalidPaymentsCount,
+      reconciliation: balance.reconciliation.map((r) => ({
+        rail: r.label,
+        expected: r.expected,
+        actual: r.actual,
+        difference: r.difference,
+      })),
+      discrepanciesRaised: raised,
     },
     ip: ctx.ip,
     userAgent: ctx.userAgent,
@@ -381,6 +642,7 @@ export async function getReport(shiftId: string, actor: ShiftActor): Promise<Shi
   }
 
   const totals = await computeTotals(shift);
+  const balance = await balanceFor(shift, storedActuals(shift));
   return {
     shift: toShiftDto(shift),
     status: shift.isOverride ? "OVERRIDDEN" : "BALANCED",
@@ -394,6 +656,9 @@ export async function getReport(shiftId: string, actor: ShiftActor): Promise<Shi
     cancelledOrders: totals.cancelledOrders,
     discountsTotal: totals.discountsTotal.toFixed(2),
     pendingBillsCount: totals.pendingBills.length,
+    reconciliation: balance.reconciliation,
+    refundsTotal: totals.refundsTotal.toFixed(2),
+    openDiscrepanciesCount: balance.openDiscrepancies.length,
   };
 }
 

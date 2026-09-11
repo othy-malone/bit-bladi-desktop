@@ -9,17 +9,21 @@ import type {
   Discount,
   Expense,
   ExpenseCategory,
+  InventoryCategory,
   InventoryItem,
   InventoryTransaction,
+  MenuItemIngredient,
   KitchenOrder,
   KitchenOrderItem,
   MenuItem,
   Order,
   OrderItem,
   Payment,
+  PaymentDiscrepancy,
   PaymentMethod,
   Printer,
   Receipt,
+  RefundRequest,
   RestaurantTable,
   TableSession,
   User,
@@ -37,28 +41,45 @@ import type {
   ExpenseCategoryDto,
   ExpenseDto,
   ExpensePaymentMethod,
+  InventoryCategoryDto,
   InventoryItemDto,
   InventoryTransactionDto,
-  InventoryTxType,
+  AnyInventoryTxType,
+  ManagedCategoryDto,
+  ManagedMenuItemDto,
   KitchenOrderDto,
   KitchenStatus,
   MenuItemDto,
   OrderDto,
   OrderItemDto,
   OrderStatus,
+  PaymentDiscrepancyDto,
   PaymentDto,
   PaymentMethodCode,
+  DiscrepancyAccountability,
+  DiscrepancyStatus,
   PrinterDto,
   PrinterConnectionType,
   PrinterType,
   ReceiptDto,
+  ReconciliationTransactionRow,
+  RefundRequestDto,
+  RefundStatus,
   ShiftDto,
   ShiftStatus,
   TableDto,
   TableStatus,
 } from "@bit-bladi/types";
+import { netPaymentAmount, sumNetPayments } from "../domain/paymentMath.js";
 
-export function toMenuItemDto(item: MenuItem): MenuItemDto {
+/**
+ * `availability` is inventoryService.computeMenuAvailability's result
+ * (sellable count per stock-tracked dish). A dish missing from it doesn't
+ * track stock and is never out of stock. Callers that don't pass it get
+ * isOutOfStock: false — only the menu reads decide what staff can sell.
+ */
+export function toMenuItemDto(item: MenuItem, availability?: Map<string, number>): MenuItemDto {
+  const available = availability?.get(item.id);
   return {
     id: item.id,
     name: item.name,
@@ -66,15 +87,53 @@ export function toMenuItemDto(item: MenuItem): MenuItemDto {
     price: item.price.toString(),
     imageUrl: item.imageUrl,
     isAvailable: item.isAvailable,
+    isOutOfStock: available !== undefined && available < 1,
   };
 }
 
-export function toCategoryDto(category: Category & { menuItems: MenuItem[] }): CategoryDto {
+/**
+ * Manager-only variant — adds the stock linkage MenuItemDto deliberately
+ * omits, because GET /menu is unauthenticated (see menu.routes.ts) and must
+ * not publish which stock item each dish draws from.
+ */
+export type MenuItemWithRecipe = MenuItem & {
+  ingredients?: (MenuItemIngredient & { inventoryItem: InventoryItem })[];
+};
+
+export function toManagedMenuItemDto(item: MenuItemWithRecipe, availability?: Map<string, number>): ManagedMenuItemDto {
+  return {
+    ...toMenuItemDto(item, availability),
+    ingredients: (item.ingredients ?? []).map((line) => ({
+      inventoryItemId: line.inventoryItemId,
+      inventoryItemName: line.inventoryItem.name,
+      unit: line.inventoryItem.unit,
+      quantityPerSale: line.quantityPerSale.toString(),
+    })),
+    availableQuantity: availability?.get(item.id) ?? null,
+  };
+}
+
+export function toManagedCategoryDto(
+  category: Category & { menuItems: MenuItemWithRecipe[] },
+  availability?: Map<string, number>
+): ManagedCategoryDto {
   return {
     id: category.id,
     name: category.name,
     sortOrder: category.sortOrder,
-    items: category.menuItems.map(toMenuItemDto),
+    items: category.menuItems.map((item) => toManagedMenuItemDto(item, availability)),
+  };
+}
+
+export function toCategoryDto(
+  category: Category & { menuItems: MenuItem[] },
+  availability?: Map<string, number>
+): CategoryDto {
+  return {
+    id: category.id,
+    name: category.name,
+    sortOrder: category.sortOrder,
+    items: category.menuItems.map((item) => toMenuItemDto(item, availability)),
   };
 }
 
@@ -253,14 +312,199 @@ export function toCashWithdrawalDto(
   };
 }
 
-export function toInventoryItemDto(item: InventoryItem): InventoryItemDto {
+export type DiscrepancyWithContext = PaymentDiscrepancy & {
+  bill: (Bill & { tableSession: TableSession & { table: RestaurantTable } }) | null;
+  shift: CashierShift | null;
+  waiter: User | null;
+  cashier: User | null;
+  createdBy: User;
+  resolvedBy: User | null;
+  assignedBy: User | null;
+};
+
+function kes(amount: number): string {
+  return `KES ${Math.abs(amount).toFixed(2).replace(/\.00$/, "")}`;
+}
+
+/**
+ * The one-line headline a manager reads first. Built here so every screen
+ * says it the same way:
+ *   WAITER     → "MISSING KES 500 — WAITER"
+ *   CASHIER    → "CASHIER SHORTAGE — KES 500"
+ *   UNASSIGNED → "DISCREPANCY — MANAGER REVIEW REQUIRED"
+ * An overage (more arrived than expected) says OVERAGE instead, and a
+ * resolved one is prefixed RESOLVED so it can never be mistaken for open.
+ */
+function discrepancyHeadline(row: PaymentDiscrepancy): string {
+  const diff = Number(row.difference);
+  const owner = row.resolvedAccountability ?? row.accountability;
+  let core: string;
+  if (owner === "UNASSIGNED") {
+    core = "DISCREPANCY — MANAGER REVIEW REQUIRED";
+  } else if (diff < 0) {
+    core = owner === "CASHIER" ? `CASHIER SHORTAGE — ${kes(diff)}` : `MISSING ${kes(diff)} — ${owner}`;
+  } else {
+    core = owner === "CASHIER" ? `CASHIER OVERAGE — ${kes(diff)}` : `OVERAGE ${kes(diff)} — ${owner}`;
+  }
+  return row.status === "RESOLVED" ? `RESOLVED — ${core}` : core;
+}
+
+/** Why this person carries it — shown next to every discrepancy, so nobody is blamed without a stated basis. */
+function accountabilityExplanation(row: DiscrepancyWithContext): string {
+  const owner = row.resolvedAccountability ?? row.accountability;
+  if (owner === "WAITER") {
+    return `Assigned to ${row.waiter?.name ?? "the waiter"}, the waiter who served ${
+      row.bill ? `table ${row.bill.tableSession.table.number}` : "this bill"
+    } and was responsible for collecting or confirming its payment.`;
+  }
+  if (owner === "CASHIER") {
+    return row.billId
+      ? `Linked to ${row.cashier?.name ?? "the cashier"}, the cashier who recorded the payment on this bill.`
+      : `Linked to ${row.cashier?.name ?? "the cashier"}, who held this shift's cash drawer.`;
+  }
+  return "The transaction records do not show who handled this money, so nobody is blamed automatically — a manager must review it and decide.";
+}
+
+export function toPaymentDiscrepancyDto(
+  row: DiscrepancyWithContext,
+  affectedTransactions: ReconciliationTransactionRow[] = []
+): PaymentDiscrepancyDto {
+  return {
+    id: row.id,
+    billId: row.billId,
+    billNumber: row.bill?.billNumber ?? null,
+    tableNumber: row.bill?.tableSession.table.number ?? null,
+    waiterId: row.waiterId,
+    waiterName: row.waiter?.name ?? null,
+    cashierId: row.cashierId,
+    cashierName: row.cashier?.name ?? null,
+    shiftId: row.shiftId,
+    methodCode: row.methodCode,
+    channel: row.channel,
+    expectedAmount: row.expectedAmount.toString(),
+    actualAmount: row.actualAmount.toString(),
+    difference: row.difference.toString(),
+    accountability: row.accountability as DiscrepancyAccountability,
+    reason: row.reason,
+    status: row.status as DiscrepancyStatus,
+    createdByName: row.createdBy.name,
+    createdAt: row.createdAt.toISOString(),
+    resolvedByName: row.resolvedBy?.name ?? null,
+    resolvedAt: row.resolvedAt ? row.resolvedAt.toISOString() : null,
+    resolutionReason: row.resolutionReason,
+    resolvedAccountability: (row.resolvedAccountability as DiscrepancyAccountability | null) ?? null,
+    assignedByName: row.assignedBy?.name ?? null,
+    assignedAt: row.assignedAt ? row.assignedAt.toISOString() : null,
+    assignmentReason: row.assignmentReason,
+    headline: discrepancyHeadline(row),
+    accountabilityExplanation: accountabilityExplanation(row),
+    billStatus: (row.bill?.status as BillStatus | undefined) ?? null,
+    shiftNumber: row.shift?.shiftNumber ?? null,
+    affectedTransactions,
+  };
+}
+
+/** The original waiter of a bill: whoever sent its first order. Sorted, not array order, so it never drifts. */
+export function originalWaiter(orders: { order: { createdAt: Date; waiterId: string; waiter?: User } }[]) {
+  const first = [...orders].sort((a, b) => a.order.createdAt.getTime() - b.order.createdAt.getTime())[0];
+  return first ? { id: first.order.waiterId, name: first.order.waiter?.name ?? null } : null;
+}
+
+export type TransactionPayment = Payment & {
+  method: PaymentMethod;
+  cashier: User;
+  confirmedBy: User | null;
+  refunds: RefundRequest[];
+  bill: Bill & {
+    tableSession: TableSession & { table: RestaurantTable };
+    orders: (BillOrder & { order: Order & { waiter: User } })[];
+  };
+};
+
+/** Prisma include that yields a TransactionPayment — shared by shift reconciliation and discrepancies. */
+export const transactionPaymentInclude = {
+  method: true,
+  cashier: true,
+  confirmedBy: true,
+  refunds: true,
+  bill: { include: { tableSession: { include: { table: true } }, orders: { include: { order: { include: { waiter: true } } } } } },
+} as const;
+
+export function toReconciliationTransactionRow(payment: TransactionPayment): ReconciliationTransactionRow {
+  const refunded = payment.refunds
+    .filter((r) => r.status === "COMPLETED")
+    .reduce((sum, r) => sum + Number(r.amount), 0);
+  return {
+    paymentId: payment.id,
+    billId: payment.billId,
+    billNumber: payment.bill.billNumber,
+    tableNumber: payment.bill.tableSession.table.number,
+    waiterName: originalWaiter(payment.bill.orders)?.name ?? null,
+    cashierId: payment.cashierId,
+    cashierName: payment.cashier.name,
+    confirmedByName: payment.confirmedBy?.name ?? null,
+    confirmedAt: payment.confirmedAt ? payment.confirmedAt.toISOString() : null,
+    methodCode: payment.method.code as PaymentMethodCode,
+    channel: payment.channel,
+    reference: payment.reference,
+    // Tendered minus change: what this payment actually left on the rail.
+    expected: netPaymentAmount(payment).toFixed(2),
+    refunded: refunded.toFixed(2),
+    createdAt: payment.createdAt.toISOString(),
+  };
+}
+
+export type RefundWithContext = RefundRequest & {
+  payment: Payment & { method: PaymentMethod; cashier: User };
+  bill: Bill & {
+    tableSession: TableSession & { table: RestaurantTable };
+    orders: (BillOrder & { order: Order & { waiter: User } })[];
+  };
+  requestedBy: User;
+  decidedBy: User | null;
+  completedBy: User | null;
+};
+
+export function toRefundRequestDto(refund: RefundWithContext): RefundRequestDto {
+  return {
+    id: refund.id,
+    paymentId: refund.paymentId,
+    billId: refund.billId,
+    billNumber: refund.bill.billNumber,
+    tableNumber: refund.bill.tableSession.table.number,
+    waiterName: originalWaiter(refund.bill.orders)?.name ?? null,
+    paymentCashierName: refund.payment.cashier.name,
+    methodCode: refund.payment.method.code as PaymentMethodCode,
+    channel: refund.payment.channel,
+    paymentAmount: netPaymentAmount(refund.payment).toString(),
+    amount: refund.amount.toString(),
+    reason: refund.reason,
+    status: refund.status as RefundStatus,
+    requestedByName: refund.requestedBy.name,
+    createdAt: refund.createdAt.toISOString(),
+    decidedByName: refund.decidedBy?.name ?? null,
+    decidedAt: refund.decidedAt ? refund.decidedAt.toISOString() : null,
+    decisionReason: refund.decisionReason,
+    completedByName: refund.completedBy?.name ?? null,
+    completedAt: refund.completedAt ? refund.completedAt.toISOString() : null,
+  };
+}
+
+export function toInventoryCategoryDto(category: InventoryCategory): InventoryCategoryDto {
+  return { id: category.id, name: category.name, sortOrder: category.sortOrder, isDefault: category.isDefault };
+}
+
+export function toInventoryItemDto(item: InventoryItem & { category?: InventoryCategory | null }): InventoryItemDto {
   return {
     id: item.id,
     name: item.name,
     unit: item.unit,
+    categoryId: item.categoryId,
+    categoryName: item.category?.name ?? null,
     quantityOnHand: item.quantityOnHand.toString(),
     lowStockThreshold: item.lowStockThreshold.toString(),
     isLowStock: Number(item.quantityOnHand) <= Number(item.lowStockThreshold),
+    isOutOfStock: Number(item.quantityOnHand) <= 0,
     isActive: item.isActive,
     createdAt: item.createdAt.toISOString(),
     updatedAt: item.updatedAt.toISOString(),
@@ -268,16 +512,17 @@ export function toInventoryItemDto(item: InventoryItem): InventoryItemDto {
 }
 
 export function toInventoryTransactionDto(
-  tx: InventoryTransaction & { inventoryItem: InventoryItem; user: User }
+  tx: InventoryTransaction & { inventoryItem: InventoryItem; user: User; order?: { orderNumber: number } | null }
 ): InventoryTransactionDto {
   return {
     id: tx.id,
     inventoryItemId: tx.inventoryItemId,
     inventoryItemName: tx.inventoryItem.name,
-    type: tx.type as InventoryTxType,
+    type: tx.type as AnyInventoryTxType,
     quantity: tx.quantity.toString(),
     note: tx.note,
     recordedByName: tx.user.name,
+    orderNumber: tx.order?.orderNumber ?? null,
     createdAt: tx.createdAt.toISOString(),
   };
 }
@@ -310,6 +555,7 @@ type PaymentWithRelations = Payment & {
   cashier: User;
   receipt: Receipt | null;
   voidedBy: User | null;
+  confirmedBy?: User | null;
 };
 
 export function toPaymentDto(payment: PaymentWithRelations): PaymentDto {
@@ -319,8 +565,15 @@ export function toPaymentDto(payment: PaymentWithRelations): PaymentDto {
     methodCode: payment.method.code as PaymentMethodCode,
     channel: payment.channel,
     reference: payment.reference,
-    amount: payment.amount.toString(),
+    // What was actually received (tendered − change). The stored row keeps
+    // the tendered figure; both halves are sent alongside for the receipt.
+    amount: payment.amount.minus(payment.change).toString(),
+    amountTendered: payment.amount.toString(),
+    change: payment.change.toString(),
+    cashierId: payment.cashierId,
     cashierName: payment.cashier.name,
+    confirmedByName: payment.confirmedBy?.name ?? null,
+    confirmedAt: payment.confirmedAt ? payment.confirmedAt.toISOString() : null,
     createdAt: payment.createdAt.toISOString(),
     receipt: payment.receipt ? toReceiptDto(payment.receipt) : null,
     voidedAt: payment.voidedAt ? payment.voidedAt.toISOString() : null,
@@ -333,20 +586,52 @@ type BillWithRelations = Bill & {
   tableSession: TableSession & { table: RestaurantTable };
   orders: (BillOrder & { order: OrderWithRelations })[];
   payments: PaymentWithRelations[];
+  refunds?: (RefundRequest & { requestedBy: User; decidedBy: User | null; completedBy: User | null })[];
 };
 
 export function toBillDto(bill: BillWithRelations): BillDto {
-  const amountPaid = bill.payments
-    .filter((p) => !p.voidedAt)
-    .reduce((sum, p) => sum + Number(p.amount), 0);
+  const amountPaid = sumNetPayments(bill.payments.filter((p) => !p.voidedAt));
   const total = Number(bill.total);
+  const waiter = originalWaiter(bill.orders);
+
+  // Refund rows are joined back onto the bill's own payment/order data
+  // instead of a second query per refund.
+  const refunds = (bill.refunds ?? []).flatMap((refund) => {
+    const payment = bill.payments.find((p) => p.id === refund.paymentId);
+    if (!payment) return [];
+    return [
+      {
+        id: refund.id,
+        paymentId: refund.paymentId,
+        billId: bill.id,
+        billNumber: bill.billNumber,
+        tableNumber: bill.tableSession.table.number,
+        waiterName: waiter?.name ?? null,
+        paymentCashierName: payment.cashier.name,
+        methodCode: payment.method.code as PaymentMethodCode,
+        channel: payment.channel,
+        paymentAmount: netPaymentAmount(payment).toString(),
+        amount: refund.amount.toString(),
+        reason: refund.reason,
+        status: refund.status as RefundStatus,
+        requestedByName: refund.requestedBy.name,
+        createdAt: refund.createdAt.toISOString(),
+        decidedByName: refund.decidedBy?.name ?? null,
+        decidedAt: refund.decidedAt ? refund.decidedAt.toISOString() : null,
+        decisionReason: refund.decisionReason,
+        completedByName: refund.completedBy?.name ?? null,
+        completedAt: refund.completedAt ? refund.completedAt.toISOString() : null,
+      } satisfies RefundRequestDto,
+    ];
+  });
 
   return {
     id: bill.id,
     billNumber: bill.billNumber,
     tableSessionId: bill.tableSessionId,
     tableNumber: bill.tableSession.table.number,
-    waiterName: bill.orders[0]?.order.waiter.name ?? null,
+    waiterId: waiter?.id ?? null,
+    waiterName: waiter?.name ?? null,
     status: bill.status as BillStatus,
     total: bill.total.toString(),
     amountPaid: amountPaid.toString(),
@@ -354,6 +639,7 @@ export function toBillDto(bill: BillWithRelations): BillDto {
     billPrintedAt: bill.tableSession.billPrintedAt ? bill.tableSession.billPrintedAt.toISOString() : null,
     orders: bill.orders.map((billOrder) => toOrderDto(billOrder.order)),
     payments: bill.payments.map(toPaymentDto),
+    refunds,
   };
 }
 

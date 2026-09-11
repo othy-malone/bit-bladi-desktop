@@ -2,6 +2,7 @@ import PDFDocument from "pdfkit";
 import type { Response } from "express";
 import { formatMoney } from "@bit-bladi/types";
 import type { BusinessDayDto } from "@bit-bladi/types";
+import { drawLogo } from "./logoPath.js";
 
 /** The business-day close report (§19) — screen view is the JSON DTO itself; this is the PDF export/print copy. */
 export function streamBusinessDayPdf(res: Response, day: BusinessDayDto) {
@@ -9,6 +10,8 @@ export function streamBusinessDayPdf(res: Response, day: BusinessDayDto) {
   res.setHeader("Content-Type", "application/pdf");
   res.setHeader("Content-Disposition", `inline; filename="business-day-${day.id}.pdf"`);
   doc.pipe(res);
+
+  drawLogo(doc, 70);
 
   doc.fontSize(16).text("BIT BLADI — Business Day Report", { align: "center" });
   doc.moveDown();

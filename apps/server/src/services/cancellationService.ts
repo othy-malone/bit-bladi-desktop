@@ -5,6 +5,7 @@ import { withSerializableRetry } from "../lib/serializableRetry.js";
 import { AppError } from "../lib/AppError.js";
 import * as cancellationRepository from "../repositories/cancellationRepository.js";
 import { recordAuditLog } from "./auditService.js";
+import { notifyStockChanged, reverseSaleDeduction } from "./inventoryService.js";
 import { emitBroadcast } from "../websocket/realtime.js";
 import { findOpenBillIdForOrder, recomputeBillTotal } from "./billService.js";
 import { toCancellationRequestDto, toTableDto } from "./mappers.js";
@@ -13,6 +14,30 @@ import type { RequestCancellationInput } from "@bit-bladi/validation";
 import type { RequestContext } from "./authService.js";
 
 const NON_CANCELLABLE_STATUSES = ["PAID", "CANCELLED", "VOIDED", "CANCEL_REQUESTED"];
+
+/**
+ * What the permanent audit trail records about a cancelled order (§ audit
+ * trail): which order and bill, which table, whose table it was, and how
+ * much it was worth — read after the fact so it reflects the final state.
+ */
+async function cancellationAuditContext(orderId: string) {
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+    include: {
+      waiter: true,
+      tableSession: { include: { table: true } },
+      billOrders: { include: { bill: true } },
+    },
+  });
+  if (!order) return {};
+  return {
+    orderNumber: order.orderNumber,
+    billNumber: order.billOrders[0]?.bill.billNumber ?? null,
+    tableNumber: order.tableSession.table.number,
+    waiter: order.waiter.name,
+    amount: order.total.toString(),
+  };
+}
 
 /**
  * A cancellation can leave a table session with nothing left to serve or
@@ -106,7 +131,7 @@ export async function requestCancellation(
   ctx: RequestContext
 ) {
   const now = new Date();
-  const request = await withSerializableRetry(() => prisma.$transaction(
+  const requestResult = await withSerializableRetry(() => prisma.$transaction(
     async (tx) => {
       const order = await tx.order.findUnique({ where: { id: orderId } });
       if (!order) {
@@ -135,10 +160,16 @@ export async function requestCancellation(
         },
       });
       await tx.order.update({ where: { id: orderId }, data: { status: "CANCELLED" } });
-      return created;
+      // The dish isn't being served after all, so whatever its submission
+      // took off the shelf goes back — in this same transaction, and only
+      // once (reverseSaleDeduction refuses to run twice for one order).
+      const restoredItemIds = await reverseSaleDeduction(tx, orderId, requesterId);
+      return { created, restoredItemIds };
     },
     isSqlite ? undefined : { isolationLevel: "Serializable" }
   ));
+
+  const { created: request, restoredItemIds } = requestResult;
 
   const billId = await findOpenBillIdForOrder(orderId);
   if (billId) {
@@ -146,12 +177,13 @@ export async function requestCancellation(
   }
   await freeTableIfSessionFullyResolved(orderId, requesterId, ctx);
 
+  const auditCtx = await cancellationAuditContext(orderId);
   await recordAuditLog({
     userId: requesterId,
     action: "ORDER_CANCEL_REQUESTED",
     entityType: "Order",
     entityId: orderId,
-    newValue: { reason: input.reason },
+    newValue: { ...auditCtx, reason: input.reason },
     ip: ctx.ip,
     userAgent: ctx.userAgent,
   });
@@ -160,6 +192,7 @@ export async function requestCancellation(
     action: "ORDER_CANCEL_APPROVED",
     entityType: "Order",
     entityId: orderId,
+    newValue: { ...auditCtx, reason: input.reason, decision: "APPROVED" },
     ip: ctx.ip,
     userAgent: ctx.userAgent,
   });
@@ -167,6 +200,9 @@ export async function requestCancellation(
   const full = await cancellationRepository.findCancellationById(request.id);
   const dto = toCancellationRequestDto(full!);
   emitBroadcast("cancellation.approved", dto);
+  if (restoredItemIds.length > 0) {
+    notifyStockChanged(restoredItemIds);
+  }
   return dto;
 }
 
@@ -194,14 +230,20 @@ export async function approve(id: string, managerId: string, ctx: RequestContext
   // if another decision won first this update matches zero rows and Prisma
   // throws P2025, which we turn into the same conflict error the check
   // above would have thrown had it run a moment later.
+  //
+  // Interactive (not array) form since 2026-09-10 purely so the stock
+  // reversal can run in the same transaction as the status change — the
+  // two writes and the race guard behave exactly as they did before.
+  let restoredItemIds: string[] = [];
   try {
-    await prisma.$transaction([
-      prisma.cancellationRequest.update({
+    restoredItemIds = await prisma.$transaction(async (tx) => {
+      await tx.cancellationRequest.update({
         where: { id, status: "PENDING" },
         data: { status: "APPROVED", approvedById: managerId, decidedAt: new Date() },
-      }),
-      prisma.order.update({ where: { id: request.orderId }, data: { status: "CANCELLED" } }),
-    ]);
+      });
+      await tx.order.update({ where: { id: request.orderId }, data: { status: "CANCELLED" } });
+      return reverseSaleDeduction(tx, request.orderId, managerId);
+    });
   } catch (err) {
     if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2025") {
       throw AppError.conflict("This request has already been decided");
@@ -220,6 +262,7 @@ export async function approve(id: string, managerId: string, ctx: RequestContext
     action: "ORDER_CANCEL_APPROVED",
     entityType: "Order",
     entityId: request.orderId,
+    newValue: { ...(await cancellationAuditContext(request.orderId)), reason: request.reason, decision: "APPROVED" },
     ip: ctx.ip,
     userAgent: ctx.userAgent,
   });
@@ -227,6 +270,9 @@ export async function approve(id: string, managerId: string, ctx: RequestContext
   const updated = await cancellationRepository.findCancellationById(id);
   const dto = toCancellationRequestDto(updated!);
   emitBroadcast("cancellation.approved", dto);
+  if (restoredItemIds.length > 0) {
+    notifyStockChanged(restoredItemIds);
+  }
   return dto;
 }
 
@@ -264,6 +310,7 @@ export async function reject(id: string, managerId: string, ctx: RequestContext)
     action: "ORDER_CANCEL_REJECTED",
     entityType: "Order",
     entityId: request.orderId,
+    newValue: { ...(await cancellationAuditContext(request.orderId)), reason: request.reason, decision: "REJECTED" },
     ip: ctx.ip,
     userAgent: ctx.userAgent,
   });

@@ -1,0 +1,60 @@
+import type { Request, Response } from "express";
+import { DISCREPANCY_ACCOUNTABILITY, type DiscrepancyAccountability } from "@bit-bladi/types";
+import * as discrepancyService from "../services/discrepancyService.js";
+import type {
+  AssignDiscrepancyInput,
+  CreateDiscrepancyInput,
+  ResolveDiscrepancyInput,
+} from "@bit-bladi/validation";
+
+function requestContext(req: Request) {
+  return { ip: req.ip, userAgent: req.headers["user-agent"] };
+}
+
+export async function listHandler(req: Request, res: Response) {
+  const status = req.query.status === "OPEN" || req.query.status === "RESOLVED" ? req.query.status : undefined;
+  const waiterId = typeof req.query.waiterId === "string" ? req.query.waiterId : undefined;
+  const shiftId = typeof req.query.shiftId === "string" ? req.query.shiftId : undefined;
+  const accountability = (DISCREPANCY_ACCOUNTABILITY as readonly string[]).includes(String(req.query.accountability))
+    ? (req.query.accountability as DiscrepancyAccountability)
+    : undefined;
+  res.json({ data: await discrepancyService.list({ status, waiterId, shiftId, accountability }) });
+}
+
+/**
+ * A staff member's own accountability list — as waiter or as cashier.
+ * Scoped to the caller rather than taking an id, so nobody can ever read
+ * another person's record.
+ */
+export async function listMineHandler(req: Request, res: Response) {
+  res.json({ data: await discrepancyService.listForUser(req.user!.id) });
+}
+
+export async function createHandler(req: Request, res: Response) {
+  const created = await discrepancyService.createForBill(
+    req.body as CreateDiscrepancyInput,
+    req.user!,
+    requestContext(req)
+  );
+  res.status(201).json({ data: created });
+}
+
+export async function assignHandler(req: Request, res: Response) {
+  const assigned = await discrepancyService.assign(
+    req.params.id!,
+    req.body as AssignDiscrepancyInput,
+    req.user!,
+    requestContext(req)
+  );
+  res.json({ data: assigned });
+}
+
+export async function resolveHandler(req: Request, res: Response) {
+  const resolved = await discrepancyService.resolve(
+    req.params.id!,
+    req.body as ResolveDiscrepancyInput,
+    req.user!,
+    requestContext(req)
+  );
+  res.json({ data: resolved });
+}

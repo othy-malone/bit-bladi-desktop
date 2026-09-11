@@ -3,81 +3,35 @@ import { prisma } from "../lib/prisma.js";
 import { AppError } from "../lib/AppError.js";
 import { recordAuditLog } from "./auditService.js";
 import { printReceiptTicket } from "../printing/PrinterService.js";
-import { streamReceiptPdf } from "../printing/ReceiptPdf.js";
-import { aggregateReceiptLines, summarizeBillOrders } from "./receiptLines.js";
+import { streamDocumentPdf } from "../printing/DocumentPdf.js";
+import { getReceiptDocument } from "./documentService.js";
 import { toReceiptDto } from "./mappers.js";
 import type { RequestContext } from "./authService.js";
 
-const receiptInclude = {
-  payment: {
-    include: {
-      method: true,
-      cashier: true,
-      bill: {
-        include: {
-          tableSession: { include: { table: true } },
-          orders: { include: { order: { include: { items: true, waiter: true } } } },
-        },
-      },
-    },
-  },
-};
-
-async function findReceiptFull(id: string) {
-  const receipt = await prisma.receipt.findUnique({ where: { id }, include: receiptInclude });
+async function findReceiptOrThrow(id: string) {
+  const receipt = await prisma.receipt.findUnique({ where: { id } });
   if (!receipt) {
     throw AppError.notFound("Receipt not found");
   }
   return receipt;
 }
 
+/** The receipt as a PDF — the same RECEIPT document the printer and the preview use. */
 export async function streamReceiptPdfById(id: string, res: Response) {
-  const receipt = await findReceiptFull(id);
-  const { orderNumbers, subtotal, discountTotal } = summarizeBillOrders(receipt.payment.bill.orders);
-  streamReceiptPdf(res, {
-    receiptNumber: receipt.receiptNumber,
-    orderNumbers,
-    tableNumber: receipt.payment.bill.tableSession.table.number,
-    waiterName: receipt.payment.bill.orders[0]?.order.waiter.name ?? "-",
-    cashierName: receipt.payment.cashier.name,
-    methodLabel: receipt.payment.channel ?? receipt.payment.method.label,
-    reference: receipt.payment.reference,
-    createdAt: receipt.payment.createdAt,
-    lines: aggregateReceiptLines(receipt.payment.bill),
-    subtotal,
-    discountTotal,
-    billTotal: receipt.payment.bill.total.toString(),
-    amountPaid: receipt.payment.amount.toString(),
-    change: receipt.payment.change.toString(),
-  });
+  const receipt = await findReceiptOrThrow(id);
+  streamDocumentPdf(res, await getReceiptDocument(id), `receipt-R${receipt.receiptNumber}.pdf`);
 }
 
 /**
  * A receipt's first successful print sets printedAt; every print attempt
  * after that is a reprint (§14, §21 — RECEIPT_PRINTED vs
  * RECEIPT_REPRINTED). Same honest-fail-with-retry pattern as the kitchen
- * printer either way.
+ * printer either way. The receipt keeps its number: this prints the same
+ * document again, it never creates another.
  */
 export async function printReceipt(id: string, actorId: string, ctx: RequestContext) {
-  const receipt = await findReceiptFull(id);
-
-  const { orderNumbers, subtotal, discountTotal } = summarizeBillOrders(receipt.payment.bill.orders);
-  const result = await printReceiptTicket({
-    receiptNumber: receipt.receiptNumber,
-    orderNumbers,
-    tableNumber: receipt.payment.bill.tableSession.table.number,
-    waiterName: receipt.payment.bill.orders[0]?.order.waiter.name ?? "-",
-    cashierName: receipt.payment.cashier.name,
-    methodLabel: receipt.payment.channel ?? receipt.payment.method.label,
-    reference: receipt.payment.reference,
-    createdAt: receipt.payment.createdAt,
-    lines: aggregateReceiptLines(receipt.payment.bill),
-    subtotal,
-    discountTotal,
-    billTotal: receipt.payment.bill.total.toString(),
-    amountPaid: receipt.payment.amount.toString(),
-    change: receipt.payment.change.toString(),
-  });
+  const receipt = await findReceiptOrThrow(id);
+  const result = await printReceiptTicket(await getReceiptDocument(id));
 
   const isReprint = receipt.printedAt !== null;
 

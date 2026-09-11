@@ -9,5 +9,6 @@ export function toPublicUser(user: User): PublicUser {
     email: user.email,
     role: user.role as Role,
     isActive: user.isActive,
+    mustChangePin: user.mustChangePin,
   };
 }

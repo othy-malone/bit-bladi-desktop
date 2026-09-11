@@ -1,0 +1,125 @@
+# Bit Bladi POS — Releases, Rollback and Signing
+
+(Production hardening H3/L5, 2026-09-11.)
+
+## 1. Versions
+
+Semantic versions: `MAJOR.MINOR.PATCH`. A release sets the **same** version in
+all of these, in one commit:
+
+| File | Field |
+|---|---|
+| `package.json` (root) | `version` |
+| `apps/server/package.json` | `version` |
+| `apps/pos/package.json` | `version` |
+| `apps/pos/src-tauri/tauri.conf.json` | `version` (becomes the installer's version and file name) |
+| `apps/pos/src-tauri/Cargo.toml` | `version` |
+| `packages/types/src/dto.ts` | `APP_VERSION` (reported by `/api/v1/health`) |
+
+The release commit is tagged `vMAJOR.MINOR.PATCH` (e.g. `v0.2.0`). What is
+installed at the restaurant must always be a tagged commit — never uncommitted
+work.
+
+| Version | What |
+|---|---|
+| 0.1.0 | Everything up to the receipt/bill/KOT documents (installed 2026-09-11 21:21). Its installer is archived (section 3). |
+| 0.2.0 | Production hardening: PIN policy + forced change, first-run setup, verified daily backups with off-PC copy, logging, health, business-day warnings, payment verification list, idle sign-out, integrity guards, orphan-process safety. |
+
+## 2. Building a release
+
+On the build PC (Windows, Node 20+, Rust):
+
+1. `git status` must be clean and on the release commit/tag.
+2. Close the installed POS if it runs from the build folder (it locks build output).
+3. Stop any practice dev server (it locks Prisma's engine file).
+4. Checks — all must pass:
+   ```bash
+   npm run typecheck
+   npm run lint
+   npm run test          # server unit + integration tests
+   npm run test:e2e      # browser tests
+   ```
+5. Build the installer (from `apps/pos`):
+   ```bash
+   npm run tauri build -- --bundles nsis
+   ```
+   (The MSI/WiX bundler fails on the current build PC; NSIS is the installer
+   used.) `scripts/build-desktop.mjs` starts from clean output — it deletes the
+   old compiled server, the `tsbuildinfo` caches and the bundled resources in
+   the cargo target — and **stops the build** if any compiled file in the bundle
+   has no source file, so a deleted module can never ship.
+6. The installer is written to
+   `C:\Users\Poth\.cargo-targets\bit-bladi-pos\release\bundle\nsis\Bit Bladi POS_<version>_x64-setup.exe`.
+
+## 3. Keeping previous installers
+
+Every installer that goes to the restaurant is archived before the next build:
+
+```
+C:\Users\Poth\Bit Bladi Releases\<version>\
+    Bit Bladi POS_<version>_x64-setup.exe
+    SHA256SUMS.txt
+    NOTES.txt        (when/where installed, what changed)
+```
+
+Never delete an archived installer that is, or was recently, installed.
+
+## 4. Installing at the restaurant (the safe procedure)
+
+1. Close the POS properly (window close), confirm no `app.exe`/`node.exe` from
+   `%LOCALAPPDATA%\Bit Bladi POS\` is running.
+2. Back up `%APPDATA%\com.bitbladi.pos\bitbladi.db` and `secrets.json` to a
+   dated `pre-install-backup-…` folder; check the copies' SHA-256 match.
+3. Take a read-only snapshot (table counts, stock quantities).
+4. Run the installer silently: `"Bit Bladi POS_<version>_x64-setup.exe" /S`.
+5. Before launching, confirm the database file's hash is unchanged (the
+   installer never touches it).
+6. Start the POS; check `http://127.0.0.1:4317/api/v1/health` says `HEALTHY`
+   and the version; compare the snapshot (only expected differences: new
+   migrations, staff activity).
+
+## 5. Rolling back
+
+1. Close the POS (as above).
+2. Install the previous version's archived installer with `/S`.
+3. **Database:** migrations only move forward. If the newer version added
+   migrations (0.2.0 adds two), the older app may not understand the upgraded
+   database. Restore the `pre-install-backup-…` copy of `bitbladi.db` taken in
+   step 2 of the install (see `docs/OPERATIONS.md` §4, "Restoring a backup").
+   Anything recorded after that backup is lost — so roll back promptly, or
+   prefer a fixed forward release.
+4. Start the POS and verify as in section 4.
+
+## 6. Code signing — not yet in place
+
+The installer is **not code-signed**. Windows SmartScreen may show "Windows
+protected your PC" when it is run by hand (the silent `/S` install used here is
+not affected). Signing needs an **Authenticode code-signing certificate** from a
+certificate authority (an OV or EV certificate; EV removes the SmartScreen
+warning immediately). Once one is available:
+
+- install it in the Windows certificate store of the build PC, and set
+  `bundle.windows.certificateThumbprint` (plus `digestAlgorithm: "sha256"` and a
+  `timestampUrl`) in `tauri.conf.json` — Tauri then signs `app.exe` and the
+  installer during `tauri build`;
+- confirm with `Get-AuthenticodeSignature "<installer>"` (Status `Valid`).
+
+Until then, verify an installer by its SHA-256 against `SHA256SUMS.txt`.
+
+## 7. Source control
+
+The repository is on the build PC (`master`, releases on `release/v…`
+branches, tagged `v…`). **There is no remote configured**, so the only copy of
+the source is this PC's disk (inside OneDrive, which syncs files but is not a
+version history for git). To add an off-site copy, create an empty **private**
+repository (GitHub, GitLab or Azure DevOps), then on the build PC:
+
+```bash
+git remote add origin <the repository URL>
+git push -u origin master
+git push origin --tags
+git push origin release/v0.2.0
+```
+
+Never commit `.env`, databases (`*.db`), `secrets.json`, backups or logs —
+`.gitignore` excludes them.

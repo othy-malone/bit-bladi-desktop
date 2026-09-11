@@ -1,3 +1,4 @@
+import { MAX_ORDER_ITEM_QUANTITY } from "@bit-bladi/types";
 import type { MenuItemDto } from "@bit-bladi/types";
 
 export interface CartLine {
@@ -19,7 +20,8 @@ export type CartAction =
 /**
  * The cart is client-side only until "Send Order" is pressed (§7) — there
  * is no server round-trip per add/remove/qty-change, keeping order entry
- * fast (§44).
+ * fast (§44). A line never goes above MAX_ORDER_ITEM_QUANTITY — the same
+ * limit the order API enforces.
  */
 export function cartReducer(state: CartLine[], action: CartAction): CartLine[] {
   switch (action.type) {
@@ -27,7 +29,9 @@ export function cartReducer(state: CartLine[], action: CartAction): CartLine[] {
       const existing = state.find((line) => line.menuItemId === action.item.id);
       if (existing) {
         return state.map((line) =>
-          line.menuItemId === action.item.id ? { ...line, quantity: line.quantity + 1 } : line
+          line.menuItemId === action.item.id
+            ? { ...line, quantity: Math.min(MAX_ORDER_ITEM_QUANTITY, line.quantity + 1) }
+            : line
         );
       }
       return [
@@ -37,7 +41,9 @@ export function cartReducer(state: CartLine[], action: CartAction): CartLine[] {
     }
     case "increment":
       return state.map((line) =>
-        line.menuItemId === action.menuItemId ? { ...line, quantity: line.quantity + 1 } : line
+        line.menuItemId === action.menuItemId
+          ? { ...line, quantity: Math.min(MAX_ORDER_ITEM_QUANTITY, line.quantity + 1) }
+          : line
       );
     case "decrement":
       return state

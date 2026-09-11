@@ -1,0 +1,138 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { PrismaClient } from "@prisma/client";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+/**
+ * The database's own guards (production hardening M2), on a throwaway
+ * database built from EVERY migration — exactly how an install gets its
+ * schema. If a future migration rebuilds a table and SQLite silently drops
+ * its triggers, the first test here fails.
+ *
+ * Prisma reports a trigger's refusal as a generic P2003 error and drops the
+ * trigger's own message, so these tests check that each bad write is refused
+ * AND that nothing was written — not the wording.
+ */
+
+const require = createRequire(import.meta.url);
+const here = path.dirname(fileURLToPath(import.meta.url));
+
+const EXPECTED_TRIGGERS = [
+  "Order_status_check_insert",
+  "Order_status_check_update",
+  "Bill_status_check_insert",
+  "Bill_status_check_update",
+  "RestaurantTable_status_check_insert",
+  "RestaurantTable_status_check_update",
+  "KitchenOrder_status_check_insert",
+  "KitchenOrder_status_check_update",
+  "User_role_check_insert",
+  "User_role_check_update",
+  "Payment_amount_check_insert",
+  "Payment_amount_check_update",
+  "TableSession_one_open_insert",
+  "TableSession_one_open_update",
+];
+
+let dir: string;
+let db: PrismaClient;
+let ownerId: string;
+let tableId: string;
+let dayId: string;
+
+const refused = (promise: Promise<unknown>) => expect(promise).rejects.toMatchObject({ code: "P2003" });
+
+beforeAll(async () => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), "bitbladi-guards-"));
+  const dbFile = path.join(dir, "guards.db");
+  execFileSync(
+    process.execPath,
+    [require.resolve("prisma/build/index.js"), "migrate", "deploy", "--schema", path.resolve(here, "../../../prisma/schema.prisma")],
+    { env: { ...process.env, DATABASE_URL: `file:${dbFile}` }, stdio: "pipe" }
+  );
+  db = new PrismaClient({ datasources: { db: { url: `file:${dbFile}` } } });
+  ownerId = (await db.user.create({ data: { name: "Owner", email: "owner@guards.test", pinHash: "x", role: "OWNER" } })).id;
+  tableId = (await db.restaurantTable.create({ data: { number: "G1", capacity: 2 } })).id;
+  dayId = (await db.businessDay.create({ data: { openedById: ownerId } })).id;
+}, 120_000);
+
+afterAll(async () => {
+  await db.$disconnect();
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // Windows may hold the file a moment longer — the OS temp folder cleans up.
+  }
+});
+
+describe("database integrity guards", () => {
+  it("are all in place after every migration has run", async () => {
+    const rows = await db.$queryRawUnsafe<{ name: string }[]>("SELECT name FROM sqlite_master WHERE type = 'trigger'");
+    const names = rows.map((r) => r.name);
+    for (const trigger of EXPECTED_TRIGGERS) expect(names).toContain(trigger);
+  });
+
+  it("refuse a role or status that doesn't exist, and write nothing", async () => {
+    await refused(db.user.create({ data: { name: "Chef", email: "chef@guards.test", pinHash: "x", role: "CHEF" } }));
+    expect(await db.user.count({ where: { email: "chef@guards.test" } })).toBe(0);
+
+    await refused(db.restaurantTable.update({ where: { id: tableId }, data: { status: "BROKEN" } }));
+    expect((await db.restaurantTable.findUniqueOrThrow({ where: { id: tableId } })).status).toBe("AVAILABLE");
+
+    const session = await db.tableSession.create({ data: { tableId, openedById: ownerId } });
+    await refused(
+      db.order.create({
+        data: { orderNumber: 1, tableSessionId: session.id, waiterId: ownerId, businessDayId: dayId, status: "BOGUS" },
+      })
+    );
+    expect(await db.order.count({ where: { orderNumber: 1 } })).toBe(0);
+
+    const order = await db.order.create({
+      data: { orderNumber: 2, tableSessionId: session.id, waiterId: ownerId, businessDayId: dayId, status: "SUBMITTED" },
+    });
+    await refused(db.order.update({ where: { id: order.id }, data: { status: "LOST" } }));
+    expect((await db.order.findUniqueOrThrow({ where: { id: order.id } })).status).toBe("SUBMITTED");
+
+    await refused(db.bill.create({ data: { billNumber: 1, tableSessionId: session.id, cashierId: ownerId, status: "UNPAID" } }));
+    expect(await db.bill.count()).toBe(0);
+
+    // Valid values still go straight through.
+    await db.order.update({ where: { id: order.id }, data: { status: "PAID" } });
+    await db.tableSession.update({ where: { id: session.id }, data: { closedAt: new Date() } });
+  });
+
+  it("allow only one open session per table", async () => {
+    const first = await db.tableSession.create({ data: { tableId, openedById: ownerId } });
+    await refused(db.tableSession.create({ data: { tableId, openedById: ownerId } }));
+    expect(await db.tableSession.count({ where: { tableId, closedAt: null } })).toBe(1);
+
+    await db.tableSession.update({ where: { id: first.id }, data: { closedAt: new Date() } });
+    const second = await db.tableSession.create({ data: { tableId, openedById: ownerId } });
+    // Reopening the old one while the new one is open is refused too.
+    await refused(db.tableSession.update({ where: { id: first.id }, data: { closedAt: null } }));
+    expect(await db.tableSession.count({ where: { tableId, closedAt: null } })).toBe(1);
+    await db.tableSession.update({ where: { id: second.id }, data: { closedAt: new Date() } });
+  });
+
+  it("refuse impossible payment amounts", async () => {
+    // The migrations already seed CASH/MPESA/CARD.
+    const method = await db.paymentMethod.upsert({ where: { code: "CASH" }, update: {}, create: { code: "CASH", label: "Cash" } });
+    const session = await db.tableSession.create({ data: { tableId, openedById: ownerId } });
+    const bill = await db.bill.create({ data: { billNumber: 2, tableSessionId: session.id, cashierId: ownerId } });
+    const base = { billId: bill.id, methodId: method.id, cashierId: ownerId };
+
+    await refused(db.payment.create({ data: { ...base, amount: 0 } }));
+    await refused(db.payment.create({ data: { ...base, amount: 100, change: 150 } }));
+    await refused(db.payment.create({ data: { ...base, amount: 100, change: -1 } }));
+    expect(await db.payment.count({ where: { billId: bill.id } })).toBe(0);
+
+    const ok = await db.payment.create({ data: { ...base, amount: 1000, change: 200 } });
+    expect(Number(ok.change)).toBe(200);
+    await refused(db.payment.update({ where: { id: ok.id }, data: { change: 5000 } }));
+    expect(Number((await db.payment.findUniqueOrThrow({ where: { id: ok.id } })).change)).toBe(200);
+  });
+});

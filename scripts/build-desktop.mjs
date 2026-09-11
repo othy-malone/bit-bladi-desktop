@@ -64,15 +64,66 @@ async function retryOnTransientLock(fn, { attempts = 5, delayMs = 400 } = {}) {
   }
 }
 
-console.log("[1/4] Building server + shared packages...");
+/** Where cargo puts this app's build (the .cargo/config.toml target-dir, unless CARGO_TARGET_DIR overrides it). */
+function cargoTargetDir() {
+  if (process.env.CARGO_TARGET_DIR) return process.env.CARGO_TARGET_DIR;
+  const config = rel("apps/pos/src-tauri/.cargo/config.toml");
+  if (fs.existsSync(config)) {
+    const match = /target-dir\s*=\s*"([^"]+)"/.exec(fs.readFileSync(config, "utf-8"));
+    if (match) return path.resolve(rel("apps/pos/src-tauri"), match[1]);
+  }
+  return rel("apps/pos/src-tauri/target");
+}
+
+/**
+ * Every compiled server file in the bundle must come from a source file that
+ * still exists — otherwise a deleted module (e.g. an old receipt layout)
+ * would quietly keep shipping inside the installer (production hardening L5).
+ */
+function assertNoStaleServerFiles() {
+  const distDir = path.join(resourcesDir, "apps", "server", "dist");
+  const stale = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name !== "assets") walk(full);
+      } else if (entry.name.endsWith(".js")) {
+        const relative = path.relative(distDir, full).replace(/\.js$/, ".ts");
+        if (!fs.existsSync(rel("apps/server/src", relative))) stale.push(relative);
+      }
+    }
+  };
+  walk(distDir);
+  if (stale.length) {
+    throw new Error(`Stale compiled files with no source would ship in the installer: ${stale.join(", ")}`);
+  }
+}
+
+console.log("[1/4] Cleaning old build output, then building server + shared packages...");
+// `tsc --build` never deletes the compiled output of a source file that was
+// removed, and skips emitting entirely when its .tsbuildinfo says nothing
+// changed — so start every release build from nothing (production hardening L5).
+for (const workspace of ["apps/server", "packages/types", "packages/validation"]) {
+  await retryOnTransientLock(() => fs.rmSync(rel(workspace, "dist"), { recursive: true, force: true }));
+  for (const file of fs.readdirSync(rel(workspace)).filter((f) => f.endsWith(".tsbuildinfo"))) {
+    fs.rmSync(rel(workspace, file), { force: true });
+  }
+}
 execSync("npm run build -w packages/types -w packages/validation -w apps/server", {
   cwd: root,
   stdio: "inherit",
 });
 
-console.log("[2/4] Resetting resources/server bundle...");
+console.log("[2/4] Resetting resources/server bundle (and the copy inside the cargo target)...");
 await retryOnTransientLock(() => fs.rmSync(resourcesDir, { recursive: true, force: true }));
 fs.mkdirSync(resourcesDir, { recursive: true });
+// Tauri copies resources into the target folder without removing files that
+// no longer exist in the source, so clear that copy too.
+for (const profile of ["release", "debug"]) {
+  const copied = path.join(cargoTargetDir(), profile, "resources", "server");
+  await retryOnTransientLock(() => fs.rmSync(copied, { recursive: true, force: true }));
+}
 
 console.log("[3/4] Tracing runtime files (server entry + Prisma CLI)...");
 const entries = [rel("apps/server/dist/standalone.js"), rel("node_modules/prisma/build/index.js")];
@@ -104,6 +155,8 @@ if (fs.existsSync(assetsSrc)) {
     fs.cpSync(assetsSrc, path.join(resourcesDir, "apps/server/dist/assets"), { recursive: true })
   );
 }
+
+assertNoStaleServerFiles();
 
 // packages/types and packages/validation are npm-workspace symlinks in
 // node_modules/@bit-bladi/* — @vercel/nft dereferences symlinks, so it

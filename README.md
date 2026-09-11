@@ -94,16 +94,18 @@ self-contained Windows installer instead of a plain browser app):
   ready" step; no KITCHEN role, login, or screen has ever existed in this
   codebase — the kitchen only ever receives a printed KOT — so the test was
   actually broken until this pass rewrote it to match reality.)
-- **Backup**: `npm run db:backup` copies the SQLite file with a timestamp
-  and prunes anything older than the last 30 (see the script's own comment
-  for why this is a plain-copy backup and when it's safe to run it).
+- **Backup**: automatic, daily, integrity-checked backups made by the
+  server itself, with an optional copy to a folder off the PC (Settings →
+  Backups) — see `docs/OPERATIONS.md` §3. (The old `npm run db:backup`
+  plain-copy script was removed on 2026-09-11.)
 
 ## Post-launch changes (2026-09-03)
 
 Based on real usage feedback after Phase 7:
 
-- **PIN login replaces email+password.** Staff sign in with a 4-digit PIN
-  (see "Development logins" below) — `User.passwordHash` became
+- **PIN login replaces email+password.** Staff sign in with a PIN — 4 to 6
+  digits since 2026-09-11, 6 for owners and managers, easy PINs refused
+  (see "Development logins" below and `docs/OPERATIONS.md` §7) — `User.passwordHash` became
   `User.pinHash`. Since bcrypt hashes can't be looked up by an indexed
   query, login compares the entered PIN against every active user
   (`apps/server/src/services/pinAuth.ts`); PIN uniqueness is enforced the
@@ -152,15 +154,11 @@ consumes them and nothing needs to.
 - **No Docker / local Postgres** — local dev runs on SQLite instead (see
   "Switching to Postgres" below). Install Docker (or a native Postgres)
   when it's time to move toward production.
-- **Two redundant backup mechanisms** (found in the 2026-09-07 full-system
-  audit, §26): `scripts/backup-db.mjs` is an older plain-file-copy of
-  `prisma/dev.db`, hardcoded to that path and only safe for LAN/dev use.
-  `backupService.ts`'s `VACUUM INTO`-based backup is newer, safe to run
-  against a live server (LAN or the Tauri desktop build) without risking a
-  torn read of the SQLite file, and is what the desktop app actually uses.
-  Both currently coexist undocumented as separate paths; prefer the
-  `VACUUM INTO` one, and treat `scripts/backup-db.mjs` as legacy pending a
-  decision to remove it.
+- ~~Two redundant backup mechanisms~~ — resolved 2026-09-11 (production
+  hardening L4): the legacy `scripts/backup-db.mjs` plain-copy script was
+  removed. `apps/server/src/services/backupService.ts` (`VACUUM INTO`,
+  integrity-checked, scheduled daily, optional off-PC copy, every run on
+  record) is the one backup implementation.
 - ~~`apps/web` (the public website) does not exist~~ — not a gap, see
   "Public website — not required" above. Listed here only because an
   earlier audit pass first flagged it as a gap before the scope decision
@@ -186,11 +184,13 @@ yourself. Concretely:
   install. Two people installing on two different computers never
   collide, and neither needs internet access.
 - The very first launch (empty database) seeds the menu/tables/payment
-  methods with starter data and creates one **Owner** account with a
-  randomly generated PIN, written to `FIRST-RUN-OWNER-PIN.txt` next to the
-  database — there is no hardcoded/demo credential in the installer (see
-  `apps/server/src/bootstrap/firstRunSeed.ts`). Log in with that PIN, then
-  create real staff accounts from Users.
+  methods with starter data and shows a **Set up this POS** screen, where
+  the Owner creates their own account and chooses a 6-digit PIN — nothing
+  is generated, logged or written to a file, and there is no hardcoded/demo
+  credential in the installer (`apps/server/src/bootstrap/firstRunSeed.ts`,
+  `firstOwner.ts`). Installs from before 2026-09-11 wrote a plain-text
+  `FIRST-RUN-OWNER-PIN.txt`; it is retired automatically at startup
+  (`legacyPinFile.ts`).
 - The embedded server binds `127.0.0.1` only (`HOST` in
   `apps/server/src/standalone.ts`) — it is not reachable from any other
   computer on the network, by design, unlike the LAN deployment below.
@@ -254,22 +254,25 @@ npm run dev:pos
 
 ### Development logins
 
-Staff sign in with a 4-digit PIN, not a password — tap the PIN pad on the
-login screen. Seeded by `npm run db:seed` (see `prisma/seed.ts`) —
-**development only, never reuse these PINs anywhere near production**:
+Staff sign in with a PIN, not a password — tap it on the PIN pad (or
+type it) and press **Sign in**. Seeded by `npm run db:seed` (see
+`prisma/seed.ts`) — **development only, never reuse these PINs anywhere
+near production**:
 
-| Role    | Name          | PIN  |
-|---------|---------------|------|
-| Owner   | Owner Akol    | 1111 |
-| Manager | Manager Deng  | 2222 |
-| Cashier | Cashier Nyibol| 3333 |
-| Waiter  | Waiter Mary   | 4444 |
+| Role    | Name          | PIN    |
+|---------|---------------|--------|
+| Owner   | Owner Akol    | 418263 |
+| Manager | Manager Deng  | 527194 |
+| Cashier | Cashier Nyibol| 3790   |
+| Waiter  | Waiter Mary   | 4862   |
 
-PINs are bcrypt-hashed and looked up by comparing against every active
-user (see `apps/server/src/services/pinAuth.ts`) since a hash can't be
-indexed — fine at restaurant staff scale, and how most PIN-based POS
-systems work. A manager can reset a staff member's PIN from Users, and
-must tell them the new one — there's no "forgot PIN" flow.
+PINs are 4–6 digits (6 for owners/managers) and must pass the PIN policy
+in `packages/validation/src/pin.ts` — a weak PIN still signs in, but that
+session can only choose a new PIN. PINs are bcrypt-hashed and looked up by
+comparing against every active user (`apps/server/src/services/pinAuth.ts`)
+since a hash can't be indexed — fine at restaurant staff scale. A PIN a
+manager sets (new account or reset) is a starting PIN: that person must
+choose their own at their next sign-in.
 
 ## Commands
 
@@ -283,8 +286,10 @@ npm run typecheck    # typecheck all workspaces
 npm run db:migrate   # apply Prisma migrations (dev)
 npm run db:seed      # seed development data
 npm run db:studio    # open Prisma Studio to browse the local database
-npm run db:backup    # copy the SQLite file into backups/ with a timestamp
 ```
+
+Operations (backups, restore, moving to a new PC, logs): `docs/OPERATIONS.md`.
+Releases (versioning, building, rollback, signing): `docs/RELEASE.md`.
 
 ## End-to-end tests
 
@@ -403,12 +408,10 @@ degraded one.
    embeds its own server instead of talking to one over the network — use
    LAN mode when you actually want multiple terminals sharing one server,
    use the Tauri installer for a single self-contained computer.)
-5. Schedule `npm run db:backup` (cron / Windows Task Scheduler) for
-   after business-day close — see the script's own comment on why it
-   shouldn't run mid-shift. Note there are currently two separate,
-   redundant backup mechanisms in this repo (`scripts/backup-db.mjs`, a
-   plain file copy, vs. `backupService.ts`'s `VACUUM INTO` used by both LAN
-   and the Tauri desktop build) — see "Known environment gaps" below.
+5. Backups need no scheduling: the server makes a verified backup daily by
+   itself (and at every business-day close) — set an off-machine folder in
+   Settings → Backups. On Postgres, use `pg_dump` instead (the built-in
+   backups are SQLite-only). See `docs/OPERATIONS.md`.
 6. There is no public website to deploy (see "Public website — not
    required" above) — the LAN server above is the whole deployment.
 

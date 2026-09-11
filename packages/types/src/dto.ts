@@ -1,15 +1,18 @@
 import type {
   AnalyticsPeriod,
+  AnyInventoryTxType,
+  DiscrepancyAccountability,
+  DiscrepancyStatus,
   BillStatus,
   CancellationStatus,
   DiscountType,
   ExpensePaymentMethod,
-  InventoryTxType,
   KitchenStatus,
   OrderStatus,
   PaymentMethodCode,
   PrinterConnectionType,
   PrinterType,
+  RefundStatus,
   Role,
   ShiftStatus,
   TableStatus,
@@ -22,6 +25,12 @@ export interface PublicUser {
   email: string;
   role: Role;
   isActive: boolean;
+  /**
+   * This person must choose a new PIN before doing anything else — their PIN
+   * is too easy to guess, or someone else set it or has seen it. The server
+   * refuses every other action until they do (middleware/auth.ts).
+   */
+  mustChangePin: boolean;
 }
 
 /** Staff sign in with a PIN, not an email/password — see authService.loginWithPin. */
@@ -32,6 +41,11 @@ export interface LoginRequestBody {
 export interface LoginResponseBody {
   user: PublicUser;
   accessToken: string;
+}
+
+/** A brand-new install has no accounts yet — the first screen then creates the Owner. */
+export interface SetupStatusDto {
+  needsSetup: boolean;
 }
 
 export interface ApiErrorBody {
@@ -49,7 +63,26 @@ export interface MenuItemDto {
   description: string | null;
   price: string; // Decimal serialized as string — format with formatMoney()
   imageUrl: string | null;
+  /** The manager's own on/off switch (Disable/Enable in Menu Management). */
   isAvailable: boolean;
+  /**
+   * Automatic, from stock: true when this dish is stock-tracked (it has a
+   * recipe on an active stock item) and there isn't enough on hand for even
+   * one more sale. The dish stays on the menu; it just can't be sold until
+   * stock is recorded again. Always false for dishes that don't track stock.
+   */
+  isOutOfStock: boolean;
+}
+
+/**
+ * How many of each stock-tracked dish can be sold right now. Dishes that
+ * don't track stock are simply absent (they are never out of stock).
+ * Authenticated — the exact count isn't published on the public menu.
+ */
+export interface MenuAvailabilityRow {
+  menuItemId: string;
+  availableQuantity: number;
+  isOutOfStock: boolean;
 }
 
 export interface CategoryDto {
@@ -59,7 +92,44 @@ export interface CategoryDto {
   items: MenuItemDto[];
 }
 
+/** One line of a dish's recipe, as shown to a manager. */
+export interface MenuItemIngredientDto {
+  inventoryItemId: string;
+  inventoryItemName: string;
+  unit: string;
+  /** How much of that stock item one sale of the dish consumes. */
+  quantityPerSale: string;
+}
+
+/**
+ * The manager-only view of a dish. Carries the recipe, which is
+ * deliberately absent from MenuItemDto above: GET /menu is public (no auth
+ * middleware — see menu.routes.ts), so putting these fields on the shared
+ * DTO would publish the restaurant's stock structure to anyone.
+ */
+export interface ManagedMenuItemDto extends MenuItemDto {
+  ingredients: MenuItemIngredientDto[];
+  /** How many can be sold from current stock; null when the dish doesn't track stock. */
+  availableQuantity: number | null;
+}
+
+export interface ManagedCategoryDto {
+  id: string;
+  name: string;
+  sortOrder: number;
+  items: ManagedMenuItemDto[];
+}
+
 // ── Tables & Orders ──────────────────────────────────────────────────
+
+/** This build's version — shown by /health and in the release notes (docs/RELEASE.md). */
+export const APP_VERSION = "0.2.0";
+
+/**
+ * The most of one dish a single order line can ask for (production hardening
+ * M1) — enforced by the order API's validation, and by the cart before Send.
+ */
+export const MAX_ORDER_ITEM_QUANTITY = 99;
 
 export interface OrderItemDto {
   id: string;
@@ -166,13 +236,47 @@ export interface PaymentDto {
   methodCode: PaymentMethodCode;
   channel: string | null;
   reference: string | null;
+  /**
+   * What the business actually RECEIVED: amount handed over − change given
+   * back. This is the figure every total uses. A KES 800 bill paid with a
+   * KES 1,000 note is amount "800", amountTendered "1000", change "200".
+   */
   amount: string;
+  /** What the customer handed over. */
+  amountTendered: string;
+  /** What was handed back (cash only — always 0 for M-Pesa/card). */
+  change: string;
+  /** Who RECORDED the payment. */
+  cashierId: string;
   cashierName: string;
+  /** Who CONFIRMED the money actually arrived — null until someone does. */
+  confirmedByName: string | null;
+  confirmedAt: string | null;
   createdAt: string;
   receipt: ReceiptDto | null;
   voidedAt: string | null;
   voidedByName: string | null;
   voidReason: string | null;
+}
+
+/**
+ * A non-voided payment nobody has confirmed yet. For M-Pesa and card that
+ * means the money has NOT been checked against the M-Pesa statement / card
+ * terminal — the reference was only typed in by the person who recorded it.
+ */
+export interface UnconfirmedPaymentDto {
+  paymentId: string;
+  billId: string;
+  billNumber: number;
+  tableNumber: string;
+  methodCode: PaymentMethodCode;
+  channel: string | null;
+  reference: string | null;
+  /** Received (tendered − change). */
+  amount: string;
+  cashierId: string;
+  cashierName: string;
+  createdAt: string;
 }
 
 export interface VoidPaymentResponseBody {
@@ -186,6 +290,8 @@ export interface BillDto {
   billNumber: number;
   tableSessionId: string;
   tableNumber: string;
+  /** The original waiter — the one who sent the table's first order. Never changes. */
+  waiterId: string | null;
   waiterName: string | null;
   status: BillStatus;
   total: string;
@@ -196,6 +302,100 @@ export interface BillDto {
   billPrintedAt: string | null;
   orders: OrderDto[];
   payments: PaymentDto[];
+  /** Refund requests against this bill's payments, in every status. */
+  refunds: RefundRequestDto[];
+}
+
+// ── Refunds (request → manager decision → completion) ───────────────
+
+export interface RefundRequestDto {
+  id: string;
+  paymentId: string;
+  billId: string;
+  billNumber: number;
+  tableNumber: string;
+  waiterName: string | null;
+  /** Who recorded the original payment being refunded. */
+  paymentCashierName: string;
+  methodCode: PaymentMethodCode;
+  channel: string | null;
+  /** What the refunded payment actually brought in (tendered − change) — the most that can ever be refunded on it. */
+  paymentAmount: string;
+  amount: string;
+  reason: string;
+  status: RefundStatus;
+  requestedByName: string;
+  createdAt: string;
+  decidedByName: string | null;
+  decidedAt: string | null;
+  decisionReason: string | null;
+  completedByName: string | null;
+  completedAt: string | null;
+}
+
+/**
+ * A bill the waiter has printed that hasn't been fully paid. Printing a bill
+ * never means it was paid. `billNumber` is null until a cashier opens the
+ * bill — the waiter's print happens before any Bill row exists.
+ */
+export interface PendingPrintedBillRow {
+  tableId: string;
+  tableNumber: string;
+  tableSessionId: string;
+  billId: string | null;
+  billNumber: number | null;
+  orderNumbers: number[];
+  waiterName: string | null;
+  amount: string;
+  amountPaid: string;
+  balance: string;
+  printedAt: string;
+  printedByName: string | null;
+  paymentStatus: "UNPAID" | "PARTIALLY_PAID";
+}
+
+/** One payment line on the bill ledger. */
+export interface BillLedgerPaymentRow {
+  paymentId: string;
+  methodCode: PaymentMethodCode;
+  channel: string | null;
+  reference: string | null;
+  /** Received (tendered − change). */
+  amount: string;
+  amountTendered: string;
+  change: string;
+  recordedByName: string;
+  confirmedByName: string | null;
+  confirmedAt: string | null;
+  createdAt: string;
+  voided: boolean;
+}
+
+/**
+ * Permanent ownership of one bill: who served it, what was owed, what came
+ * in, who recorded and confirmed each payment. Everything here is read from
+ * the existing Bill/Order/Payment rows — nothing is copied or recomputed
+ * into a second store.
+ */
+export interface BillLedgerRow {
+  billId: string;
+  billNumber: number;
+  tableNumber: string;
+  orderNumbers: number[];
+  waiterName: string | null;
+  /** The cashier who opened the bill at the till. */
+  openedByName: string;
+  status: BillStatus;
+  amountDue: string;
+  amountReceived: string;
+  /** received − due. Negative means still short. */
+  difference: string;
+  refundedTotal: string;
+  printedAt: string | null;
+  printedByName: string | null;
+  payments: BillLedgerPaymentRow[];
+  openDiscrepancies: number;
+  createdAt: string;
 }
 
 export interface CreateBillResponseBody {
@@ -306,6 +506,18 @@ export interface BusinessDayDto {
   cashDifference: string | null;
 }
 
+/** What every screen shows about the business day (any signed-in role). */
+export interface BusinessDayStatusDto {
+  isOpen: boolean;
+  openedAt: string | null;
+  openedByName: string | null;
+  hoursOpen: number | null;
+  /** Settings → businessDayWarnHours. */
+  warnAfterHours: number;
+  /** Open longer than warnAfterHours — a manager should close the day. */
+  isOverdue: boolean;
+}
+
 // ── Reports ──────────────────────────────────────────────────────────
 
 export interface DailySummaryDto {
@@ -390,13 +602,24 @@ export interface CashWithdrawalDto {
 
 // ── Inventory (Owner/Manager stock tracking) ────────────────────────
 
+export interface InventoryCategoryDto {
+  id: string;
+  name: string;
+  sortOrder: number;
+  isDefault: boolean;
+}
+
 export interface InventoryItemDto {
   id: string;
   name: string;
   unit: string;
+  categoryId: string | null;
+  categoryName: string | null;
   quantityOnHand: string;
   lowStockThreshold: string;
   isLowStock: boolean;
+  /** Nothing left on hand (≤ 0) — every dish drawing on it is OUT OF STOCK until restocked. */
+  isOutOfStock: boolean;
   isActive: boolean;
   createdAt: string;
   updatedAt: string;
@@ -406,10 +629,12 @@ export interface InventoryTransactionDto {
   id: string;
   inventoryItemId: string;
   inventoryItemName: string;
-  type: InventoryTxType;
+  type: AnyInventoryTxType;
   quantity: string;
   note: string | null;
   recordedByName: string;
+  /** Set only on SALE / SALE_REVERSED rows — which order caused the movement. */
+  orderNumber: number | null;
   createdAt: string;
 }
 
@@ -534,12 +759,49 @@ export interface PrinterDto {
 
 // ── Public restaurant settings (§8, §24) ────────────────────────────
 
+/** What the receipt/bill "Price" column shows: the line total (qty × price) or the unit price. */
+export type ReceiptPriceMode = "LINE_TOTAL" | "UNIT_PRICE";
+
 export interface RestaurantSettingsDto {
   name: string;
   phone: string;
   address: string;
   hours: Record<string, string>;
   socials: Record<string, string>;
+  /** Print the logo on the KOT too (receipts and bills always have it). */
+  kotShowLogo: boolean;
+  receiptPriceMode: ReceiptPriceMode;
+  /** Shared terminal: sign out after this many minutes without activity. */
+  idleLogoutMinutes: number;
+  /** Warn every screen when the open business day is older than this. */
+  businessDayWarnHours: number;
+}
+
+// ── Printed documents (receipt / bill / KOT) ─────────────────────────
+
+export type PrintDocumentKind = "RECEIPT" | "BILL" | "KOT";
+
+/**
+ * One row of a thermal document. The same rows drive the real printer
+ * (ESC/POS, 48 columns), the receipt PDF and the on-screen preview — so the
+ * preview is exactly what prints.
+ */
+export type PrintDocumentRow =
+  | { kind: "logo" }
+  | { kind: "center"; text: string; bold?: boolean; large?: boolean }
+  | { kind: "pair"; label: string; value: string; bold?: boolean; large?: boolean }
+  /** Item / Qty / (Price or Notes) — a table row, or its header. */
+  | { kind: "columns"; item: string; qty: string; last: string; header?: boolean; bold?: boolean }
+  /** An indented line under the item above it (a KOT item's note). */
+  | { kind: "note"; text: string }
+  | { kind: "divider" }
+  | { kind: "blank" };
+
+export interface PrintDocumentDto {
+  kind: PrintDocumentKind;
+  /** "R5057", "B58", "K1092" — null for a bill not printed yet (its number is reserved at first print). */
+  number: string | null;
+  rows: PrintDocumentRow[];
 }
 
 // ── Database backups ─────────────────────────────────────────────────
@@ -549,6 +811,41 @@ export interface BackupInfoDto {
   /** ISO timestamp */
   createdAt: string;
   sizeBytes: number;
+}
+
+export type BackupTrigger = "SCHEDULED" | "MANUAL" | "DAY_CLOSE";
+
+/** One backup attempt, successful or not (backupService.ts). */
+export interface BackupRunDto {
+  id: string;
+  trigger: BackupTrigger;
+  status: "SUCCESS" | "FAILED";
+  startedAt: string;
+  finishedAt: string | null;
+  fileName: string | null;
+  sizeBytes: number | null;
+  /** SQLite's own integrity check passed on the finished file. */
+  verified: boolean;
+  error: string | null;
+  copyStatus: "NOT_CONFIGURED" | "COPIED" | "FAILED";
+  copyPath: string | null;
+  copyError: string | null;
+}
+
+export interface BackupStatusDto {
+  lastSuccess: BackupRunDto | null;
+  lastFailure: BackupRunDto | null;
+  recentRuns: BackupRunDto[];
+  /** No successful backup for longer than a day and a bit — something is wrong. */
+  isOverdue: boolean;
+  /** Automatic backups run once this many hours have passed since the last good one. */
+  scheduleHours: number;
+  /** How many backups are kept in each place before the oldest is removed. */
+  retentionCount: number;
+  /** On this PC, next to the live database. */
+  localDir: string;
+  /** Settings → where each backup is also copied; "" when not configured. */
+  copyDir: string;
 }
 
 // ── Cashier Shifts ───────────────────────────────────────────────────
@@ -581,9 +878,57 @@ export interface PendingBillRow {
   waiterName: string | null;
   total: string;
   amountPaid: string;
+  /** total − amountPaid. */
+  balance: string;
+  /** Everyone who recorded a (non-voided) payment on this bill. */
+  recordedByNames: string[];
   billPrintedAt: string | null;
   paymentStatus: "NOT_CONFIRMED" | "PARTIALLY_PAID";
   createdAt: string;
+}
+
+/**
+ * One payment behind a reconciliation rail's expected total. "Expected" is
+ * what the POS recorded; the rail's actual is entered once for the whole
+ * rail (the statement total), so a line is individually settled only when
+ * someone other than its recorder has confirmed it.
+ */
+export interface ReconciliationTransactionRow {
+  paymentId: string;
+  billId: string;
+  billNumber: number;
+  tableNumber: string;
+  waiterName: string | null;
+  /** Who recorded it. */
+  cashierId: string;
+  cashierName: string;
+  confirmedByName: string | null;
+  confirmedAt: string | null;
+  methodCode: PaymentMethodCode;
+  channel: string | null;
+  reference: string | null;
+  /** The POS amount for this payment. */
+  expected: string;
+  /** Completed refunds paid back out of this payment. */
+  refunded: string;
+  createdAt: string;
+}
+
+/** Expected vs actual for one payment rail at shift close. */
+export interface MethodReconciliationRow {
+  /** CASH | MPESA_PAYBILL | MPESA_SEND_MONEY | MPESA_POCHI | CARD */
+  key: string;
+  label: string;
+  expected: string;
+  /** Null until someone counts/enters it. */
+  actual: string | null;
+  /** actual - expected; null while uncounted. Negative is a shortage. */
+  difference: string | null;
+  isBalanced: boolean;
+  /** Completed refunds paid out of this rail during the shift (already netted out of `expected`). */
+  refunds: string;
+  /** Every payment making up `expected` — shown line by line when the rail doesn't balance. */
+  transactions: ReconciliationTransactionRow[];
 }
 
 export interface ShiftBalanceDto {
@@ -591,10 +936,66 @@ export interface ShiftBalanceDto {
   cashCounted: string | null;
   cashDifference: string | null;
   isCashBalanced: boolean;
+  /** Every rail — cash, the three M-Pesa channels, card — side by side. */
+  reconciliation: MethodReconciliationRow[];
+  /** Every OPEN bill this cashier opened — outstandingBills + missingBills. */
   pendingBills: PendingBillRow[];
+  /** Part-paid: some money was recorded, but less than the bill. */
+  outstandingBills: PendingBillRow[];
+  /** Nothing recorded at all against a bill the customer was given. */
+  missingBills: PendingBillRow[];
   invalidPaymentsCount: number;
+  /** Completed refunds this cashier paid out during the shift. */
+  refundsTotal: string;
+  /** Unresolved discrepancies attached to this shift — blocks a clean close. */
+  openDiscrepancies: PaymentDiscrepancyDto[];
+  /** The subset of openDiscrepancies nobody can be held to yet (UNASSIGNED). */
+  managerReviewRequired: PaymentDiscrepancyDto[];
   canCloseOrPrint: boolean;
   blockReasons: string[];
+}
+
+export interface PaymentDiscrepancyDto {
+  id: string;
+  billId: string | null;
+  billNumber: number | null;
+  tableNumber: string | null;
+  waiterId: string | null;
+  waiterName: string | null;
+  cashierId: string | null;
+  cashierName: string | null;
+  shiftId: string | null;
+  methodCode: string;
+  channel: string | null;
+  expectedAmount: string;
+  actualAmount: string;
+  /** actual - expected. Negative is a shortage. */
+  difference: string;
+  accountability: DiscrepancyAccountability;
+  reason: string;
+  status: DiscrepancyStatus;
+  createdByName: string;
+  createdAt: string;
+  resolvedByName: string | null;
+  resolvedAt: string | null;
+  resolutionReason: string | null;
+  resolvedAccountability: DiscrepancyAccountability | null;
+  /** Who (re)assigned it while it was open, and why — null if never reassigned. */
+  assignedByName: string | null;
+  assignedAt: string | null;
+  assignmentReason: string | null;
+  /**
+   * Ready-made headline, e.g. "MISSING KES 500 — WAITER",
+   * "CASHIER SHORTAGE — KES 500" or "DISCREPANCY — MANAGER REVIEW REQUIRED".
+   */
+  headline: string;
+  /** Plain-language "why this person" — or why nobody can be named yet. */
+  accountabilityExplanation: string;
+  /** Current status of the bill this is about (it may have been paid since). */
+  billStatus: BillStatus | null;
+  shiftNumber: number | null;
+  /** The payments behind the gap: the bill's payments, or the shift rail's. */
+  affectedTransactions: ReconciliationTransactionRow[];
 }
 
 export interface ShiftReportDto {
@@ -610,4 +1011,9 @@ export interface ShiftReportDto {
   cancelledOrders: number;
   discountsTotal: string;
   pendingBillsCount: number;
+  /** Expected / actual / difference per rail, as counted when the shift closed. */
+  reconciliation: MethodReconciliationRow[];
+  refundsTotal: string;
+  /** Discrepancies on this shift still waiting for a manager's decision. */
+  openDiscrepanciesCount: number;
 }

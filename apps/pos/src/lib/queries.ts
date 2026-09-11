@@ -1,20 +1,28 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
   BillDto,
+  BusinessDayStatusDto,
   CategoryDto,
   CreateBillResponseBody,
   CreateOrderResponseBody,
   DailySummaryDto,
   FindOrderByNumberResponseBody,
   KitchenOrderDto,
+  MenuAvailabilityRow,
+  PaymentDiscrepancyDto,
+  PaymentDto,
   PendingBillRow,
+  PendingPrintedBillRow,
   PrintBillResponseBody,
+  PrintDocumentDto,
   ReceiptDto,
   RecordPaymentResponseBody,
+  RefundRequestDto,
   ShiftBalanceDto,
   ShiftDto,
   ShiftReportDto,
   TableDto,
+  UnconfirmedPaymentDto,
   VoidPaymentResponseBody,
 } from "@bit-bladi/types";
 import type {
@@ -22,6 +30,7 @@ import type {
   CreateOrderInput,
   OpenShiftInput,
   RecordPaymentInput,
+  RequestRefundInput,
   VoidPaymentInput,
 } from "@bit-bladi/validation";
 import { useAuthedRequest } from "./useAuthedRequest";
@@ -46,7 +55,37 @@ export function useTableQuery(tableId: string) {
 
 export function useMenuQuery() {
   const request = useAuthedRequest();
-  return useQuery({ queryKey: ["menu"], queryFn: () => request<CategoryDto[]>("/menu") });
+  return useQuery({ queryKey: ["menu"], queryFn: () => request<CategoryDto[]>("/menu"), refetchInterval: 20_000 });
+}
+
+/**
+ * One printed document (RECEIPT / BILL / KOT) as the printer lays it out —
+ * read-only, never assigns or changes anything on the server.
+ */
+export function usePrintDocumentQuery(path: string | null) {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["documents", path],
+    queryFn: () => request<PrintDocumentDto>(path!),
+    enabled: Boolean(path),
+    staleTime: 0,
+  });
+}
+
+/**
+ * How many of each stock-tracked dish can still be sold. The waiter screen
+ * uses it to show OUT OF STOCK and to cap the cart; the socket's
+ * stock.changed event refreshes it instantly, this poll is the fallback
+ * (§11). The server re-checks every order regardless.
+ */
+export function useMenuAvailabilityQuery(enabled = true) {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["menu", "availability"],
+    queryFn: () => request<MenuAvailabilityRow[]>("/menu/availability"),
+    enabled,
+    refetchInterval: 10_000,
+  });
 }
 
 export function useCreateOrderMutation() {
@@ -91,6 +130,9 @@ export function usePrintBillMutation() {
       }),
     onSuccess: (data) => {
       queryClient.setQueryData(["tables", data.table.id], data.table);
+      // The first print gives the bill its permanent B-number — an open
+      // preview picks it up.
+      queryClient.invalidateQueries({ queryKey: ["documents"] });
     },
   });
 }
@@ -189,15 +231,125 @@ export function useOpenShiftMutation() {
  * Report", but the backend re-checks everything itself on close/report
  * (§ security rule: never enforce this in the UI alone).
  */
-export function useShiftBalanceQuery(shiftId: string | null, cashCounted?: number) {
+/** The five counted figures entered at close — cash plus every non-cash rail. */
+export type ShiftCounts = Partial<
+  Record<"cashCounted" | "mpesaPaybillCounted" | "mpesaSendMoneyCounted" | "mpesaPochiCounted" | "cardCounted", number>
+>;
+
+export function useShiftBalanceQuery(shiftId: string | null, counts: ShiftCounts = {}) {
+  const request = useAuthedRequest();
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(counts)) {
+    if (value !== undefined && Number.isFinite(value)) params.set(key, String(value));
+  }
+  const qs = params.toString();
+  return useQuery({
+    queryKey: ["shifts", shiftId, "balance", qs],
+    queryFn: () => request<ShiftBalanceDto>(`/shifts/${shiftId}/balance${qs ? `?${qs}` : ""}`),
+    enabled: Boolean(shiftId),
+    refetchInterval: 20_000,
+  });
+}
+
+// ── Accountability (pending printed bills, confirmations, refunds) ───
+
+/** Every printed-but-unpaid bill in the restaurant — printing a bill never means it was paid. */
+export function usePendingPrintedBillsQuery(enabled = true) {
   const request = useAuthedRequest();
   return useQuery({
-    queryKey: ["shifts", shiftId, "balance", cashCounted ?? null],
-    queryFn: () =>
-      request<ShiftBalanceDto>(
-        `/shifts/${shiftId}/balance${cashCounted !== undefined ? `?cashCounted=${cashCounted}` : ""}`
-      ),
-    enabled: Boolean(shiftId),
+    queryKey: ["bills", "pending-printed"],
+    queryFn: () => request<PendingPrintedBillRow[]>("/bills/pending-printed"),
+    enabled,
+    refetchInterval: 15_000,
+  });
+}
+
+/** A waiter's own printed-but-unpaid bills. */
+export function useMyPendingPrintedBillsQuery(enabled = true) {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["bills", "pending-printed", "mine"],
+    queryFn: () => request<PendingPrintedBillRow[]>("/bills/pending-printed/mine"),
+    enabled,
+    refetchInterval: 30_000,
+  });
+}
+
+/** Discrepancies recorded against the signed-in person (as waiter or cashier) — read-only. */
+export function useMyDiscrepanciesQuery() {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["discrepancies", "mine"],
+    queryFn: () => request<PaymentDiscrepancyDto[]>("/discrepancies/mine"),
+    refetchInterval: 30_000,
+  });
+}
+
+/** Confirms a payment's money really arrived — never by the person who recorded it (server-enforced). */
+export function useConfirmPaymentMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (paymentId: string) => request<PaymentDto>(`/payments/${paymentId}/confirm`, { method: "POST" }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["bills"] });
+      queryClient.invalidateQueries({ queryKey: ["shifts"] });
+      queryClient.invalidateQueries({ queryKey: ["discrepancies"] });
+      queryClient.invalidateQueries({ queryKey: ["payments"] });
+    },
+  });
+}
+
+/**
+ * Payments nobody has confirmed yet — for M-Pesa and card that means the
+ * money hasn't been checked against the statement / terminal (the reference
+ * was only typed in). Cash is included only when asked for.
+ */
+export function useUnconfirmedPaymentsQuery(includeCash = false, enabled = true) {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["payments", "unconfirmed", includeCash],
+    queryFn: () => request<UnconfirmedPaymentDto[]>(`/payments/unconfirmed${includeCash ? "?includeCash=true" : ""}`),
+    enabled,
+    refetchInterval: 30_000,
+  });
+}
+
+/** Is the business day open, and has it been open too long? Every role sees this. */
+export function useBusinessDayStatusQuery(enabled = true) {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["business-day", "status"],
+    queryFn: () => request<BusinessDayStatusDto>("/business-days/status"),
+    enabled,
+    refetchInterval: 60_000,
+  });
+}
+
+/** Step 1 of a refund — only ever a request; a manager decides. */
+export function useRequestRefundMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: RequestRefundInput) => request<RefundRequestDto>("/refunds", { method: "POST", body: input }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["bills"] });
+      queryClient.invalidateQueries({ queryKey: ["refunds"] });
+    },
+  });
+}
+
+/** Step 3 of a refund — hand the money back, only once a manager has approved. */
+export function useCompleteRefundMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (refundId: string) => request<RefundRequestDto>(`/refunds/${refundId}/complete`, { method: "POST" }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["bills"] });
+      queryClient.invalidateQueries({ queryKey: ["refunds"] });
+      queryClient.invalidateQueries({ queryKey: ["shifts"] });
+    },
   });
 }
 

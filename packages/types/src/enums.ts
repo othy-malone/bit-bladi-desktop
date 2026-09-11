@@ -50,8 +50,46 @@ export type DiscountType = (typeof DISCOUNT_TYPES)[number];
 export const CANCELLATION_STATUSES = ["PENDING", "APPROVED", "REJECTED"] as const;
 export type CancellationStatus = (typeof CANCELLATION_STATUSES)[number];
 
+/**
+ * The movement types a person can record by hand on the Stock page. This
+ * list is what the manual API validates against, so it deliberately does
+ * NOT include the sale-driven types below — a manager must not be able to
+ * hand-write a "SALE" row that claims an order caused it.
+ */
+/**
+ * Who carries a payment discrepancy. UNASSIGNED is not a placeholder for
+ * "we haven't looked yet" — it is the honest answer when the transaction
+ * history does not identify a responsible person, and it is what puts the
+ * discrepancy in front of a manager instead of blaming someone by default.
+ */
+export const DISCREPANCY_ACCOUNTABILITY = ["WAITER", "CASHIER", "UNASSIGNED"] as const;
+export type DiscrepancyAccountability = (typeof DISCREPANCY_ACCOUNTABILITY)[number];
+
+export const DISCREPANCY_STATUSES = ["OPEN", "RESOLVED"] as const;
+export type DiscrepancyStatus = (typeof DISCREPANCY_STATUSES)[number];
+
+/**
+ * A refund on a PAID bill: requested by a cashier (reason required), then
+ * APPROVED or REJECTED by a manager (reason required), and only an APPROVED
+ * one can be COMPLETED — the moment the money actually goes back.
+ */
+export const REFUND_STATUSES = ["PENDING", "APPROVED", "REJECTED", "COMPLETED"] as const;
+export type RefundStatus = (typeof REFUND_STATUSES)[number];
+
 export const INVENTORY_TX_TYPES = ["STOCK_IN", "STOCK_OUT", "ADJUSTMENT", "WASTAGE"] as const;
 export type InventoryTxType = (typeof INVENTORY_TX_TYPES)[number];
+
+/**
+ * Written only by the system, never by a person: SALE when an order is
+ * submitted and the kitchen is told to make the dish, SALE_REVERSED when
+ * that order is later cancelled. Both carry the order id that caused them.
+ */
+export const INVENTORY_SALE_TX_TYPES = ["SALE", "SALE_REVERSED"] as const;
+export type InventorySaleTxType = (typeof INVENTORY_SALE_TX_TYPES)[number];
+
+/** Every type that can exist in the ledger — what a reader/DTO must handle. */
+export const INVENTORY_TX_TYPES_ALL = [...INVENTORY_TX_TYPES, ...INVENTORY_SALE_TX_TYPES] as const;
+export type AnyInventoryTxType = (typeof INVENTORY_TX_TYPES_ALL)[number];
 
 // Which document type(s) a printer is assigned to handle. "ALL" is the
 // one-printer-mode default — the restaurant's single physical printer takes
@@ -152,6 +190,16 @@ export const ROLE_PERMISSIONS = {
   // financial transaction, not routine cashier work — same audience as
   // BILL_REPRINT/APPLY_DISCOUNT/DECIDE_CANCELLATION.
   VOID_PAYMENT: ["OWNER", "MANAGER"],
+  // Marking that a recorded payment's money really arrived (an M-Pesa
+  // statement line, cash in the drawer). The person who recorded a payment
+  // can never also confirm it — paymentService enforces that, not this list.
+  CONFIRM_PAYMENT: ["OWNER", "MANAGER", "CASHIER"],
+  // A cashier can never refund directly — only ask. Completing an approved
+  // refund (handing the money back) is the same audience as asking.
+  REQUEST_REFUND: ["OWNER", "MANAGER", "CASHIER"],
+  DECIDE_REFUND: ["OWNER", "MANAGER"],
+  // Raising, assigning and resolving payment discrepancies.
+  REVIEW_DISCREPANCY: ["OWNER", "MANAGER"],
 } as const satisfies Record<string, readonly Role[]>;
 
 export type Permission = keyof typeof ROLE_PERMISSIONS;

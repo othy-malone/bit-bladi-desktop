@@ -2,6 +2,9 @@ import { prisma } from "../lib/prisma.js";
 import * as businessDayRepository from "../repositories/businessDayRepository.js";
 import * as cancellationRepository from "../repositories/cancellationRepository.js";
 import { toBusinessDayDto } from "./mappers.js";
+import { moneyReceivedByMethod } from "./paymentTotals.js";
+import { netPaymentAmount } from "../domain/paymentMath.js";
+import { PAYMENT_METHOD_CODES } from "@bit-bladi/types";
 import type {
   CancellationReportRow,
   CancellationStatus,
@@ -29,22 +32,22 @@ export async function dailySummary(): Promise<DailySummaryDto> {
   const orders = day
     ? await prisma.order.findMany({ where: { businessDayId: day.id }, include: { items: true } })
     : [];
-  const payments = await prisma.payment.findMany({
-    where: { createdAt: { gte: from }, voidedAt: null },
-    include: { method: true },
-  });
+  // Money actually received: tendered − change, less completed refunds —
+  // never the tendered amount (a KES 800 bill paid with 1,000 is an 800 sale).
+  const money = await moneyReceivedByMethod({ gte: from });
   const pendingCancellations = await prisma.cancellationRequest.count({ where: { status: "PENDING" } });
   const tablesOccupied = await prisma.restaurantTable.count({ where: { status: "OCCUPIED" } });
 
-  const totalSales = payments.reduce((sum, p) => sum + Number(p.amount), 0);
+  const totalSales = money.total.net;
   const cancelledOrders = orders.filter((o) => o.status === "CANCELLED").length;
   const discountsTotal = orders.reduce((sum, o) => sum + Number(o.discountTotal), 0);
 
-  const paymentTotals = new Map<PaymentMethodCode, number>();
-  for (const payment of payments) {
-    const code = payment.method.code as PaymentMethodCode;
-    paymentTotals.set(code, (paymentTotals.get(code) ?? 0) + Number(payment.amount));
-  }
+  const paymentTotals = new Map<PaymentMethodCode, number>(
+    PAYMENT_METHOD_CODES.filter((code) => money[code].count > 0 || money[code].refunded > 0).map((code) => [
+      code,
+      money[code].net,
+    ])
+  );
 
   const itemTotals = new Map<string, { quantity: number; revenue: number }>();
   for (const order of orders) {
@@ -63,7 +66,7 @@ export async function dailySummary(): Promise<DailySummaryDto> {
   return {
     businessDay: day ? toBusinessDayDto(day) : null,
     totalSales: totalSales.toString(),
-    totalTransactions: payments.length,
+    totalTransactions: money.total.count,
     cancelledOrders,
     pendingCancellations,
     tablesOccupied,
@@ -119,7 +122,7 @@ export async function staffReport(): Promise<StaffReportRow[]> {
   for (const payment of payments) {
     const existing = cashierTotals.get(payment.cashierId) ?? { name: payment.cashier.name, count: 0, total: 0 };
     existing.count += 1;
-    existing.total += Number(payment.amount);
+    existing.total += netPaymentAmount(payment);
     cashierTotals.set(payment.cashierId, existing);
   }
 
@@ -135,24 +138,12 @@ export async function staffReport(): Promise<StaffReportRow[]> {
 
 export async function paymentReport(): Promise<PaymentReportRow[]> {
   const { from } = await currentWindow();
-  const payments = await prisma.payment.findMany({
-    where: { createdAt: { gte: from }, voidedAt: null },
-    include: { method: true },
-  });
+  const money = await moneyReceivedByMethod({ gte: from });
 
-  const totals = new Map<PaymentMethodCode, { total: number; count: number }>();
-  for (const payment of payments) {
-    const code = payment.method.code as PaymentMethodCode;
-    const existing = totals.get(code) ?? { total: 0, count: 0 };
-    existing.total += Number(payment.amount);
-    existing.count += 1;
-    totals.set(code, existing);
-  }
-
-  return [...totals.entries()].map(([methodCode, v]) => ({
+  return PAYMENT_METHOD_CODES.filter((code) => money[code].count > 0 || money[code].refunded > 0).map((methodCode) => ({
     methodCode,
-    total: v.total.toString(),
-    count: v.count,
+    total: money[methodCode].net.toString(),
+    count: money[methodCode].count,
   }));
 }
 

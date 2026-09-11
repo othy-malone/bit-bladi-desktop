@@ -6,7 +6,9 @@ import { prisma } from "../src/lib/prisma.js";
 
 const app = createApp();
 
-const WAITER = { email: "test-waiter@bitbladi.dev", pin: "9911" };
+// Must pass the PIN policy (packages/validation/src/pin.ts): a weak PIN still
+// signs in, but with a session restricted to changing it — see pinSecurity.test.ts.
+const WAITER = { email: "test-waiter@bitbladi.dev", pin: "9817" };
 
 beforeAll(async () => {
   const pinHash = await bcrypt.hash(WAITER.pin, 10);

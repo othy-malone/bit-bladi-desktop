@@ -39,6 +39,16 @@ fn spawn_embedded_server(app: &tauri::AppHandle) {
         return;
     }
 
+    // A previous run that was force-killed (Task Manager, a crash, power
+    // loss mid-shutdown on older builds) can leave its server still holding
+    // the port — possibly an OLDER version after an upgrade. Stop it, but
+    // only if it is provably our own bundled node.exe (exact path match);
+    // anything else on the port is left alone and logged.
+    #[cfg(windows)]
+    if let Some(expected) = bundled_node_path() {
+        process_guard::stop_orphaned_server(EMBEDDED_SERVER_PORT, &expected);
+    }
+
     let (mut rx, child) = match sidecar
         .args([server_entry.to_string_lossy().to_string()])
         .env("APP_DATA_DIR", app_data_dir.to_string_lossy().to_string())
@@ -51,11 +61,21 @@ fn spawn_embedded_server(app: &tauri::AppHandle) {
         }
     };
 
+    // Tie the server's lifetime to this app at the OS level: it joins a
+    // Windows Job Object that kills everything in it when the app's last
+    // handle to the job closes — which happens even if the app is
+    // force-killed or crashes, when none of the exit handlers below run.
+    #[cfg(windows)]
+    process_guard::kill_with_app(child.pid());
+
     tauri::async_runtime::spawn(async move {
         use tauri_plugin_shell::process::CommandEvent;
         while let Some(event) = rx.recv().await {
             match event {
-                CommandEvent::Stdout(line) => log::info!("[server] {}", String::from_utf8_lossy(&line)),
+                // The server keeps its own rotating log file (APP_DATA_DIR/logs),
+                // so its ordinary output is only echoed here at debug level;
+                // anything it writes to stderr is still recorded.
+                CommandEvent::Stdout(line) => log::debug!("[server] {}", String::from_utf8_lossy(&line)),
                 CommandEvent::Stderr(line) => log::warn!("[server] {}", String::from_utf8_lossy(&line)),
                 CommandEvent::Error(err) => log::error!("[server] error: {err}"),
                 CommandEvent::Terminated(payload) => {
@@ -71,6 +91,139 @@ fn spawn_embedded_server(app: &tauri::AppHandle) {
 }
 
 const EMBEDDED_SERVER_ADDR: &str = "127.0.0.1:4317";
+#[cfg(windows)]
+const EMBEDDED_SERVER_PORT: u16 = 4317;
+
+/// The node.exe this install ships as its sidecar (next to app.exe).
+#[cfg(windows)]
+fn bundled_node_path() -> Option<std::path::PathBuf> {
+    std::env::current_exe().ok()?.parent().map(|dir| dir.join("node.exe"))
+}
+
+/// Windows-only process safety for the embedded server (production hardening M7).
+#[cfg(windows)]
+mod process_guard {
+    use std::ffi::c_void;
+    use std::path::Path;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+
+    /// The job handle is deliberately never closed: Windows closes it when
+    /// this process ends (however it ends), and that is what kills the server.
+    static SERVER_JOB: OnceLock<isize> = OnceLock::new();
+
+    pub fn kill_with_app(pid: u32) {
+        unsafe {
+            let job = *SERVER_JOB.get_or_init(|| {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    return 0;
+                }
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if ok == 0 {
+                    CloseHandle(job);
+                    return 0;
+                }
+                job as isize
+            });
+            if job == 0 {
+                log::error!("could not create the job object that ties the embedded server to the app");
+                return;
+            }
+            let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if process.is_null() {
+                log::error!("could not open the embedded server process (pid {pid}) to tie it to the app");
+                return;
+            }
+            if AssignProcessToJobObject(job as HANDLE, process) == 0 {
+                log::error!("could not tie the embedded server (pid {pid}) to the app's lifetime");
+            } else {
+                log::info!("embedded server (pid {pid}) will be stopped by Windows if the app ever exits");
+            }
+            CloseHandle(process);
+        }
+    }
+
+    /// The pid listening on this TCP port (IPv4), if any.
+    fn listening_pid(port: u16) -> Option<u32> {
+        unsafe {
+            let mut size: u32 = 0;
+            GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_LISTENER, 0);
+            if size == 0 {
+                return None;
+            }
+            // u32 elements keep the buffer aligned for the table's u32 fields.
+            let mut buffer = vec![0u32; (size as usize).div_ceil(4) + 1];
+            if GetExtendedTcpTable(
+                buffer.as_mut_ptr() as *mut c_void,
+                &mut size,
+                0,
+                AF_INET as u32,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            ) != 0
+            {
+                return None;
+            }
+            let table = &*(buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+            let rows: &[MIB_TCPROW_OWNER_PID] =
+                std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+            rows.iter()
+                .find(|row| u16::from_be((row.dwLocalPort & 0xffff) as u16) == port)
+                .map(|row| row.dwOwningPid)
+        }
+    }
+
+    fn normalize(path: &str) -> String {
+        path.trim_start_matches(r"\\?\").replace('/', r"\").to_lowercase()
+    }
+
+    pub fn stop_orphaned_server(port: u16, expected_exe: &Path) {
+        let Some(pid) = listening_pid(port) else { return };
+        if pid == std::process::id() {
+            return;
+        }
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
+            if process.is_null() {
+                log::warn!("port {port} is in use by pid {pid}, which could not be inspected; leaving it alone");
+                return;
+            }
+            let mut buffer = [0u16; 1024];
+            let mut length = buffer.len() as u32;
+            if QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length) != 0 {
+                let path = String::from_utf16_lossy(&buffer[..length as usize]);
+                if normalize(&path) == normalize(&expected_exe.to_string_lossy()) {
+                    log::warn!("stopping an orphaned embedded server (pid {pid}) left over from a previous run");
+                    TerminateProcess(process, 1);
+                    WaitForSingleObject(process, 5000);
+                } else {
+                    log::error!("port {port} is held by another program ({path}, pid {pid}); not touching it");
+                }
+            }
+            CloseHandle(process);
+        }
+    }
+}
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -451,12 +604,23 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            if cfg!(debug_assertions) {
-                app.handle().plugin(
-                    tauri_plugin_log::Builder::default()
-                        .level(log::LevelFilter::Info)
-                        .build(),
-                )?;
+            // Logs in the INSTALLED app too (production hardening H2) — not just
+            // dev builds: a rotating desktop.log in the app's log folder
+            // (%LOCALAPPDATA%\com.bitbladi.pos\logs), 2 MB per file, the last
+            // few kept. The embedded server writes its own rotating log next
+            // to the database (see apps/server/src/lib/logger.ts).
+            {
+                use tauri_plugin_log::{RotationStrategy, Target, TargetKind};
+                let mut logging = tauri_plugin_log::Builder::default()
+                    .level(log::LevelFilter::Info)
+                    .clear_targets()
+                    .target(Target::new(TargetKind::LogDir { file_name: Some("desktop".into()) }))
+                    .max_file_size(2_000_000)
+                    .rotation_strategy(RotationStrategy::KeepSome(5));
+                if cfg!(debug_assertions) {
+                    logging = logging.target(Target::new(TargetKind::Stdout));
+                }
+                app.handle().plugin(logging.build())?;
             }
             // Registers the installed app in the Windows Run registry key so
             // it launches automatically on login/boot — a normal restaurant

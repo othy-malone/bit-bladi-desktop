@@ -9,6 +9,8 @@ import * as businessDayController from "../controllers/businessDayController.js"
 const router = Router();
 const canManage = requireRole(...ROLE_PERMISSIONS.MANAGE_BUSINESS_DAY);
 
+// Every signed-in role: the banner on every screen shows whether the day is open / overdue.
+router.get("/status", requireAuth, asyncHandler(businessDayController.getStatusHandler));
 router.get("/current", requireAuth, canManage, asyncHandler(businessDayController.getCurrentHandler));
 router.get("/cash-balance", requireAuth, canManage, asyncHandler(businessDayController.getCashBalanceHandler));
 router.post("/open", requireAuth, canManage, validateBody(openBusinessDaySchema), asyncHandler(businessDayController.openHandler));

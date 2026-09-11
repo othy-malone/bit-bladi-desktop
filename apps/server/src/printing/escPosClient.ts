@@ -16,6 +16,7 @@ const ALIGN_LEFT = Buffer.from([ESC, 0x61, 0x00]); // ESC a 0
 const ALIGN_CENTER = Buffer.from([ESC, 0x61, 0x01]); // ESC a 1
 const SIZE_NORMAL = Buffer.from([GS, 0x21, 0x00]); // GS ! 0 — normal width/height
 const SIZE_DOUBLE = Buffer.from([GS, 0x21, 0x11]); // GS ! 0x11 — double width + height
+const SIZE_TALL = Buffer.from([GS, 0x21, 0x01]); // GS ! 0x01 — double height only, normal width
 
 /**
  * One line of a formatted ticket — alignment/bold/size are real ESC/POS
@@ -30,7 +31,39 @@ export interface TicketLine {
   align?: "left" | "center";
   bold?: boolean;
   doubleSize?: boolean;
+  /**
+   * Double height, normal width — "slightly larger" without changing how
+   * many characters fit on the line, so a column-aligned line (the
+   * receipt's TOTAL) stays aligned. Ignored when doubleSize is set.
+   */
+  tall?: boolean;
   blank?: boolean;
+  /**
+   * A ready-built raster image command (see rasterImageCommand) printed in
+   * place of text — the logo. `text` is then only used for the log line.
+   */
+  raster?: Buffer;
+}
+
+/**
+ * ESC/POS "GS v 0" raster bit image — the standard way to print a picture
+ * on thermal printers (Epson TM-* and the XP-80 class of clones). `bits` is
+ * row-major, bit 7 = leftmost dot, 1 = black. Sent in bands of `bandRows`
+ * so no single command overflows a cheap printer's input buffer.
+ */
+export function rasterImageCommand(widthBytes: number, height: number, bits: Buffer, bandRows = 128): Buffer {
+  if (bits.length !== widthBytes * height) {
+    throw new Error(`Raster is ${bits.length} bytes, expected ${widthBytes} × ${height}`);
+  }
+  const chunks: Buffer[] = [];
+  for (let top = 0; top < height; top += bandRows) {
+    const rows = Math.min(bandRows, height - top);
+    chunks.push(
+      Buffer.from([GS, 0x76, 0x30, 0x00, widthBytes & 0xff, (widthBytes >> 8) & 0xff, rows & 0xff, (rows >> 8) & 0xff]),
+      bits.subarray(top * widthBytes, (top + rows) * widthBytes)
+    );
+  }
+  return Buffer.concat(chunks);
 }
 
 /** Flattens formatted lines to plain text — used for the human-readable diagnostic log line, and as the record of ticket content independent of how it's styled on paper. */
@@ -53,9 +86,15 @@ export function buildFormattedTicketPayload(lines: TicketLine[]): Buffer {
   const chunks: Buffer[] = [INIT];
   let currentAlign: "left" | "center" = "left";
   let currentBold = false;
-  let currentDouble = false;
+  let currentSize: "normal" | "double" | "tall" = "normal";
 
   for (const line of lines) {
+    if (line.raster) {
+      // Pictures carry their own position (the logo is pre-centred on a
+      // full-width row), and the printer advances past them by itself.
+      chunks.push(line.raster);
+      continue;
+    }
     if (line.blank) {
       chunks.push(Buffer.from("\n"));
       continue;
@@ -70,10 +109,10 @@ export function buildFormattedTicketPayload(lines: TicketLine[]): Buffer {
       chunks.push(bold ? BOLD_ON : BOLD_OFF);
       currentBold = bold;
     }
-    const doubleSize = line.doubleSize ?? false;
-    if (doubleSize !== currentDouble) {
-      chunks.push(doubleSize ? SIZE_DOUBLE : SIZE_NORMAL);
-      currentDouble = doubleSize;
+    const size = line.doubleSize ? "double" : line.tall ? "tall" : "normal";
+    if (size !== currentSize) {
+      chunks.push(size === "double" ? SIZE_DOUBLE : size === "tall" ? SIZE_TALL : SIZE_NORMAL);
+      currentSize = size;
     }
     chunks.push(Buffer.from(`${line.text ?? ""}\n`, "utf-8"));
   }
@@ -82,7 +121,7 @@ export function buildFormattedTicketPayload(lines: TicketLine[]): Buffer {
   // state across jobs, and the next ticket (of any type) should never
   // inherit this one's bold/center/double-size.
   if (currentBold) chunks.push(BOLD_OFF);
-  if (currentDouble) chunks.push(SIZE_NORMAL);
+  if (currentSize !== "normal") chunks.push(SIZE_NORMAL);
   if (currentAlign !== "left") chunks.push(ALIGN_LEFT);
   chunks.push(FEED_3_LINES, PARTIAL_CUT);
   return Buffer.concat(chunks);
@@ -117,22 +156,31 @@ export function sendToNetworkPrinter(
   ip: string,
   port: number,
   payload: Buffer,
-  timeoutMs = 5000
+  timeoutMs = 5000,
+  // Only tests pass their own socket (one that never connects, say), so the
+  // timeout can be proven without depending on the machine's real network.
+  createSocket: () => net.Socket = () => new net.Socket()
 ): Promise<{ success: boolean; reason?: string }> {
   return new Promise((resolve) => {
-    const socket = new net.Socket();
+    const socket = createSocket();
     let settled = false;
+
+    // One deadline for the whole job — connecting, writing, the printer
+    // taking the bytes — so an unreachable or stuck printer can never hang
+    // the request that asked for the print.
+    const deadline = setTimeout(
+      () => finish({ success: false, reason: `Timed out connecting to printer at ${ip}:${port}` }),
+      timeoutMs
+    );
 
     function finish(result: { success: boolean; reason?: string }) {
       if (settled) return;
       settled = true;
+      clearTimeout(deadline);
       socket.destroy();
       resolve(result);
     }
 
-    socket.setTimeout(timeoutMs);
-
-    socket.on("timeout", () => finish({ success: false, reason: `Timed out connecting to printer at ${ip}:${port}` }));
     socket.on("error", (err) => finish({ success: false, reason: err.message }));
 
     socket.connect(port, ip, () => {

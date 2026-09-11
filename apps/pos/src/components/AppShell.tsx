@@ -4,6 +4,8 @@ import { hasPermission } from "@bit-bladi/types";
 import type { Permission, Role } from "@bit-bladi/types";
 import { useAuth } from "../lib/AuthContext";
 import { PageHeaderProvider, usePageHeaderValue } from "../lib/PageHeaderContext";
+import { BackupAlert, BusinessDayBanner } from "./StatusBanners";
+import { IdleLogout } from "./IdleLogout";
 
 /**
  * One consistent icon-only left rail + top bar for every authenticated
@@ -37,6 +39,7 @@ const ICONS = {
   inventory: icon(<><path d="M3 8l9-5 9 5-9 5-9-5Z" /><path d="M3 8v8l9 5 9-5V8" /><path d="M12 13v8" /></>),
   myShift: icon(<><rect x="3" y="7" width="18" height="14" rx="2" /><path d="M8 7V4h8v3" /><path d="M3 12h18" /></>),
   salesToday: icon(<><path d="M4 19h16" /><path d="M7 19v-6M12 19V8M17 19v-9" /></>),
+  accountability: icon(<><path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6l8-3z" /><path d="M9 12l2 2 4-4" /></>),
   logout: icon(<><path d="M9 3H5a1 1 0 00-1 1v16a1 1 0 001 1h4" /><path d="M15 16l4-4-4-4" /><path d="M19 12H9" /></>),
 } as const;
 
@@ -60,12 +63,14 @@ const NAV_ITEMS: NavItem[] = [
   { to: "/manager/audit", label: "Audit Log", iconKey: "audit", permission: "VIEW_REPORTS" },
   { to: "/manager/printer", label: "Printer", iconKey: "printer", permission: "MANAGE_PRINTERS" },
   { to: "/manager/shifts", label: "Shifts", iconKey: "shifts", permission: "VIEW_REPORTS" },
+  { to: "/manager/accountability", label: "Accountability", iconKey: "accountability", permission: "REVIEW_DISCREPANCY" },
   { to: "/manager/tables", label: "Manage Tables", iconKey: "floorPlan", ownerOnly: true },
   { to: "/manager/expenses", label: "Expenses", iconKey: "expenses", permission: "MANAGE_EXPENSES" },
   { to: "/manager/inventory", label: "Inventory", iconKey: "inventory", permission: "MANAGE_INVENTORY" },
   { to: "/manager/settings", label: "Settings", iconKey: "settings", permission: "MANAGE_SETTINGS" },
   { to: "/shift", label: "My Shift", iconKey: "myShift", roles: ["CASHIER"] },
   { to: "/sales-today", label: "Sales Today", iconKey: "salesToday", roles: ["CASHIER"] },
+  { to: "/my-accountability", label: "My Accountability", iconKey: "accountability", roles: ["WAITER", "CASHIER"] },
 ];
 
 function SidebarRail() {
@@ -80,7 +85,7 @@ function SidebarRail() {
   });
 
   return (
-    <nav className="flex h-full w-[76px] shrink-0 flex-col items-center border-r border-soft-sage bg-white py-4">
+    <nav className="flex h-full w-[76px] shrink-0 flex-col items-center border-r border-soft-sage bg-white py-4 print:hidden">
       <div
         className="mb-4 flex h-10 w-10 items-center justify-center rounded-xl bg-sage-green text-sm font-bold text-white"
         title="Bit Bladi"
@@ -140,7 +145,7 @@ function TopBar() {
     .toUpperCase();
 
   return (
-    <header className="flex min-h-16 items-center gap-3 border-b border-soft-sage bg-white px-5">
+    <header className="flex min-h-16 items-center gap-3 border-b border-soft-sage bg-white px-5 print:hidden">
       <div className="flex min-w-0 flex-1 items-center gap-3">{content}</div>
       <div className="flex shrink-0 items-center gap-2.5 pl-3">
         <div className="flex h-9 w-9 items-center justify-center rounded-full bg-blush text-xs font-semibold text-burgundy">
@@ -157,12 +162,19 @@ function TopBar() {
 
 function AppShellInner({ children }: { children: ReactNode }) {
   return (
-    <div className="flex h-screen w-full overflow-hidden bg-warm-white">
+    <div className="flex h-screen w-full overflow-hidden bg-warm-white print:block print:h-auto print:overflow-visible">
       <SidebarRail />
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-w-0 flex-1 flex-col print:block">
         <TopBar />
-        <main className="min-h-0 flex-1 overflow-y-auto">{children}</main>
+        <div className="print:hidden">
+          <BusinessDayBanner />
+          <BackupAlert />
+        </div>
+        <main className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable] print:h-auto print:overflow-visible">
+          {children}
+        </main>
       </div>
+      <IdleLogout />
     </div>
   );
 }

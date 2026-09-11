@@ -180,7 +180,9 @@ describe("One printer handles both KOT and RECEIPT (one-printer mode)", () => {
     // real TCP listener standing in for the printer, not just a DB flag.
     await new Promise((r) => setTimeout(r, 50));
     const receivedText = Buffer.concat(receivedByTestPrinter).toString("utf-8");
-    expect(receivedText).toContain(`KOT #${created.order.orderNumber}`);
+    expect(receivedText).toContain(`K${created.order.orderNumber}`);
+    // The KOT is the one ticket that never carries the logo picture.
+    expect(Buffer.concat(receivedByTestPrinter).includes(Buffer.from([0x1d, 0x76, 0x30]))).toBe(false);
   });
 
   it("includes the kitchen note and sums item quantities (not unique lines) into TOTAL ITEMS", async () => {
@@ -217,6 +219,7 @@ describe("One printer handles both KOT and RECEIPT (one-printer mode)", () => {
       .post(`/api/v1/tables/${tableId}/bill/print`)
       .set("Authorization", `Bearer ${waiterToken}`);
 
+    receivedByTestPrinter.length = 0;
     const payment = await request(app)
       .post("/api/v1/payments")
       .set("Authorization", `Bearer ${cashierToken}`)
@@ -225,6 +228,16 @@ describe("One printer handles both KOT and RECEIPT (one-printer mode)", () => {
     expect(payment.status).toBe(201);
     expect(payment.body.data.receipt.printedAt).not.toBeNull();
     expect(payment.body.data.receipt.printFailedAt).toBeNull();
+
+    // The receipt's real bytes: the logo picture first, then the receipt
+    // (the name line comes from Restaurant Settings, so anchor on Receipt #).
+    await new Promise((r) => setTimeout(r, 50));
+    const received = Buffer.concat(receivedByTestPrinter);
+    const logoAt = received.indexOf(Buffer.from([0x1d, 0x76, 0x30]));
+    expect(logoAt).toBeGreaterThan(-1);
+    expect(logoAt).toBeLessThan(received.indexOf(Buffer.from("Receipt #:")));
+    expect(received.toString("utf-8")).toContain("THANK YOU");
+    expect(received.toString("utf-8")).toContain("Please Come Again");
   });
 
   it("prints the waiter's pre-payment bill directly to the printer — no PDF, no preview step (§ product decision 2026-09-09)", async () => {
@@ -245,10 +258,12 @@ describe("One printer handles both KOT and RECEIPT (one-printer mode)", () => {
 
     await new Promise((r) => setTimeout(r, 50));
     const receivedText = Buffer.concat(receivedByTestPrinter).toString("utf-8");
-    expect(receivedText).toContain("BILL");
+    expect(receivedText).toContain("Bill #:");
     expect(receivedText).toContain("PRINTER-ONE-03");
     expect(receivedText).toContain("Printer Test Chicken");
     expect(receivedText).toContain("1,000");
+    // The bill carries the logo picture, like every customer ticket.
+    expect(Buffer.concat(receivedByTestPrinter).includes(Buffer.from([0x1d, 0x76, 0x30]))).toBe(true);
   });
 });
 

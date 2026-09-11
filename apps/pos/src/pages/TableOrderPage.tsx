@@ -1,8 +1,8 @@
-import { useMemo, useReducer, useState } from "react";
+import { useEffect, useMemo, useReducer, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
-import { formatMoney, hasPermission, moneyToDisplayNumber } from "@bit-bladi/types";
-import type { OrderDto } from "@bit-bladi/types";
+import { MAX_ORDER_ITEM_QUANTITY, formatMoney, hasPermission, moneyToDisplayNumber } from "@bit-bladi/types";
+import type { MenuItemDto, OrderDto } from "@bit-bladi/types";
 import { Button, StatusBadge } from "@bit-bladi/ui";
 import { PageContainer } from "../components/PageContainer";
 import { CategoryGlyph } from "../components/CategoryGlyph";
@@ -11,18 +11,43 @@ import { usePageHeader } from "../lib/PageHeaderContext";
 import { useAuth } from "../lib/AuthContext";
 import {
   useCreateOrderMutation,
+  useMenuAvailabilityQuery,
   useMenuQuery,
   usePrintBillMutation,
   useRetryKotPrintMutation,
   useTableQuery,
 } from "../lib/queries";
+import { useSocket } from "../lib/useSocket";
 import { useRequestCancellationMutation } from "../lib/managerQueries";
-import { cartReducer } from "../lib/cartReducer";
+import { cartReducer, type CartLine } from "../lib/cartReducer";
 import { ApiError } from "../lib/apiClient";
-import { toKotView } from "../components/KitchenOrderTicket";
-import { KotPreviewOverlay } from "../components/KotPreviewOverlay";
+import { DocumentPreviewOverlay } from "../components/DocumentPreviewOverlay";
 
 const NON_CANCELLABLE_STATUSES = new Set(["CANCEL_REQUESTED", "CANCELLED", "VOIDED", "PAID"]);
+
+// An unsent cart survives an idle sign-out or a refresh — for the same
+// person at the same table only (keyed by user id), cleared once it's sent.
+// sessionStorage can be unavailable (private window, blocked storage): the
+// cart then simply starts empty, as it always did.
+function loadCart(key: string | null): CartLine[] {
+  if (!key) return [];
+  try {
+    const parsed: unknown = JSON.parse(sessionStorage.getItem(key) ?? "[]");
+    return Array.isArray(parsed) ? (parsed as CartLine[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCart(key: string | null, cart: CartLine[]) {
+  if (!key) return;
+  try {
+    if (cart.length > 0) sessionStorage.setItem(key, JSON.stringify(cart));
+    else sessionStorage.removeItem(key);
+  } catch {
+    // storage unavailable — nothing to keep
+  }
+}
 const ALL_CATEGORIES = "all";
 
 function TrashIcon({ className = "" }: { className?: string }) {
@@ -50,11 +75,11 @@ function KotPrintStatus({
 }) {
   const retryPrint = useRetryKotPrintMutation();
 
-  const previewLink = (
+  const previewLink = order.kitchenOrderId ? (
     <button className="text-xs text-neutral-500 underline hover:text-sage-green" onClick={onPreview}>
       Preview KOT
     </button>
-  );
+  ) : null;
 
   if (order.kotPrintedAt) {
     return (
@@ -106,6 +131,36 @@ function KotPrintStatus({
   }
 
   return null;
+}
+
+/**
+ * [ KOT ] preview for one order. Its Print button follows the same rule as
+ * RETRY KOT: only a KOT whose print failed is sent again — a KOT the kitchen
+ * already has is never duplicated from a preview.
+ */
+function KotPreview({ order, canRetry, onBack }: { order: OrderDto; canRetry: boolean; onBack: () => void }) {
+  const retryPrint = useRetryKotPrintMutation();
+  const printFailed = Boolean(order.kotPrintFailedAt) && !order.kotPrintedAt;
+  const resent = retryPrint.data && !retryPrint.data.printFailedAt;
+
+  const message = retryPrint.isError
+    ? { tone: "error" as const, text: retryPrint.error instanceof ApiError ? retryPrint.error.message : "Couldn't reach the POS service. Try again." }
+    : retryPrint.data
+      ? resent
+        ? { tone: "ok" as const, text: "KOT sent to the kitchen printer." }
+        : { tone: "error" as const, text: `KOT PRINT FAILED — ${retryPrint.data.printFailReason ?? "check the kitchen printer"}` }
+      : null;
+
+  return (
+    <DocumentPreviewOverlay
+      kind="KOT"
+      path={`/documents/kots/${order.kitchenOrderId}`}
+      onBack={onBack}
+      onPrint={canRetry && printFailed && !resent ? () => retryPrint.mutate(order.kitchenOrderId!) : undefined}
+      printing={retryPrint.isPending}
+      printMessage={message}
+    />
+  );
 }
 
 /** Cancellation is manager-side only — a manager cancels the order directly, no separate approval step. */
@@ -287,6 +342,7 @@ function PrintBillControl({
 }) {
   const printBill = usePrintBillMutation();
   const [showReprintPanel, setShowReprintPanel] = useState(false);
+  const [showPreview, setShowPreview] = useState(false);
 
   function handlePrint(reprint: boolean, reason?: string) {
     printBill.mutate({ tableId, reprint, reason }, { onSuccess: () => setShowReprintPanel(false) });
@@ -298,6 +354,40 @@ function PrintBillControl({
       : "Couldn't reach the printer. Please try again."
     : null;
 
+  const previewLink = (
+    <button
+      className="text-xs text-neutral-500 underline hover:text-sage-green"
+      onClick={() => {
+        printBill.reset();
+        setShowPreview(true);
+      }}
+    >
+      Preview Bill
+    </button>
+  );
+
+  // [ BILL ] preview: every order on the table in one bill with one total.
+  // Its Print button is the plain first print only — once printed, a
+  // reprint still goes through the manager's reason panel below.
+  const preview = showPreview && (
+    <DocumentPreviewOverlay
+      kind="BILL"
+      path={`/documents/bills/table/${tableId}`}
+      onBack={() => setShowPreview(false)}
+      onPrint={billPrintedAt ? undefined : () => handlePrint(false)}
+      printing={printBill.isPending}
+      printMessage={
+        requestError
+          ? { tone: "error", text: requestError }
+          : printBill.data
+            ? printBill.data.success
+              ? { tone: "ok", text: "Bill sent to the printer." }
+              : { tone: "error", text: `PRINT FAILED — ${printBill.data.reason ?? "check the printer"}` }
+            : null
+      }
+    />
+  );
+
   // The bill isn't printed yet — the plain, unrestricted first-print flow.
   if (!billPrintedAt) {
     return (
@@ -305,11 +395,13 @@ function PrintBillControl({
         <Button variant="secondary" className="w-full" onClick={() => handlePrint(false)} disabled={printBill.isPending}>
           {printBill.isPending ? "Printing..." : "Print Bill"}
         </Button>
-        {requestError && (
+        <div className="mt-1 text-center">{previewLink}</div>
+        {requestError && !showPreview && (
           <p className="mt-2 text-sm text-red-700" role="alert">
             {requestError}
           </p>
         )}
+        {preview}
       </div>
     );
   }
@@ -333,6 +425,7 @@ function PrintBillControl({
           )}
         </div>
         <div className="flex shrink-0 items-center gap-3">
+          {previewLink}
           {canReprint && !showReprintPanel && (
             <button className="text-xs text-neutral-500 underline" onClick={() => setShowReprintPanel(true)}>
               {printFailed ? "Retry Print" : "Reprint Bill"}
@@ -353,6 +446,7 @@ function PrintBillControl({
           onConfirm={(reason) => handlePrint(true, reason)}
         />
       )}
+      {preview}
     </div>
   );
 }
@@ -371,9 +465,30 @@ export function TableOrderPage() {
   const canSettle = hasPermission(user?.role, "SETTLE_PAYMENT");
   const table = useTableQuery(id!);
   const menu = useMenuQuery();
+  const availability = useMenuAvailabilityQuery(canOrder);
   const createOrder = useCreateOrderMutation();
+  const queryClient = useQueryClient();
+  // A sale on another waiter's tablet, a manager restocking, or a
+  // cancellation all move stock — refresh OUT OF STOCK state the instant it
+  // happens. The queries' own polling is the fallback when the socket is down.
+  const socket = useSocket();
+  useEffect(() => {
+    if (!socket) return;
+    const refresh = () => queryClient.invalidateQueries({ queryKey: ["menu"] });
+    socket.on("stock.changed", refresh);
+    socket.on("order.created", refresh);
+    return () => {
+      socket.off("stock.changed", refresh);
+      socket.off("order.created", refresh);
+    };
+  }, [socket, queryClient]);
+  const [stockNotice, setStockNotice] = useState<string | null>(null);
 
-  const [cart, dispatch] = useReducer(cartReducer, []);
+  const cartKey = user && id ? `bitbladi.cart.${user.id}.${id}` : null;
+  const [cart, dispatch] = useReducer(cartReducer, cartKey, loadCart);
+  useEffect(() => {
+    saveCart(cartKey, cart);
+  }, [cartKey, cart]);
   const [search, setSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState<string>(ALL_CATEGORIES);
   const [justSentOrder, setJustSentOrder] = useState<OrderDto | null>(null);
@@ -403,6 +518,20 @@ export function TableOrderPage() {
     return map;
   }, [menu.data]);
 
+  // Sellable count per stock-tracked dish; a dish missing from both sources
+  // doesn't track stock (unlimited). The live availability endpoint wins;
+  // the menu's own isOutOfStock flag covers the moment before it loads.
+  const availableById = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const category of menu.data ?? []) {
+      for (const item of category.items) {
+        if (item.isOutOfStock) map.set(item.id, 0);
+      }
+    }
+    for (const row of availability.data ?? []) map.set(row.menuItemId, row.availableQuantity);
+    return map;
+  }, [menu.data, availability.data]);
+
   const filteredCategories = useMemo(() => {
     if (!menu.data) return [];
     const query = search.trim().toLowerCase();
@@ -418,6 +547,61 @@ export function TableOrderPage() {
   }, [menu.data, search, selectedCategory]);
 
   const cartTotal = cart.reduce((sum, line) => sum + moneyToDisplayNumber(line.price) * line.quantity, 0);
+
+  /** null = not stock-tracked, never runs out. */
+  function availableQty(menuItemId: string): number | null {
+    return availableById.has(menuItemId) ? availableById.get(menuItemId)! : null;
+  }
+
+  /**
+   * Checked when an item is added (and again, authoritatively, by the
+   * server on Send): an out-of-stock dish can't go in the cart, and the
+   * cart can't hold more than is left.
+   */
+  function tryAdd(item: MenuItemDto) {
+    const available = availableQty(item.id);
+    const inCart = cart.find((line) => line.menuItemId === item.id)?.quantity ?? 0;
+    if (available !== null && available < 1) {
+      setStockNotice(`${item.name} is out of stock.`);
+      return;
+    }
+    if (available !== null && inCart >= available) {
+      setStockNotice(`Only ${available} ${item.name} left — this order already has ${inCart}.`);
+      return;
+    }
+    if (inCart >= MAX_ORDER_ITEM_QUANTITY) {
+      setStockNotice(`Up to ${MAX_ORDER_ITEM_QUANTITY} of one item per order.`);
+      return;
+    }
+    setStockNotice(null);
+    dispatch({ type: "add", item });
+  }
+
+  function tryIncrement(menuItemId: string, name: string, quantity: number) {
+    if (quantity >= MAX_ORDER_ITEM_QUANTITY) {
+      setStockNotice(`Up to ${MAX_ORDER_ITEM_QUANTITY} of one item per order.`);
+      return;
+    }
+    const available = availableQty(menuItemId);
+    if (available !== null && quantity >= available) {
+      setStockNotice(available < 1 ? `${name} is out of stock.` : `Only ${available} ${name} left.`);
+      return;
+    }
+    setStockNotice(null);
+    dispatch({ type: "increment", menuItemId });
+  }
+
+  // Stock can run out after an item went into the cart (another waiter sold
+  // the last one) — the cart says so, and Send stays disabled until fixed.
+  const cartStockProblems = cart.flatMap((line) => {
+    const available = availableQty(line.menuItemId);
+    if (available === null || line.quantity <= available) return [];
+    return [
+      available < 1
+        ? `${line.name} is out of stock.`
+        : `Only ${available} ${line.name} left — the order has ${line.quantity}.`,
+    ];
+  });
 
   async function handleSendOrder() {
     setJustSentOrder(null);
@@ -435,8 +619,12 @@ export function TableOrderPage() {
       dispatch({ type: "clear" });
       setKitchenNote("");
       setJustSentOrder(result.order);
-    } catch {
-      // error surfaced below via createOrder.error
+    } catch (err) {
+      // Error text is surfaced below via createOrder.error. If the server
+      // refused for stock, this screen's picture of stock is stale — refresh it.
+      if (err instanceof ApiError && err.code === "OUT_OF_STOCK") {
+        queryClient.invalidateQueries({ queryKey: ["menu"] });
+      }
     }
   }
 
@@ -586,6 +774,21 @@ export function TableOrderPage() {
               <div className="min-w-0 flex-1">
                 <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">Menu</h2>
 
+                {stockNotice && (
+                  <div
+                    className="mb-3 flex items-start justify-between gap-3 rounded-lg border border-red-300 bg-red-50 px-3 py-2.5 text-sm font-semibold text-red-800"
+                    role="alert"
+                  >
+                    <span>{stockNotice}</span>
+                    <button
+                      className="shrink-0 text-xs font-medium text-red-700 underline"
+                      onClick={() => setStockNotice(null)}
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
+
                 {/* Same category list, as a natural-scroll pill row — narrow
                     screens only, no visible scroll arrows. */}
                 <div
@@ -653,13 +856,35 @@ export function TableOrderPage() {
                       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-4">
                         {category.items.map((item) => {
                           const lineQty = cart.find((line) => line.menuItemId === item.id)?.quantity ?? 0;
+                          const available = availableQty(item.id);
+                          // Stays in its category so staff know it's normally sold —
+                          // only the selling action is disabled.
+                          // Stock at or below zero (not enough for one sale) = LOCKED:
+                          // a truly disabled button — no click, no add, no focus-select.
+                          // It unlocks by itself the moment stock is recorded again.
+                          const outOfStock = available !== null && available < 1;
+                          const atLimit = available !== null && !outOfStock && lineQty >= available;
                           return (
                             <button
                               key={item.id}
-                              onClick={() => dispatch({ type: "add", item })}
-                              className="group relative overflow-hidden rounded-xl border border-soft-sage bg-white text-left shadow-sm transition hover:-translate-y-0.5 hover:border-sage-green hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sage-green"
+                              type="button"
+                              onClick={() => tryAdd(item)}
+                              disabled={outOfStock}
+                              aria-disabled={outOfStock || atLimit}
+                              aria-label={outOfStock ? `${item.name} — locked, out of stock` : undefined}
+                              title={outOfStock ? "Out of stock — locked until stock is added" : undefined}
+                              data-locked={outOfStock ? "true" : undefined}
+                              className={`group relative overflow-hidden rounded-xl border text-left shadow-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sage-green ${
+                                outOfStock
+                                  ? "pointer-events-none cursor-not-allowed select-none border-red-200 bg-neutral-100"
+                                  : "border-soft-sage bg-white hover:-translate-y-0.5 hover:border-sage-green hover:shadow-md"
+                              }`}
                             >
-                              <span className="block aspect-[4/3] w-full overflow-hidden bg-soft-sage/15">
+                              <span
+                                className={`block aspect-[4/3] w-full overflow-hidden bg-soft-sage/15 ${
+                                  outOfStock ? "opacity-40 grayscale" : ""
+                                }`}
+                              >
                                 <MenuItemImage
                                   imageUrl={item.imageUrl}
                                   categoryName={category.name}
@@ -668,21 +893,51 @@ export function TableOrderPage() {
                                   iconClassName="h-8 w-8 text-sage-green"
                                 />
                               </span>
-                              <span
-                                aria-hidden="true"
-                                className="absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-full bg-white text-sage-green shadow-sm transition group-hover:bg-sage-green group-hover:text-white"
-                              >
-                                {lineQty > 0 ? (
-                                  <span className="text-xs font-bold">{lineQty}</span>
-                                ) : (
-                                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.4} strokeLinecap="round">
-                                    <path d="M12 5v14M5 12h14" />
+                              {outOfStock ? (
+                                <span className="absolute inset-x-2 top-1/3 flex -translate-y-1/2 items-center justify-center gap-1.5 rounded-md bg-red-600 px-2 py-1.5 text-xs font-extrabold uppercase tracking-wider text-white shadow-md">
+                                  <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.6} strokeLinecap="round" strokeLinejoin="round">
+                                    <rect x="5" y="11" width="14" height="10" rx="2" />
+                                    <path d="M8 11V7a4 4 0 0 1 8 0v4" />
                                   </svg>
-                                )}
-                              </span>
+                                  Out of stock
+                                </span>
+                              ) : (
+                                <span
+                                  aria-hidden="true"
+                                  className={`absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-full shadow-sm transition ${
+                                    atLimit
+                                      ? "bg-neutral-200 text-neutral-400"
+                                      : "bg-white text-sage-green group-hover:bg-sage-green group-hover:text-white"
+                                  }`}
+                                >
+                                  {lineQty > 0 ? (
+                                    <span className="text-xs font-bold">{lineQty}</span>
+                                  ) : (
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.4} strokeLinecap="round">
+                                      <path d="M12 5v14M5 12h14" />
+                                    </svg>
+                                  )}
+                                </span>
+                              )}
                               <span className="block px-2.5 py-2">
-                                <span className="block truncate text-sm font-medium text-neutral-800">{item.name}</span>
+                                <span
+                                  className={`block truncate text-sm font-medium ${outOfStock ? "text-neutral-500" : "text-neutral-800"}`}
+                                >
+                                  {item.name}
+                                </span>
                                 <span className="block text-xs font-semibold text-neutral-500">{formatMoney(item.price)}</span>
+                                {outOfStock ? (
+                                  <span className="mt-0.5 block text-[11px] font-bold uppercase text-red-700">
+                                    🔒 Out of stock
+                                  </span>
+                                ) : (
+                                  available !== null &&
+                                  available <= 5 && (
+                                    <span className="mt-0.5 block text-[11px] font-semibold text-amber-700">
+                                      Only {available} left
+                                    </span>
+                                  )
+                                )}
                               </span>
                             </button>
                           );
@@ -717,13 +972,19 @@ export function TableOrderPage() {
             </div>
           )}
 
-          {createOrder.isError && (
-            <p className="mb-3 rounded-lg bg-red-50 p-3 text-sm text-red-700" role="alert">
-              {createOrder.error instanceof ApiError
-                ? createOrder.error.message
-                : "Couldn't send the order. Please try again."}
-            </p>
-          )}
+          {createOrder.isError &&
+            (createOrder.error instanceof ApiError && createOrder.error.code === "OUT_OF_STOCK" ? (
+              <div className="mb-3 rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-800" role="alert">
+                <p className="font-bold">Cannot send order</p>
+                <p className="mt-1">{createOrder.error.message.replace(/^Cannot send order\.\s*/, "")}</p>
+              </div>
+            ) : (
+              <p className="mb-3 rounded-lg bg-red-50 p-3 text-sm text-red-700" role="alert">
+                {createOrder.error instanceof ApiError
+                  ? createOrder.error.message
+                  : "Couldn't send the order. Please try again."}
+              </p>
+            ))}
 
           {cart.length === 0 ? (
             <p className="text-sm text-neutral-500">No items yet. Tap a menu item to add it.</p>
@@ -762,8 +1023,13 @@ export function TableOrderPage() {
                           <span className="w-6 text-center text-sm font-medium">{line.quantity}</span>
                           <button
                             aria-label={`Increase ${line.name} quantity`}
-                            onClick={() => dispatch({ type: "increment", menuItemId: line.menuItemId })}
-                            className="flex h-7 w-7 items-center justify-center text-neutral-600 hover:bg-soft-sage/30"
+                            onClick={() => tryIncrement(line.menuItemId, line.name, line.quantity)}
+                            disabled={(() => {
+                              if (line.quantity >= MAX_ORDER_ITEM_QUANTITY) return true;
+                              const available = availableQty(line.menuItemId);
+                              return available !== null && line.quantity >= available;
+                            })()}
+                            className="flex h-7 w-7 items-center justify-center text-neutral-600 hover:bg-soft-sage/30 disabled:cursor-not-allowed disabled:text-neutral-300 disabled:hover:bg-transparent"
                           >
                             +
                           </button>
@@ -798,6 +1064,17 @@ export function TableOrderPage() {
                           className="mt-2 min-h-9 w-full rounded-md border border-soft-sage bg-soft-sage/10 px-2 py-1 text-sm focus:outline-none focus:ring-2 focus:ring-sage-green"
                         />
                       )}
+                      {(() => {
+                        const available = availableQty(line.menuItemId);
+                        if (available === null || line.quantity <= available) return null;
+                        return (
+                          <p className="mt-1.5 text-xs font-bold text-red-700" role="alert">
+                            {available < 1
+                              ? "OUT OF STOCK — remove it from the order"
+                              : `Only ${available} left — reduce the quantity`}
+                          </p>
+                        );
+                      })()}
                     </div>
                   </div>
                 );
@@ -821,11 +1098,23 @@ export function TableOrderPage() {
                 <span className="text-lg font-semibold text-burgundy">{formatMoney(cartTotal)}</span>
               </div>
 
+              {cartStockProblems.length > 0 && (
+                <div className="rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-800" role="alert">
+                  <p className="font-bold">Cannot send order</p>
+                  {cartStockProblems.map((problem) => (
+                    <p key={problem} className="mt-1">
+                      {problem}
+                    </p>
+                  ))}
+                  <p className="mt-1 text-xs">Please remove it from the order or reduce the quantity.</p>
+                </div>
+              )}
+
               <Button
                 variant="primary"
                 className="w-full"
                 onClick={handleSendOrder}
-                disabled={createOrder.isPending}
+                disabled={createOrder.isPending || cartStockProblems.length > 0}
               >
                 {createOrder.isPending ? "Sending..." : "Send Order"}
               </Button>
@@ -837,11 +1126,8 @@ export function TableOrderPage() {
         )}
       </div>
 
-      {previewOrder && table.data && (
-        <KotPreviewOverlay
-          order={toKotView(previewOrder, table.data)}
-          onBack={() => setPreviewOrder(null)}
-        />
+      {previewOrder?.kitchenOrderId && (
+        <KotPreview order={previewOrder} canRetry={canOrder} onBack={() => setPreviewOrder(null)} />
       )}
     </PageContainer>
   );

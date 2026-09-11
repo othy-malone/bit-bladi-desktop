@@ -11,8 +11,11 @@ prisma/dev.db-journal
 prisma/*.db
 prisma/*.db-journal
 
-# Local DB backups (scripts/backup-db.mjs)
+# Local DB backups (made by the server's backupService — never commit data)
 backups/
+
+# TypeScript incremental-build caches (regenerated on every build)
+*.tsbuildinfo
 
 # Logs
 *.log

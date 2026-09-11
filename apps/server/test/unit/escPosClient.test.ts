@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import net from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -129,16 +130,38 @@ describe("sendToNetworkPrinter", () => {
     expect(result.reason).toBeTruthy();
   });
 
-  it("times out rather than hanging forever against an unreachable address", async () => {
-    // A non-routable address (TEST-NET-1, RFC 5737) that will never
-    // complete a TCP handshake — proves the printer settings page's
-    // own workflow ("Amount paid" style wait) can't hang the request
-    // indefinitely on a wrong/unreachable printer IP.
+  it("times out rather than hanging forever when the printer never answers", async () => {
+    // A socket that never connects stands in for a wrong/unreachable
+    // printer IP. (This test used to dial a TEST-NET address, which made it
+    // depend on the machine's network — some networks answer it — and it
+    // failed about half the time. Production hardening L3.)
+    class NeverConnects extends EventEmitter {
+      connect() {
+        return this;
+      }
+      write() {
+        return true;
+      }
+      end() {
+        return this;
+      }
+      destroy() {
+        return this;
+      }
+    }
     const start = Date.now();
-    const result = await sendToNetworkPrinter("192.0.2.1", 9100, buildTicketPayload("test"), 300);
+    const result = await sendToNetworkPrinter(
+      "printer.invalid",
+      9100,
+      buildTicketPayload("test"),
+      300,
+      () => new NeverConnects() as unknown as net.Socket
+    );
     const elapsed = Date.now() - start;
 
     expect(result.success).toBe(false);
+    expect(result.reason).toMatch(/Timed out/);
+    expect(elapsed).toBeGreaterThanOrEqual(250);
     expect(elapsed).toBeLessThan(2000);
   });
 });

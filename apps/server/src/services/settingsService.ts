@@ -1,16 +1,27 @@
 import { prisma } from "../lib/prisma.js";
-import type { RestaurantSettingsDto } from "@bit-bladi/types";
+import type { RestaurantSettings } from "@prisma/client";
+import type { ReceiptPriceMode, RestaurantSettingsDto } from "@bit-bladi/types";
 import type { UpdateSettingsInput } from "@bit-bladi/validation";
 import { recordAuditLog } from "./auditService.js";
 import type { RequestContext } from "./authService.js";
 
-function toDto(settings: { name: string; phone: string; address: string; hours: string; socials: string }): RestaurantSettingsDto {
+/**
+ * The public settings shape. The backup folder (backupCopyDir) is
+ * deliberately NOT in here — GET /settings needs no sign-in, and where the
+ * restaurant keeps its backups is a manager-only detail (see
+ * backupService.getBackupStatus).
+ */
+function toDto(settings: RestaurantSettings): RestaurantSettingsDto {
   return {
     name: settings.name,
     phone: settings.phone,
     address: settings.address,
     hours: JSON.parse(settings.hours),
     socials: JSON.parse(settings.socials),
+    kotShowLogo: settings.kotShowLogo,
+    receiptPriceMode: settings.receiptPriceMode === "UNIT_PRICE" ? "UNIT_PRICE" : ("LINE_TOTAL" as ReceiptPriceMode),
+    idleLogoutMinutes: settings.idleLogoutMinutes,
+    businessDayWarnHours: settings.businessDayWarnHours,
   };
 }
 
@@ -48,6 +59,11 @@ export async function updateSettings(
       address: input.address,
       hours: nextHours,
       socials: nextSocials,
+      kotShowLogo: input.kotShowLogo,
+      receiptPriceMode: input.receiptPriceMode,
+      backupCopyDir: input.backupCopyDir,
+      idleLogoutMinutes: input.idleLogoutMinutes,
+      businessDayWarnHours: input.businessDayWarnHours,
     },
   });
 
@@ -56,8 +72,8 @@ export async function updateSettings(
     action: "SETTINGS_UPDATED",
     entityType: "RestaurantSettings",
     entityId: "default",
-    oldValue: toDto(existing),
-    newValue: toDto(updated),
+    oldValue: { ...toDto(existing), backupCopyDir: existing.backupCopyDir },
+    newValue: { ...toDto(updated), backupCopyDir: updated.backupCopyDir },
     ip: ctx.ip,
     userAgent: ctx.userAgent,
   });

@@ -6,22 +6,41 @@ export class ApiError extends Error {
   constructor(
     public status: number,
     public code: string,
-    message: string
+    message: string,
+    /** Any extra fields the server sent with the error, e.g. retryAfterSeconds on a sign-in pause. */
+    public details?: Record<string, unknown>
   ) {
     super(message);
   }
 }
+
+export const NETWORK_ERROR_MESSAGE =
+  "Unable to connect to the POS service. Please check that the POS service is running.";
 
 // `fetch` itself throws (a plain TypeError, not ApiError) when the request
 // never got a response at all — refused connection, DNS failure, etc. —
 // as opposed to the server responding with an error status. Callers (e.g.
 // LoginPage) need to tell these apart: showing "Incorrect PIN" for what's
 // actually "can't reach the server" sent people chasing the wrong problem.
-export class NetworkError extends Error {
+// It IS an ApiError too (status 0), so every screen that shows an ApiError's
+// message shows this clear one instead of its own vague fallback.
+export class NetworkError extends ApiError {
   constructor(cause: unknown) {
-    super("Could not reach the server");
+    super(0, "NETWORK_ERROR", NETWORK_ERROR_MESSAGE);
     this.cause = cause;
   }
+}
+
+type ErrorBody = { error?: { code?: string; message?: string; [key: string]: unknown } } | null;
+
+function toApiError(status: number, json: ErrorBody): ApiError {
+  const { code, message, ...details } = json?.error ?? {};
+  return new ApiError(
+    status,
+    code ?? "UNKNOWN",
+    message ?? `The POS service returned an unexpected response (HTTP ${status}). Please try again.`,
+    Object.keys(details).length ? details : undefined
+  );
 }
 
 export interface RequestOptions {
@@ -67,10 +86,10 @@ async function apiRequestViaTauri<T>(path: string, options: RequestOptions): Pro
     return undefined as T;
   }
 
-  const json = result.body as { data?: T; error?: { code?: string; message?: string } } | null;
+  const json = result.body as ({ data?: T } & ErrorBody) | null;
 
   if (result.status < 200 || result.status >= 300) {
-    throw new ApiError(result.status, json?.error?.code ?? "UNKNOWN", json?.error?.message ?? "Request failed");
+    throw toApiError(result.status, json);
   }
 
   return json?.data as T;
@@ -99,7 +118,7 @@ async function apiRequestViaFetch<T>(path: string, options: RequestOptions): Pro
   const json = await res.json().catch(() => null);
 
   if (!res.ok) {
-    throw new ApiError(res.status, json?.error?.code ?? "UNKNOWN", json?.error?.message ?? "Request failed");
+    throw toApiError(res.status, json);
   }
 
   return json.data as T;

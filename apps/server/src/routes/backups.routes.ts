@@ -7,6 +7,7 @@ import * as backupController from "../controllers/backupController.js";
 const router = Router();
 const canManageBackup = requireRole(...ROLE_PERMISSIONS.MANAGE_BACKUP);
 
+router.get("/status", requireAuth, canManageBackup, asyncHandler(backupController.backupStatusHandler));
 router.get("/", requireAuth, canManageBackup, asyncHandler(backupController.listBackupsHandler));
 router.post("/", requireAuth, canManageBackup, asyncHandler(backupController.createBackupHandler));
 

@@ -6,13 +6,40 @@ import * as businessDayRepository from "../repositories/businessDayRepository.js
 import { recordAuditLog } from "./auditService.js";
 import { createBackupSafely } from "./backupService.js";
 import { computeCashWindow } from "./financeAnalyticsService.js";
+import { moneyReceivedByMethod } from "./paymentTotals.js";
 import { toBusinessDayDto } from "./mappers.js";
 import type { RequestContext } from "./authService.js";
-import type { PaymentMethodCode } from "@bit-bladi/types";
+import type { BusinessDayStatusDto, PaymentMethodCode } from "@bit-bladi/types";
 
 export async function getCurrent() {
   const day = await businessDayRepository.findCurrent();
   return day ? toBusinessDayDto(day) : null;
+}
+
+/**
+ * What every screen shows (production hardening H1): whether a business day
+ * is open, since when, and whether it has been open longer than Settings →
+ * businessDayWarnHours. Nothing is ever closed automatically — closing counts
+ * the cash, which needs a person.
+ */
+export async function getStatus(): Promise<BusinessDayStatusDto> {
+  const [day, settings] = await Promise.all([
+    businessDayRepository.findCurrent(),
+    prisma.restaurantSettings.findUnique({ where: { id: "default" } }),
+  ]);
+  const warnAfterHours = settings?.businessDayWarnHours ?? 18;
+  if (!day) {
+    return { isOpen: false, openedAt: null, openedByName: null, hoursOpen: null, warnAfterHours, isOverdue: false };
+  }
+  const hoursOpen = (Date.now() - day.openedAt.getTime()) / 3_600_000;
+  return {
+    isOpen: true,
+    openedAt: day.openedAt.toISOString(),
+    openedByName: day.openedBy.name,
+    hoursOpen: Math.round(hoursOpen * 10) / 10,
+    warnAfterHours,
+    isOverdue: hoursOpen > warnAfterHours,
+  };
 }
 
 export async function getById(id: string) {
@@ -62,17 +89,15 @@ export async function close(managerId: string, ctx: RequestContext, actualCashCo
 
   const closingAt = new Date();
 
-  const payments = await prisma.payment.findMany({
-    where: { createdAt: { gte: day.openedAt, lte: closingAt }, voidedAt: null },
-    include: { method: true },
-  });
-
-  const totals: Record<PaymentMethodCode, number> = { CASH: 0, MPESA: 0, CARD: 0 };
-  for (const payment of payments) {
-    const code = payment.method.code as PaymentMethodCode;
-    totals[code] += Number(payment.amount);
-  }
-  const grandTotal = totals.CASH + totals.MPESA + totals.CARD;
+  // Money actually received per method: tendered − change, less completed
+  // refunds — the same figures the cash window below and every report use.
+  const money = await moneyReceivedByMethod({ gte: day.openedAt, lte: closingAt });
+  const totals: Record<PaymentMethodCode, number> = {
+    CASH: money.CASH.net,
+    MPESA: money.MPESA.net,
+    CARD: money.CARD.net,
+  };
+  const grandTotal = money.total.net;
 
   const cashWindow = await computeCashWindow(day, closingAt);
   const cashDifference = actualCashCounted !== null ? actualCashCounted - cashWindow.expectedCash : null;
@@ -86,6 +111,10 @@ export async function close(managerId: string, ctx: RequestContext, actualCashCo
     actualCashCounted,
     cashDifference,
   });
+
+  if (!updated) {
+    throw AppError.conflict("This business day has already been closed.");
+  }
 
   await recordAuditLog({
     userId: managerId,
@@ -101,7 +130,7 @@ export async function close(managerId: string, ctx: RequestContext, actualCashCo
   // thing this always-on server has to a "quiet moment" — so this is where
   // an automatic backup fires. Not awaited: a slow or failing backup must
   // never delay or break the close response the cashier/manager is waiting on.
-  void createBackupSafely();
+  void createBackupSafely("DAY_CLOSE");
 
   return toBusinessDayDto(updated);
 }

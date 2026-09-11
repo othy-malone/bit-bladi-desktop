@@ -40,7 +40,7 @@ export function ReportsPage() {
   usePageHeader(
     <div className="flex w-full items-center justify-between">
       <h1 className="text-base font-semibold text-neutral-800">Reports</h1>
-      <Button variant="secondary" onClick={() => window.print()}>
+      <Button variant="secondary" className="print:hidden" onClick={() => window.print()}>
         Print
       </Button>
     </div>
@@ -51,7 +51,7 @@ export function ReportsPage() {
   const cancellations = useCancellationReportQuery();
 
   return (
-    <PageContainer>
+    <PageContainer wide>
       <section className="mb-6 rounded-lg border border-soft-sage bg-white shadow-sm p-4">
         <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">Product Report</h2>
         <SectionBody
@@ -60,24 +60,26 @@ export function ReportsPage() {
           isEmpty={!products.data?.length}
           emptyMessage="No sales yet today."
         >
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="text-left text-neutral-500">
-                <th className="pb-1">Item</th>
-                <th className="pb-1 text-right">Qty Sold</th>
-                <th className="pb-1 text-right">Revenue</th>
-              </tr>
-            </thead>
-            <tbody>
-              {products.data?.map((row) => (
-                <tr key={row.name} className="border-t border-soft-sage/60">
-                  <td className="py-1">{row.name}</td>
-                  <td className="py-1 text-right">{row.quantitySold}</td>
-                  <td className="py-1 text-right">{formatMoney(row.revenue)}</td>
+          <div className="overflow-x-auto print:overflow-visible">
+            <table className="w-full min-w-[420px] text-sm">
+              <thead>
+                <tr className="text-left text-neutral-500">
+                  <th className="pb-1 pr-4">Item</th>
+                  <th className="pb-1 text-right">Qty Sold</th>
+                  <th className="pb-1 text-right">Revenue</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {products.data?.map((row) => (
+                  <tr key={row.name} className="border-t border-soft-sage/60">
+                    <td className="whitespace-nowrap py-1 pr-4">{row.name}</td>
+                    <td className="py-1 text-right">{row.quantitySold}</td>
+                    <td className="py-1 text-right">{formatMoney(row.revenue)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </SectionBody>
       </section>
 

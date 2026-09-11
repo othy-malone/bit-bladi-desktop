@@ -2,6 +2,7 @@ import PDFDocument from "pdfkit";
 import type { Response } from "express";
 import { formatMoney } from "@bit-bladi/types";
 import type { ShiftReportDto } from "@bit-bladi/types";
+import { drawLogo } from "./logoPath.js";
 
 /** Final shift report — screen view is the JSON DTO itself; this is the PDF export/print copy (mirrors BusinessDayPdf.ts). */
 export function streamShiftReportPdf(res: Response, report: ShiftReportDto) {
@@ -11,7 +12,9 @@ export function streamShiftReportPdf(res: Response, report: ShiftReportDto) {
   res.setHeader("Content-Disposition", `inline; filename="shift-${shift.shiftNumber}-report.pdf"`);
   doc.pipe(res);
 
-  // Standard PDF fonts can't shape Arabic script (see ReceiptPdf.ts) — the
+  drawLogo(doc, 70);
+
+  // Standard PDF fonts can't shape Arabic script (see DocumentPdf.ts) — the
   // Arabic name is left to the plain-text printer ticket in PrinterService.ts.
   doc.fontSize(16).text("BIT BLADI — Final Shift Report", { align: "center" });
   doc.moveDown();

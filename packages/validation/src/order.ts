@@ -1,8 +1,15 @@
 import { z } from "zod";
+import { MAX_ORDER_ITEM_QUANTITY } from "@bit-bladi/types";
 
 export const orderItemInputSchema = z.object({
   menuItemId: z.string().uuid(),
-  quantity: z.number().int().positive(),
+  // 1–99 per line (production hardening M1): a mistyped 1000 no longer
+  // becomes a real order, bill and stock deduction. The cart applies the same limit.
+  quantity: z
+    .number()
+    .int()
+    .positive()
+    .max(MAX_ORDER_ITEM_QUANTITY, `At most ${MAX_ORDER_ITEM_QUANTITY} of one item per order`),
   notes: z.string().trim().max(280).optional(),
 });
 

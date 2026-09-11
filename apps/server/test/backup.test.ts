@@ -1,4 +1,6 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -139,5 +141,115 @@ describe("Backups", () => {
     expect(remaining).toHaveLength(30);
     expect(remaining).not.toContain(fakeNames[0]); // the oldest one was pruned
     expect(remaining).toContain(created.body.data.fileName); // the newest one survives
+  });
+});
+
+describe("Automatic, verified backups with an off-PC copy (production hardening C1)", () => {
+  const sha = (file: string) => crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+
+  async function setCopyDir(value: string) {
+    const res = await request(app)
+      .patch("/api/v1/settings")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ backupCopyDir: value });
+    expect(res.status).toBe(200);
+  }
+
+  async function backupNow() {
+    const res = await request(app).post("/api/v1/backups").set("Authorization", `Bearer ${managerToken}`);
+    expect(res.status).toBe(201);
+    createdBackupPaths.push(path.join(await liveDbDir(), "backups", res.body.data.fileName));
+    return res.body.data as { fileName: string; sizeBytes: number };
+  }
+
+  beforeAll(async () => {
+    // Same row settings.test.ts creates — whichever file runs first, both see the same settings.
+    await prisma.restaurantSettings.upsert({
+      where: { id: "default" },
+      update: {},
+      create: {
+        id: "default",
+        name: "Bit Bladi",
+        phone: "+254 700 000000",
+        address: "Nairobi, Kenya",
+        hours: JSON.stringify({ mon: "10:00-22:00" }),
+        socials: JSON.stringify({ instagram: "https://instagram.com/bitbladi" }),
+      },
+    });
+  });
+
+  afterAll(async () => {
+    await prisma.restaurantSettings.update({ where: { id: "default" }, data: { backupCopyDir: "" } });
+  });
+
+  it("records every backup: checked by SQLite, sized and fingerprinted", async () => {
+    const backup = await backupNow();
+    const run = await prisma.backupRun.findFirstOrThrow({ where: { fileName: backup.fileName } });
+    expect(run).toMatchObject({ status: "SUCCESS", verified: true, trigger: "MANUAL", copyStatus: "NOT_CONFIGURED" });
+    expect(run.sizeBytes).toBe(backup.sizeBytes);
+    expect(run.sha256).toBe(sha(path.join(await liveDbDir(), "backups", backup.fileName)));
+    // No half-written file is ever left looking like a backup.
+    expect(fs.readdirSync(path.join(await liveDbDir(), "backups")).some((f) => f.endsWith(".partial"))).toBe(false);
+  });
+
+  it("copies each backup to the configured folder, byte for byte", async () => {
+    const dest = fs.mkdtempSync(path.join(os.tmpdir(), "bitbladi-offsite-"));
+    try {
+      await setCopyDir(dest);
+      const backup = await backupNow();
+      const run = await prisma.backupRun.findFirstOrThrow({ where: { fileName: backup.fileName } });
+      expect(run.copyStatus).toBe("COPIED");
+      const copy = path.join(dest, backup.fileName);
+      expect(fs.existsSync(copy)).toBe(true);
+      expect(sha(copy)).toBe(run.sha256);
+    } finally {
+      await setCopyDir("");
+      fs.rmSync(dest, { recursive: true, force: true });
+    }
+  });
+
+  it("an unreachable folder is recorded as a failed copy, and the backup on this PC still succeeds", async () => {
+    const blocker = path.join(os.tmpdir(), `bitbladi-not-a-folder-${Date.now()}`);
+    fs.writeFileSync(blocker, "a file where a folder should be");
+    try {
+      await setCopyDir(path.join(blocker, "backups"));
+      const backup = await backupNow();
+      const run = await prisma.backupRun.findFirstOrThrow({ where: { fileName: backup.fileName } });
+      expect(run.status).toBe("SUCCESS");
+      expect(run.copyStatus).toBe("FAILED");
+      expect(run.copyError).toBeTruthy();
+    } finally {
+      await setCopyDir("");
+      fs.rmSync(blocker, { force: true });
+    }
+  });
+
+  it("refuses a relative folder path", async () => {
+    const res = await request(app)
+      .patch("/api/v1/settings")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ backupCopyDir: "backups" });
+    expect(res.status).toBe(400);
+  });
+
+  it("reports the status to managers only", async () => {
+    const res = await request(app).get("/api/v1/backups/status").set("Authorization", `Bearer ${managerToken}`);
+    expect(res.status).toBe(200);
+    expect(res.body.data.lastSuccess).not.toBeNull();
+    expect(res.body.data.isOverdue).toBe(false);
+    expect(res.body.data.retentionCount).toBe(30);
+    expect(res.body.data.scheduleHours).toBe(24);
+
+    const waiterToken = (await request(app).post("/api/v1/auth/login").send({ pin: "1702" })).body.data.accessToken;
+    const denied = await request(app).get("/api/v1/backups/status").set("Authorization", `Bearer ${waiterToken}`);
+    expect(denied.status).toBe(403);
+  });
+
+  it("the scheduler makes a backup once 24 hours have passed since the last good one", async () => {
+    const { isBackupDue } = await import("../src/services/backupService.js");
+    const hoursAgo = (h: number) => new Date(Date.now() - h * 3_600_000);
+    expect(isBackupDue(null)).toBe(true);
+    expect(isBackupDue(hoursAgo(23))).toBe(false);
+    expect(isBackupDue(hoursAgo(24.5))).toBe(true);
   });
 });

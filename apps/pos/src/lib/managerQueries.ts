@@ -3,6 +3,8 @@ import type {
   AnalyticsPeriod,
   AuditLogDto,
   BackupInfoDto,
+  BackupStatusDto,
+  BillLedgerRow,
   BusinessDayDto,
   CancellationReportRow,
   CancellationRequestDto,
@@ -13,15 +15,21 @@ import type {
   ExpenseAnalyticsDto,
   ExpenseCategoryDto,
   ExpenseDto,
+  InventoryCategoryDto,
   InventoryItemDto,
   InventoryTransactionDto,
+  ManagedCategoryDto,
+  ManagedMenuItemDto,
   MenuItemDto,
   PaginatedResponse,
   PaymentBalancesDto,
+  PaymentDiscrepancyDto,
   PaymentReportRow,
   PrinterDto,
   ProductReportRow,
   PublicUser,
+  RefundRequestDto,
+  RefundStatus,
   RestaurantSettingsDto,
   SalesAnalyticsDto,
   ShiftBalanceDto,
@@ -31,9 +39,13 @@ import type {
 } from "@bit-bladi/types";
 import type {
   ApplyDiscountInput,
+  AssignDiscrepancyInput,
+  CreateDiscrepancyInput,
+  ResolveDiscrepancyInput,
   CreateCategoryInput,
   CreateExpenseCategoryInput,
   CreateExpenseInput,
+  CreateInventoryCategoryInput,
   CreateInventoryItemInput,
   CreateMenuItemInput,
   CreatePrinterInput,
@@ -43,6 +55,7 @@ import type {
   OverrideCloseShiftInput,
   RecordInventoryTransactionInput,
   RequestCancellationInput,
+  SetMenuItemRecipeInput,
   UpdateExpenseInput,
   UpdateInventoryItemInput,
   UpdateMenuItemInput,
@@ -61,7 +74,10 @@ import { uploadMenuItemImage } from "./receiptPdf";
 
 export function useMenuManagementQuery() {
   const request = useAuthedRequest();
-  return useQuery({ queryKey: ["menu", "manage"], queryFn: () => request<CategoryDto[]>("/menu/manage") });
+  return useQuery({
+    queryKey: ["menu", "manage"],
+    queryFn: () => request<ManagedCategoryDto[]>("/menu/manage"),
+  });
 }
 
 export function useCreateCategoryMutation() {
@@ -90,6 +106,17 @@ export function useUpdateMenuItemMutation() {
   return useMutation({
     mutationFn: ({ id, input }: { id: string; input: UpdateMenuItemInput }) =>
       request<MenuItemDto>(`/menu/items/${id}`, { method: "PATCH", body: input }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["menu"] }),
+  });
+}
+
+/** Replaces a dish's whole stock recipe — an empty list unlinks it from inventory. */
+export function useSetMenuItemRecipeMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, input }: { id: string; input: SetMenuItemRecipeInput }) =>
+      request<ManagedMenuItemDto>(`/menu/items/${id}/recipe`, { method: "PATCH", body: input }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["menu"] }),
   });
 }
@@ -396,6 +423,89 @@ export function useOverrideCloseShiftMutation() {
   });
 }
 
+// ── Accountability (discrepancies, refunds, bill ledger) ─────────────
+
+export function useDiscrepanciesQuery(status?: "OPEN" | "RESOLVED") {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["discrepancies", "all", status ?? null],
+    queryFn: () => request<PaymentDiscrepancyDto[]>(`/discrepancies${status ? `?status=${status}` : ""}`),
+    refetchInterval: 20_000,
+  });
+}
+
+function useAccountabilityInvalidation() {
+  const queryClient = useQueryClient();
+  return () => {
+    queryClient.invalidateQueries({ queryKey: ["discrepancies"] });
+    queryClient.invalidateQueries({ queryKey: ["bills"] });
+    queryClient.invalidateQueries({ queryKey: ["shifts"] });
+  };
+}
+
+/** A manager recording a shortage against a bill — amounts default to the bill's own records. */
+export function useRaiseDiscrepancyMutation() {
+  const request = useAuthedRequest();
+  const invalidate = useAccountabilityInvalidation();
+  return useMutation({
+    mutationFn: (input: CreateDiscrepancyInput) =>
+      request<PaymentDiscrepancyDto>("/discrepancies", { method: "POST", body: input }),
+    onSuccess: invalidate,
+  });
+}
+
+export function useAssignDiscrepancyMutation() {
+  const request = useAuthedRequest();
+  const invalidate = useAccountabilityInvalidation();
+  return useMutation({
+    mutationFn: ({ id, input }: { id: string; input: AssignDiscrepancyInput }) =>
+      request<PaymentDiscrepancyDto>(`/discrepancies/${id}/assign`, { method: "POST", body: input }),
+    onSuccess: invalidate,
+  });
+}
+
+export function useResolveDiscrepancyMutation() {
+  const request = useAuthedRequest();
+  const invalidate = useAccountabilityInvalidation();
+  return useMutation({
+    mutationFn: ({ id, input }: { id: string; input: ResolveDiscrepancyInput }) =>
+      request<PaymentDiscrepancyDto>(`/discrepancies/${id}/resolve`, { method: "POST", body: input }),
+    onSuccess: invalidate,
+  });
+}
+
+export function useRefundsQuery(status?: RefundStatus) {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["refunds", status ?? null],
+    queryFn: () => request<RefundRequestDto[]>(`/refunds${status ? `?status=${status}` : ""}`),
+    refetchInterval: 20_000,
+  });
+}
+
+/** Manager APPROVE / REJECT — the reason is mandatory either way. */
+export function useDecideRefundMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, decision, decisionReason }: { id: string; decision: "approve" | "reject"; decisionReason: string }) =>
+      request<RefundRequestDto>(`/refunds/${id}/${decision}`, { method: "POST", body: { decisionReason } }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["refunds"] });
+      queryClient.invalidateQueries({ queryKey: ["bills"] });
+    },
+  });
+}
+
+export function useBillLedgerQuery(limit = 100) {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["bills", "ledger", limit],
+    queryFn: () => request<BillLedgerRow[]>(`/bills/ledger?limit=${limit}`),
+    refetchInterval: 30_000,
+  });
+}
+
 // ── Audit log ────────────────────────────────────────────────────────
 
 export function useAuditLogQuery(cursor: string | null) {
@@ -419,7 +529,11 @@ export function useUpdateSettingsMutation() {
   return useMutation({
     mutationFn: (input: UpdateSettingsInput) =>
       request<RestaurantSettingsDto>("/settings", { method: "PATCH", body: input }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["settings"] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["settings"] });
+      // The backup copy folder lives in settings but is shown with the backup status.
+      queryClient.invalidateQueries({ queryKey: ["backups"] });
+    },
   });
 }
 
@@ -427,7 +541,18 @@ export function useUpdateSettingsMutation() {
 
 export function useBackupsQuery() {
   const request = useAuthedRequest();
-  return useQuery({ queryKey: ["backups"], queryFn: () => request<BackupInfoDto[]>("/backups") });
+  return useQuery({ queryKey: ["backups", "list"], queryFn: () => request<BackupInfoDto[]>("/backups") });
+}
+
+/** Last good backup, last failure, off-PC copy status — refreshed every minute. */
+export function useBackupStatusQuery(enabled = true) {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["backups", "status"],
+    queryFn: () => request<BackupStatusDto>("/backups/status"),
+    enabled,
+    refetchInterval: 60_000,
+  });
 }
 
 export function useCreateBackupMutation() {
@@ -589,11 +714,33 @@ export function useVoidWithdrawalMutation() {
 
 // ── Inventory (Owner/Manager stock tracking) ────────────────────────
 
+export function useInventoryCategoriesQuery() {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["inventory", "categories"],
+    queryFn: () => request<InventoryCategoryDto[]>("/inventory/categories"),
+  });
+}
+
+export function useCreateInventoryCategoryMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: CreateInventoryCategoryInput) =>
+      request<InventoryCategoryDto>("/inventory/categories", { method: "POST", body: input }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["inventory", "categories"] }),
+  });
+}
+
 export function useInventoryItemsQuery(includeInactive = false) {
   const request = useAuthedRequest();
   return useQuery({
     queryKey: ["inventory", "items", includeInactive],
     queryFn: () => request<InventoryItemDto[]>(`/inventory/items${includeInactive ? "?includeInactive=true" : ""}`),
+    // Orders placed by waiters move these numbers without any action on
+    // this screen. The socket's inventory.updated event is the fast path;
+    // this poll is the fallback for when it can't connect (§11).
+    refetchInterval: 60_000,
   });
 }
 

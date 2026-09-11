@@ -9,10 +9,13 @@ const prisma = new PrismaClient();
  * (and rehash) before any real deployment.
  */
 const DEV_USERS = [
-  { name: "Owner Akol", email: "owner@bitbladi.dev", pin: "1111", role: "OWNER" },
-  { name: "Manager Deng", email: "manager@bitbladi.dev", pin: "2222", role: "MANAGER" },
-  { name: "Cashier Nyibol", email: "cashier@bitbladi.dev", pin: "3333", role: "CASHIER" },
-  { name: "Waiter Mary", email: "waiter@bitbladi.dev", pin: "4444", role: "WAITER" },
+  // These pass the PIN policy (packages/validation/src/pin.ts): owners and
+  // managers use 6 digits, and no repeats/runs/years — the old 1111/2222/…
+  // dev PINs would now each be forced to change at sign-in.
+  { name: "Owner Akol", email: "owner@bitbladi.dev", pin: "418263", role: "OWNER" },
+  { name: "Manager Deng", email: "manager@bitbladi.dev", pin: "527194", role: "MANAGER" },
+  { name: "Cashier Nyibol", email: "cashier@bitbladi.dev", pin: "3790", role: "CASHIER" },
+  { name: "Waiter Mary", email: "waiter@bitbladi.dev", pin: "4862", role: "WAITER" },
 ] as const;
 
 const TABLES = [

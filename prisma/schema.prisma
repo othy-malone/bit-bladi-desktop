@@ -25,14 +25,20 @@ datasource db {
 // ── Users & Auth ─────────────────────────────────────────────────────────
 
 model User {
-  id           String   @id @default(uuid())
-  name         String
-  email        String   @unique
-  pinHash      String   // staff sign in with a PIN, not a password — see authService.loginWithPin
-  role         String   // OWNER | MANAGER | CASHIER | WAITER — no kitchen account exists (§7: kitchen only ever receives a printed KOT)
-  isActive     Boolean  @default(true)
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  id        String   @id @default(uuid())
+  name      String
+  email     String   @unique
+  pinHash   String // staff sign in with a PIN, not a password — see authService.loginWithPin
+  role      String // OWNER | MANAGER | CASHIER | WAITER — no kitchen account exists (§7: kitchen only ever receives a printed KOT)
+  isActive  Boolean  @default(true)
+  // Set when this person signs in with a PIN that fails the PIN policy
+  // (packages/validation/src/pin.ts), or whose PIN was ever stored in plain
+  // text. Until they choose a new one, their session can do nothing except
+  // change the PIN (middleware/auth.ts). Only a login can detect a weak PIN —
+  // the database only ever holds the bcrypt hash.
+  mustChangePin Boolean @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   waiterOrders           Order[]                @relation("OrderWaiter")
   cashierBills           Bill[]                 @relation("BillCashier")
@@ -46,6 +52,15 @@ model User {
   businessDaysClosed     BusinessDay[]          @relation("BusinessDayClosedBy")
   paymentsTaken          Payment[]              @relation("PaymentCashier")
   paymentsVoided         Payment[]              @relation("PaymentVoidedBy")
+  paymentsConfirmed      Payment[]              @relation("PaymentConfirmedBy")
+  discrepanciesAsWaiter  PaymentDiscrepancy[]   @relation("DiscrepancyWaiter")
+  discrepanciesAsCashier PaymentDiscrepancy[]   @relation("DiscrepancyCashier")
+  discrepanciesRaised    PaymentDiscrepancy[]   @relation("DiscrepancyCreatedBy")
+  discrepanciesResolved  PaymentDiscrepancy[]   @relation("DiscrepancyResolvedBy")
+  discrepanciesAssigned  PaymentDiscrepancy[]   @relation("DiscrepancyAssignedBy")
+  refundsRequested       RefundRequest[]        @relation("RefundRequestedBy")
+  refundsDecided         RefundRequest[]        @relation("RefundDecidedBy")
+  refundsCompleted       RefundRequest[]        @relation("RefundCompletedBy")
   shiftsAsCashier        CashierShift[]         @relation("ShiftCashier")
   shiftsClosed           CashierShift[]         @relation("ShiftClosedBy")
   shiftsOverridden       CashierShift[]         @relation("ShiftOverrideBy")
@@ -81,6 +96,44 @@ model RestaurantSettings {
   address String @default("")
   hours   String @default("{}") // JSON string: { mon: "10:00-22:00", ... }
   socials String @default("{}") // JSON string: { instagram: "...", facebook: "..." }
+  // Printed-document options a manager can change (Settings → Printed documents).
+  // Off by default: the KOT is a kitchen working slip, and the owner asked
+  // for the logo on every document except it (2026-09-11).
+  kotShowLogo      Boolean @default(false)
+  // What the receipt/bill "Price" column shows for a line: LINE_TOTAL
+  // (qty × unit price — the column adds up to the Subtotal) or UNIT_PRICE.
+  receiptPriceMode String  @default("LINE_TOTAL")
+  // Where every automatic/manual backup is ALSO copied, so a dead disk on
+  // this PC doesn't take the only copies with it — a USB drive, a network
+  // share or a cloud-synced folder. Empty = not configured (backups still
+  // run, but only onto this PC's own disk, and the status says so).
+  backupCopyDir        String @default("")
+  // Shared terminal: sign out after this many minutes with no activity.
+  idleLogoutMinutes    Int    @default(15)
+  // Warn every screen when the open business day is older than this.
+  businessDayWarnHours Int    @default(18)
+}
+
+// One row per backup attempt — automatic, manual or after closing the day —
+// so success AND failure are both on record (backupService.ts).
+model BackupRun {
+  id         String    @id @default(uuid())
+  trigger    String // SCHEDULED | MANUAL | DAY_CLOSE
+  status     String // SUCCESS | FAILED
+  startedAt  DateTime  @default(now())
+  finishedAt DateTime?
+  fileName   String?
+  sizeBytes  Int?
+  sha256     String?
+  // PRAGMA integrity_check passed on the finished backup file.
+  verified   Boolean   @default(false)
+  error      String?
+  copyStatus String    @default("NOT_CONFIGURED") // NOT_CONFIGURED | COPIED | FAILED
+  copyPath   String?
+  copyError  String?
+
+  @@index([startedAt])
+  @@index([status])
 }
 
 // ── Tables ────────────────────────────────────────────────────────────
@@ -103,13 +156,13 @@ model RestaurantTable {
 }
 
 model TableSession {
-  id               String          @id @default(uuid())
-  tableId          String
-  table            RestaurantTable @relation(fields: [tableId], references: [id])
-  openedAt         DateTime        @default(now())
-  closedAt         DateTime?
-  openedById       String
-  openedBy         User            @relation("SessionOpenedBy", fields: [openedById], references: [id])
+  id                  String          @id @default(uuid())
+  tableId             String
+  table               RestaurantTable @relation(fields: [tableId], references: [id])
+  openedAt            DateTime        @default(now())
+  closedAt            DateTime?
+  openedById          String
+  openedBy            User            @relation("SessionOpenedBy", fields: [openedById], references: [id])
   // The waiter's pre-payment bill printout. First print is silent; any
   // print after that is a reprint and requires the waiter to confirm on
   // screen first (§11) — mirrors Receipt.reprintCount below. billPrintedAt
@@ -121,14 +174,20 @@ model TableSession {
   // mirroring KitchenOrder.printFailedAt/printFailReason — an honest-fail
   // signal distinct from "was an attempt made", same as everywhere else in
   // this app that talks to real printer hardware.
-  billPrintedAt      DateTime?
-  billPrintedById    String?
-  billPrintedBy      User?           @relation("SessionBillPrintedBy", fields: [billPrintedById], references: [id])
-  billReprintCount   Int             @default(0)
-  billPrintFailedAt  DateTime?
+  billPrintedAt       DateTime?
+  billPrintedById     String?
+  billPrintedBy       User?           @relation("SessionBillPrintedBy", fields: [billPrintedById], references: [id])
+  billReprintCount    Int             @default(0)
+  billPrintFailedAt   DateTime?
   billPrintFailReason String?
-  orders           Order[]
-  bills            Bill[]
+  // The Bill # printed on the waiter's bill. The Bill row itself is only
+  // created later, when a cashier opens it — so the number is reserved from
+  // the same "bill_number" counter at first print and the Bill then takes it
+  // (billService.getOrCreateBillForTable). Keeps the printed bill, every
+  // reprint/preview and the cashier's bill on one permanent number.
+  billNumber          Int?            @unique
+  orders              Order[]
+  bills               Bill[]
 
   @@index([tableId])
   @@index([closedAt])
@@ -157,6 +216,14 @@ model MenuItem {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
+  // What selling this dish draws down, as a recipe of one or more stock
+  // items (§ recipe support, 2026-09-10 — replaced the original single
+  // inventoryItemId/unitsPerSale pair, whose rows were migrated into
+  // MenuItemIngredient as one-line recipes). A dish with no ingredient
+  // rows sells exactly as it always has and writes no inventory rows at
+  // all, which is what keeps this opt-in per dish.
+  ingredients MenuItemIngredient[]
+
   modifiers  MenuItemModifier[]
   orderItems OrderItem[]
 
@@ -164,10 +231,33 @@ model MenuItem {
   @@index([categoryId])
 }
 
+// One line of a dish's recipe: how much of one stock item a single sale of
+// that dish consumes. A drink is a one-line recipe (1 Water → 1 bottle of
+// water); Fresh Juice is several lines (mangoes + sugar + cups).
+//
+// quantityPerSale is Decimal because real recipes are fractional — 0.25 kg
+// of beef, half a lemon — and the deduction multiplies it by the ordered
+// quantity.
+model MenuItemIngredient {
+  id              String        @id @default(uuid())
+  menuItemId      String
+  menuItem        MenuItem      @relation(fields: [menuItemId], references: [id], onDelete: Cascade)
+  inventoryItemId String
+  inventoryItem   InventoryItem @relation(fields: [inventoryItemId], references: [id])
+  quantityPerSale Decimal
+  createdAt       DateTime      @default(now())
+
+  // One line per stock item per dish — two "beef" lines on one burger is
+  // always a mistake, and merging them keeps the ledger one row per item.
+  @@unique([menuItemId, inventoryItemId])
+  @@index([menuItemId])
+  @@index([inventoryItemId])
+}
+
 model Modifier {
-  id         String              @id @default(uuid())
+  id         String             @id @default(uuid())
   name       String
-  priceDelta Decimal             @default(0)
+  priceDelta Decimal            @default(0)
   menuItems  MenuItemModifier[]
 }
 
@@ -192,28 +282,29 @@ model Order {
   status         String       @default("DRAFT")
   // DRAFT | SUBMITTED | PREPARING | READY | SERVED | PARTIALLY_PAID | PAID
   // | CANCEL_REQUESTED | CANCELLED | VOIDED
-  subtotal      Decimal     @default(0)
-  discountTotal Decimal     @default(0)
-  taxTotal      Decimal     @default(0)
-  total         Decimal     @default(0)
-  businessDayId String
-  businessDay   BusinessDay @relation(fields: [businessDayId], references: [id])
-  notes         String?
-  createdAt     DateTime    @default(now())
-  updatedAt     DateTime    @updatedAt
+  subtotal       Decimal      @default(0)
+  discountTotal  Decimal      @default(0)
+  taxTotal       Decimal      @default(0)
+  total          Decimal      @default(0)
+  businessDayId  String
+  businessDay    BusinessDay  @relation(fields: [businessDayId], references: [id])
+  notes          String?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
   // Mirrors Payment.idempotencyKey (§ Order idempotency, 2026-09-07): protects
   // "Send Order" against a double-click, a flaky-connection retry, or the
   // client replaying the same request — replaying the same key returns the
   // original order instead of creating a second one. Optional so a request
   // without one (older client, or a caller that doesn't need it) still works,
   // just without the protection.
-  idempotencyKey String? @unique
+  idempotencyKey String?      @unique
 
-  items                OrderItem[]
-  kitchenOrder         KitchenOrder?
-  billOrders           BillOrder[]
-  discounts            Discount[]
-  cancellationRequests CancellationRequest[]
+  items                 OrderItem[]
+  kitchenOrder          KitchenOrder?
+  billOrders            BillOrder[]
+  discounts             Discount[]
+  cancellationRequests  CancellationRequest[]
+  inventoryTransactions InventoryTransaction[]
 
   @@index([status])
   @@index([businessDayId])
@@ -253,12 +344,12 @@ model OrderItemModifier {
 // generate and track the printed KOT. `status` is retained for future
 // expansion but nothing in the current app ever transitions it past NEW.
 model KitchenOrder {
-  id            String    @id @default(uuid())
-  orderId       String    @unique
-  order         Order     @relation(fields: [orderId], references: [id])
-  status         String    @default("NEW") // NEW | PREPARING | READY
-  printedAt      DateTime?
-  printFailedAt  DateTime?
+  id              String    @id @default(uuid())
+  orderId         String    @unique
+  order           Order     @relation(fields: [orderId], references: [id])
+  status          String    @default("NEW") // NEW | PREPARING | READY
+  printedAt       DateTime?
+  printFailedAt   DateTime?
   // The actual reason the last print attempt failed (e.g. "connection
   // refused", "timeout", "No printer is configured for KOT") -- see
   // PrinterService's `reason` field. Previously computed and logged
@@ -266,7 +357,7 @@ model KitchenOrder {
   // failure looked identical ("KOT PRINT FAILED") regardless of cause.
   // Null once printedAt is set (cleared on success, see updatePrintStatus).
   printFailReason String?
-  createdAt      DateTime  @default(now())
+  createdAt       DateTime  @default(now())
 
   items KitchenOrderItem[]
 }
@@ -295,8 +386,10 @@ model Bill {
   total          Decimal      @default(0)
   createdAt      DateTime     @default(now())
 
-  orders   BillOrder[]
-  payments Payment[]
+  orders        BillOrder[]
+  payments      Payment[]
+  discrepancies PaymentDiscrepancy[]
+  refunds       RefundRequest[]
 
   @@index([status])
 }
@@ -304,8 +397,8 @@ model Bill {
 model BillOrder {
   billId  String
   orderId String
-  bill    Bill  @relation(fields: [billId], references: [id])
-  order   Order @relation(fields: [orderId], references: [id])
+  bill    Bill   @relation(fields: [billId], references: [id])
+  order   Order  @relation(fields: [orderId], references: [id])
 
   @@id([billId, orderId])
 }
@@ -324,6 +417,10 @@ model Payment {
   bill           Bill          @relation(fields: [billId], references: [id])
   methodId       String
   method         PaymentMethod @relation(fields: [methodId], references: [id])
+  // amount = what the customer HANDED OVER (the as-recorded fact, never
+  // rewritten); change = what was handed back (cash only). Money actually
+  // received is always amount − change — every total goes through
+  // domain/paymentMath.netPaymentAmount, never this column alone.
   amount         Decimal
   change         Decimal       @default(0)
   // Which specific button the cashier tapped within a method — e.g. "M-Pesa
@@ -334,6 +431,14 @@ model Payment {
   reference      String? // external transaction code (e.g. M-Pesa confirmation code), required for M-Pesa channels
   cashierId      String
   cashier        User          @relation("PaymentCashier", fields: [cashierId], references: [id])
+  // Who *recorded* the payment is cashierId above. Confirming is a separate,
+  // later act — checking the money actually arrived (an M-Pesa statement
+  // line, the cash in the drawer) — so it gets its own field rather than
+  // overloading cashierId. Null means nobody has confirmed it yet, which is
+  // exactly what a reconciliation discrepancy needs to be able to say.
+  confirmedById  String?
+  confirmedBy    User?         @relation("PaymentConfirmedBy", fields: [confirmedById], references: [id])
+  confirmedAt    DateTime?
   createdAt      DateTime      @default(now())
   voidedAt       DateTime?
   voidedById     String?
@@ -342,6 +447,7 @@ model Payment {
   idempotencyKey String?       @unique
 
   receipt Receipt?
+  refunds RefundRequest[]
 
   @@index([billId])
 }
@@ -363,7 +469,7 @@ model Discount {
   id           String   @id @default(uuid())
   orderId      String
   order        Order    @relation(fields: [orderId], references: [id])
-  type         String   // PERCENTAGE | FIXED
+  type         String // PERCENTAGE | FIXED
   value        Decimal
   reason       String
   appliedById  String
@@ -417,7 +523,7 @@ model BusinessDay {
   // expectedCash/actualCashCounted/cashDifference are frozen at close time
   // (see businessDayService.close) so the historical report never silently
   // changes if expenses are corrected afterward.
-  openingCash       Decimal   @default(0)
+  openingCash       Decimal  @default(0)
   expectedCash      Decimal?
   actualCashCounted Decimal?
   cashDifference    Decimal?
@@ -446,24 +552,24 @@ model ExpenseCategory {
 }
 
 model Expense {
-  id            String           @id @default(uuid())
+  id            String          @id @default(uuid())
   amount        Decimal
   categoryId    String
-  category      ExpenseCategory  @relation(fields: [categoryId], references: [id])
+  category      ExpenseCategory @relation(fields: [categoryId], references: [id])
   description   String
-  paymentMethod String           // CASH | MPESA | CARD | OTHER
+  paymentMethod String // CASH | MPESA | CARD | OTHER
   note          String?
   // Auto-attached to whichever business day is open at the moment the
   // expense is recorded (null if none is open) — see expenseService.create.
   businessDayId String?
-  businessDay   BusinessDay?     @relation(fields: [businessDayId], references: [id])
+  businessDay   BusinessDay?    @relation(fields: [businessDayId], references: [id])
   recordedById  String
-  recordedBy    User             @relation("ExpenseRecordedBy", fields: [recordedById], references: [id])
-  createdAt     DateTime         @default(now())
-  updatedAt     DateTime         @updatedAt
+  recordedBy    User            @relation("ExpenseRecordedBy", fields: [recordedById], references: [id])
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
   voidedAt      DateTime?
   voidedById    String?
-  voidedBy      User?            @relation("ExpenseVoidedBy", fields: [voidedById], references: [id])
+  voidedBy      User?           @relation("ExpenseVoidedBy", fields: [voidedById], references: [id])
   voidReason    String?
 
   @@index([businessDayId])
@@ -518,7 +624,17 @@ model CashierShift {
   cashCounted    Decimal?
   cashDifference Decimal?
   closedById     String?
-  closedBy       User?      @relation("ShiftClosedBy", fields: [closedById], references: [id])
+  closedBy       User?     @relation("ShiftClosedBy", fields: [closedById], references: [id])
+
+  // What actually arrived on each non-cash rail, entered at close from the
+  // M-Pesa statement / card terminal. Mirrors cashCounted deliberately —
+  // same nullable "not counted yet" meaning — so reconciliation can compare
+  // expected vs actual for every method, not just cash. Null on every shift
+  // closed before this existed, which reads correctly as "not counted".
+  mpesaPaybillCounted   Decimal?
+  mpesaSendMoneyCounted Decimal?
+  mpesaPochiCounted     Decimal?
+  cardCounted           Decimal?
 
   // A manager/owner may force a close over an unresolved balance or
   // pending bills — always audited, never silent (§ security rule).
@@ -534,6 +650,8 @@ model CashierShift {
   reportPrintedAt     DateTime?
   reportPrintFailedAt DateTime?
 
+  discrepancies PaymentDiscrepancy[]
+
   @@index([cashierId])
   @@index([businessDayId])
   @@index([status])
@@ -543,34 +661,172 @@ model CashierShift {
 // deduction against orders is still out of scope; a transaction is always
 // recorded by a person, never derived from an order automatically) ───────
 
+// Deliberately its own model, not a reuse of the menu's `Category` —
+// stock categories (Meat & Poultry, Vegetables, ...) group ingredients,
+// menu categories group dishes, and a menu item's name rarely matches the
+// stock item it's made from (e.g. menu "Cow Leg Soup" draws from stock
+// item "Cow Leg"). Mirrors ExpenseCategory's isDefault/upsert-seed shape.
+model InventoryCategory {
+  id        String   @id @default(uuid())
+  name      String   @unique
+  sortOrder Int      @default(0)
+  isDefault Boolean  @default(false)
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  items InventoryItem[]
+}
+
 model InventoryItem {
-  id                String   @id @default(uuid())
-  name              String   @unique
+  id                String             @id @default(uuid())
+  name              String             @unique
   unit              String
-  quantityOnHand    Decimal  @default(0)
-  lowStockThreshold Decimal  @default(0)
+  // Nullable, not required — a stock item created before this feature
+  // existed (or via direct API use) must keep working uncategorized rather
+  // than fail to load; the UI buckets those under "Uncategorized".
+  categoryId        String?
+  category          InventoryCategory? @relation(fields: [categoryId], references: [id])
+  quantityOnHand    Decimal            @default(0)
+  lowStockThreshold Decimal            @default(0)
   // Soft-deactivation only, matching every other catalog-style model in
   // this schema (Category/MenuItem/RestaurantTable/User) — a deactivated
   // item's transaction history must stay intact and queryable.
-  isActive          Boolean  @default(true)
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
+  isActive          Boolean            @default(true)
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
 
   transactions InventoryTransaction[]
+  recipeLines  MenuItemIngredient[]
+
+  @@index([categoryId])
 }
 
 model InventoryTransaction {
   id              String        @id @default(uuid())
   inventoryItemId String
   inventoryItem   InventoryItem @relation(fields: [inventoryItemId], references: [id])
-  type            String        // STOCK_IN | STOCK_OUT | ADJUSTMENT | WASTAGE
+  type            String // STOCK_IN | STOCK_OUT | ADJUSTMENT | WASTAGE | SALE | SALE_REVERSED
   quantity        Decimal
   note            String?
   userId          String
   user            User          @relation(fields: [userId], references: [id])
+  // Set only on SALE / SALE_REVERSED rows — the order whose submission or
+  // cancellation caused this movement. Null for every manually-recorded
+  // movement, which is how the two are told apart in queries as well as in
+  // the UI. Also the duplicate guard: reverseSaleDeduction() refuses to run
+  // twice for the same orderId.
+  orderId         String?
+  order           Order?        @relation(fields: [orderId], references: [id])
   createdAt       DateTime      @default(now())
 
   @@index([inventoryItemId])
+  @@index([orderId])
+}
+
+// ── Accountability ───────────────────────────────────────────────────
+
+// A recorded gap between what the POS expected and what actually arrived.
+// Created either automatically at shift close (a method's counted total
+// doesn't match its expected total) or by a manager against a specific
+// bill (money a waiter took that never reached the till).
+//
+// Deliberately never edits or deletes the Payment/Bill rows it describes —
+// the financial records stay exactly as they were recorded and this sits
+// alongside them as the explanation (§ "never silently edit or delete
+// financial records").
+model PaymentDiscrepancy {
+  id        String        @id @default(uuid())
+  // Null for a shift-wide variance that isn't traceable to one bill.
+  billId    String?
+  bill      Bill?         @relation(fields: [billId], references: [id])
+  // The shift being reconciled when this surfaced.
+  shiftId   String?
+  shift     CashierShift? @relation(fields: [shiftId], references: [id])
+  // Ownership, kept permanently: who was serving the table and who handled
+  // the money. Either can be null when genuinely unknown — that is the
+  // whole point of the UNASSIGNED state, rather than guessing a culprit.
+  waiterId  String?
+  waiter    User?         @relation("DiscrepancyWaiter", fields: [waiterId], references: [id])
+  cashierId String?
+  cashier   User?         @relation("DiscrepancyCashier", fields: [cashierId], references: [id])
+
+  methodCode String // CASH | MPESA | CARD
+  channel    String? // M-Pesa rail: PAYBILL | SEND_MONEY | POCHI
+
+  expectedAmount Decimal
+  actualAmount   Decimal
+  // actual - expected. Negative is a shortage, positive an overage.
+  difference     Decimal
+
+  // WAITER | CASHIER | UNASSIGNED — UNASSIGNED means "manager review
+  // required", never a default blame.
+  accountability String
+  reason         String
+  status         String @default("OPEN") // OPEN | RESOLVED
+
+  createdById String
+  createdBy   User     @relation("DiscrepancyCreatedBy", fields: [createdById], references: [id])
+  createdAt   DateTime @default(now())
+
+  // A manager may reassign accountability while resolving; both the reason
+  // and the decision are mandatory and permanent.
+  resolvedById           String?
+  resolvedBy             User?     @relation("DiscrepancyResolvedBy", fields: [resolvedById], references: [id])
+  resolvedAt             DateTime?
+  resolutionReason       String?
+  resolvedAccountability String?
+
+  // A manager may (re)assign who carries an OPEN discrepancy before it is
+  // resolved. `accountability` above then holds the current assignment; the
+  // previous value is kept in the audit log (DISCREPANCY_ASSIGNED), and these
+  // three fields record who made the call, when, and why (mandatory).
+  assignedById     String?
+  assignedBy       User?     @relation("DiscrepancyAssignedBy", fields: [assignedById], references: [id])
+  assignedAt       DateTime?
+  assignmentReason String?
+
+  @@index([status])
+  @@index([waiterId])
+  @@index([cashierId])
+  @@index([shiftId])
+  @@index([billId])
+}
+
+// A refund of money on an already-PAID bill. A cashier can never refund
+// directly: they REQUEST one (mandatory reason), a manager APPROVES or
+// REJECTS it (mandatory decision reason), and only an APPROVED request can
+// be COMPLETED — the moment the money is actually handed back. The Payment
+// and Bill rows are never edited: this sits beside them, and a COMPLETED
+// refund is subtracted from the drawer/rail it came out of when shifts and
+// business days are reconciled. Unpaid bills are not refunds — they follow
+// the pending-bill / cancellation workflow instead.
+model RefundRequest {
+  id        String  @id @default(uuid())
+  paymentId String
+  payment   Payment @relation(fields: [paymentId], references: [id])
+  billId    String
+  bill      Bill    @relation(fields: [billId], references: [id])
+  amount    Decimal
+  reason    String
+  status    String  @default("PENDING") // PENDING | APPROVED | REJECTED | COMPLETED
+
+  requestedById String
+  requestedBy   User     @relation("RefundRequestedBy", fields: [requestedById], references: [id])
+  createdAt     DateTime @default(now())
+
+  decidedById    String?
+  decidedBy      User?     @relation("RefundDecidedBy", fields: [decidedById], references: [id])
+  decidedAt      DateTime?
+  decisionReason String?
+
+  completedById String?
+  completedBy   User?     @relation("RefundCompletedBy", fields: [completedById], references: [id])
+  completedAt   DateTime?
+
+  @@index([status])
+  @@index([paymentId])
+  @@index([billId])
+  @@index([completedById])
 }
 
 // ── Printers ─────────────────────────────────────────────────────────
@@ -582,9 +838,9 @@ model InventoryTransaction {
 // another row with a specific type, no code change required.
 
 model Printer {
-  id        String   @id @default(uuid())
-  name      String
-  type      String   // KOT | RECEIPT | ALL
+  id                 String   @id @default(uuid())
+  name               String
+  type               String // KOT | RECEIPT | ALL
   // NETWORK (default, backward compatible) talks raw ESC/POS over TCP to
   // ip:port — real Wi-Fi/Ethernet thermal printers. WINDOWS instead hands
   // the bytes to the Windows print spooler for whatever printer is

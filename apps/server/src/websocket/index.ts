@@ -26,6 +26,10 @@ export function initSocketServer(httpServer: HttpServer) {
     }
     try {
       const payload = verifyAccessToken(token);
+      // Same rule as middleware/auth.ts: a must-change-PIN session gets nothing else.
+      if (payload.pcr) {
+        return next(new Error("Choose a new PIN before continuing"));
+      }
       socket.data.userId = payload.sub;
       socket.data.role = payload.role;
       next();

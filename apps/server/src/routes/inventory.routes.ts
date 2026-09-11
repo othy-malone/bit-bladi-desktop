@@ -1,5 +1,10 @@
 import { Router } from "express";
-import { createInventoryItemSchema, recordInventoryTransactionSchema, updateInventoryItemSchema } from "@bit-bladi/validation";
+import {
+  createInventoryCategorySchema,
+  createInventoryItemSchema,
+  recordInventoryTransactionSchema,
+  updateInventoryItemSchema,
+} from "@bit-bladi/validation";
 import { ROLE_PERMISSIONS } from "@bit-bladi/types";
 import { asyncHandler } from "../lib/asyncHandler.js";
 import { requireAuth, requireRole } from "../middleware/auth.js";
@@ -8,6 +13,15 @@ import * as inventoryController from "../controllers/inventoryController.js";
 
 const router = Router();
 const canManage = requireRole(...ROLE_PERMISSIONS.MANAGE_INVENTORY);
+
+router.get("/categories", requireAuth, canManage, asyncHandler(inventoryController.listCategoriesHandler));
+router.post(
+  "/categories",
+  requireAuth,
+  canManage,
+  validateBody(createInventoryCategorySchema),
+  asyncHandler(inventoryController.createCategoryHandler)
+);
 
 router.get("/items", requireAuth, canManage, asyncHandler(inventoryController.listItemsHandler));
 router.post(

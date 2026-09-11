@@ -4,9 +4,11 @@ import { isSqlite } from "../lib/env.js";
 import { withSerializableRetry } from "../lib/serializableRetry.js";
 import { AppError } from "../lib/AppError.js";
 import { recordAuditLog } from "./auditService.js";
+import { applySaleDeduction, assertStockForOrder, notifyStockChanged } from "./inventoryService.js";
 import { emitBroadcast, emitToRoles } from "../websocket/realtime.js";
 import { toKitchenOrderDto, toOrderDto, toTableDto } from "./mappers.js";
-import { findKitchenOrderById, updatePrintStatus } from "../repositories/kitchenOrderRepository.js";
+import { updatePrintStatus } from "../repositories/kitchenOrderRepository.js";
+import { getKotDocument } from "./documentService.js";
 import { printKitchenTicket } from "../printing/PrinterService.js";
 import { calculateSubtotal } from "../domain/orderMath.js";
 import type { CreateOrderInput } from "@bit-bladi/validation";
@@ -118,6 +120,13 @@ export async function createAndSendOrder(
       }
     }
 
+    // The authoritative stock check — before the Order, its KOT, or any
+    // stock movement exists, so a refused order leaves nothing behind (no
+    // partial sale, no KOT, no deduction). The waiter screen checks too, but
+    // only this is trusted: it also catches a manipulated request, and a
+    // second waiter racing for the last unit.
+    await assertStockForOrder(tx, input.items, new Map(menuItems.map((m) => [m.id, m.name])));
+
     const subtotal = calculateSubtotal(
       input.items.map((item) => ({
         price: Number(menuItemById.get(item.menuItemId)!.price),
@@ -169,6 +178,14 @@ export async function createAndSendOrder(
       include: { items: true },
     });
 
+    // Stock leaves the shelf the moment the kitchen is told to cook, not
+    // when the customer pays — so the deduction belongs here, inside the
+    // same transaction as the order and the KOT (§ stock deduction plan).
+    // It sits after the idempotency replay branch above, which returns
+    // early, so a double-tapped "Send Order" can never deduct twice.
+    // Dishes with no linked stock item write nothing at all.
+    const movedInventoryItemIds = await applySaleDeduction(tx, order, waiterId);
+
     let updatedTable = table;
     if (table.status === "AVAILABLE") {
       updatedTable = await tx.restaurantTable.update({
@@ -187,6 +204,7 @@ export async function createAndSendOrder(
       kitchenOrder,
       table: fullTable,
       tableWasAvailable: table.status === "AVAILABLE",
+      movedInventoryItemIds,
       replayed: false as const,
     };
   }, isSqlite ? undefined : { isolationLevel: "Serializable" }));
@@ -222,20 +240,7 @@ export async function createAndSendOrder(
   // Printing happens after commit and never blocks/rolls back the order
   // (§9, §33) — the kitchen has no screen to see this (§7); the waiter's
   // table view shows the final print status and can Retry Print if it failed.
-  const kitchenOrderFull = await findKitchenOrderById(committed.kitchenOrder.id);
-  const printResult = await printKitchenTicket({
-    orderNumber: kitchenOrderFull!.order.orderNumber,
-    tableNumber: kitchenOrderFull!.order.tableSession.table.number,
-    waiterName: kitchenOrderFull!.order.waiter.name,
-    createdAt: kitchenOrderFull!.order.createdAt,
-    kitchenNote: kitchenOrderFull!.order.notes,
-    items: kitchenOrderFull!.order.items.map((item) => ({
-      name: item.nameSnapshot,
-      quantity: item.quantity,
-      price: item.priceSnapshot.toString(),
-      notes: item.notes,
-    })),
-  });
+  const printResult = await printKitchenTicket(await getKotDocument(committed.kitchenOrder.id));
   const printedKitchenOrder = await updatePrintStatus(
     committed.kitchenOrder.id,
     printResult.success
@@ -258,6 +263,12 @@ export async function createAndSendOrder(
   emitBroadcast("order.created", orderDto);
   if (committed.tableWasAvailable) {
     emitBroadcast("table.updated", tableDto);
+  }
+  // Only if something actually moved — a menu of unlinked dishes stays
+  // silent. Managers' Stock page and every waiter's menu (OUT OF STOCK)
+  // both refresh from this.
+  if (committed.movedInventoryItemIds.length > 0) {
+    notifyStockChanged(committed.movedInventoryItemIds);
   }
 
   return { order: orderDto, table: tableDto };

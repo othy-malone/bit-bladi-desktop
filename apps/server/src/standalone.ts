@@ -14,8 +14,9 @@
  *   3. Applies any pending Prisma migrations on every startup (safe/no-op
  *      once up to date) so a fresh install's empty app-data folder gets a
  *      schema without any manual `npm run db:migrate` step.
- *   4. Seeds a single random-PIN Owner account (see bootstrap/firstRunSeed)
- *      the very first time the database has zero users.
+ *   4. Seeds starter tables/menu the very first time the database has zero
+ *      users (see bootstrap/firstRunSeed) — no account and no PIN: the
+ *      Owner creates their account on the POS screen (bootstrap/firstOwner).
  *
  * This file must do all of the above — and set every process.env value
  * `lib/env.ts` validates — before anything imports `./app.js` or
@@ -45,6 +46,8 @@ process.env.HOST ??= "127.0.0.1";
 // WebView2's origin on Windows; `tauri://localhost` covers macOS/Linux
 // builds of the same app shell, kept for forward compatibility.
 process.env.CORS_ORIGIN ??= "http://tauri.localhost,tauri://localhost";
+// Rotating server.log next to the database (see lib/logger.ts).
+process.env.LOG_DIR ??= path.join(appDataDir, "logs");
 
 const secretsPath = path.join(appDataDir, "secrets.json");
 type Secrets = { jwtAccessSecret: string; jwtRefreshSecret: string };
@@ -79,7 +82,10 @@ execFileSync(process.execPath, [prismaCli, "migrate", "deploy", "--schema", sche
 const { PrismaClient } = await import("@prisma/client");
 const prisma = new PrismaClient();
 const { runFirstRunSeedIfNeeded } = await import("./bootstrap/firstRunSeed.js");
-await runFirstRunSeedIfNeeded(prisma, appDataDir);
+await runFirstRunSeedIfNeeded(prisma);
+// Retire the plain-text Owner PIN file older installs wrote (see legacyPinFile.ts).
+const { retireLegacyFirstRunPinFile } = await import("./bootstrap/legacyPinFile.js");
+await retireLegacyFirstRunPinFile(prisma, appDataDir);
 await prisma.$disconnect();
 
 await import("./server.js");

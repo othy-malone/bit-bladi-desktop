@@ -1,11 +1,13 @@
 import { prisma } from "../lib/prisma.js";
 import { AppError } from "../lib/AppError.js";
+import { isSqlite } from "../lib/env.js";
+import { withSerializableRetry } from "../lib/serializableRetry.js";
 import * as tableRepository from "../repositories/tableRepository.js";
 import { findAllTables, findTableById } from "../repositories/tableRepository.js";
 import { toTableDto } from "./mappers.js";
 import { recordAuditLog } from "./auditService.js";
-import { aggregateSessionLines } from "./receiptLines.js";
 import { printBillTicket } from "../printing/PrinterService.js";
+import { getBillDocumentForSession } from "./documentService.js";
 import type { RequestContext } from "./authService.js";
 import type { CreateTableInput, UpdateTableInput } from "@bit-bladi/validation";
 import { hasPermission } from "@bit-bladi/types";
@@ -161,33 +163,65 @@ export async function printBill(
     }
   }
 
-  const actorRecord = await prisma.user.findUnique({ where: { id: actor.id } });
-  const total = session.orders.reduce((sum, order) => sum + Number(order.total), 0);
-
-  await prisma.tableSession.update({
-    where: { id: session.id },
-    data: isReprint
-      ? { billReprintCount: { increment: 1 } }
-      : { billPrintedAt: new Date(), billPrintedById: actor.id },
-  });
+  // First print reserves the session's permanent Bill # from the existing
+  // "bill_number" counter (unless a cashier already opened the bill, which
+  // has its own). Reprints never renumber. Same transaction as marking the
+  // bill printed, so the reserved number and the print mark land together.
+  //
+  // The "already printed?" decision is made again INSIDE the transaction
+  // (production hardening L1): two people pressing Print Bill at the same
+  // moment used to both pass the check above and both do a "first" print —
+  // two paper bills and two BILL_PRINTED entries. Now the first print is a
+  // conditional update (only while still unprinted), so the second press
+  // gets the normal "already printed" answer and nothing is duplicated.
+  const alreadyPrinted = () =>
+    new AppError(409, "BILL_ALREADY_PRINTED", "Bill already printed. Do you want to print it again?");
+  const billNumber = await withSerializableRetry(() =>
+    prisma.$transaction(
+      async (tx) => {
+        const fresh = await tx.tableSession.findUniqueOrThrow({ where: { id: session.id }, include: { bills: true } });
+        if (!isReprint && fresh.billPrintedAt !== null) {
+          throw alreadyPrinted();
+        }
+        const existing = fresh.bills[0]?.billNumber ?? fresh.billNumber;
+        const reserved =
+          existing ?? (await tx.counter.update({ where: { key: "bill_number" }, data: { value: { increment: 1 } } })).value;
+        const keepNumber = fresh.billNumber === null && fresh.bills.length === 0 ? { billNumber: reserved } : {};
+        if (isReprint) {
+          await tx.tableSession.update({
+            where: { id: session.id },
+            data: { billReprintCount: { increment: 1 }, ...keepNumber },
+          });
+        } else {
+          const { count } = await tx.tableSession.updateMany({
+            where: { id: session.id, billPrintedAt: null },
+            data: { billPrintedAt: new Date(), billPrintedById: actor.id, ...keepNumber },
+          });
+          if (count === 0) {
+            throw alreadyPrinted();
+          }
+        }
+        return reserved;
+      },
+      isSqlite ? undefined : { isolationLevel: "Serializable" }
+    )
+  );
 
   await recordAuditLog({
     userId: actor.id,
     action: isReprint ? "BILL_REPRINTED" : "BILL_PRINTED",
     entityType: "TableSession",
     entityId: session.id,
-    newValue: isReprint ? { reason, reprintCount: session.billReprintCount + 1 } : undefined,
+    newValue: isReprint
+      ? { reason, reprintCount: session.billReprintCount + 1, billNumber: `B${billNumber}` }
+      : { billNumber: `B${billNumber}` },
     ip: ctx.ip,
     userAgent: ctx.userAgent,
   });
 
-  const printResult = await printBillTicket({
-    tableNumber: table.number,
-    waiterName: actorRecord?.name ?? "-",
-    printedAt: new Date(),
-    lines: aggregateSessionLines(session.orders),
-    total: total.toString(),
-  });
+  // The same BILL document the preview shows: every live order on the
+  // table merged into one bill with one total (documentService).
+  const printResult = await printBillTicket(await getBillDocumentForSession(session.id));
 
   await prisma.tableSession.update({
     where: { id: session.id },

@@ -244,7 +244,8 @@ describe("User management", () => {
     const res = await request(app)
       .post("/api/v1/users")
       .set("Authorization", `Bearer ${ownerToken}`)
-      .send({ name: "Second Owner", pin: "1406", role: "OWNER" });
+      // Owners and managers need a 6-digit PIN (packages/validation/src/pin.ts).
+      .send({ name: "Second Owner", pin: "140629", role: "OWNER" });
     expect(res.status).toBe(201);
   });
 

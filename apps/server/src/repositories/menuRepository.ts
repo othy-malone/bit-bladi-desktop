@@ -9,11 +9,40 @@ export function findMenu() {
   });
 }
 
-/** Manager view — everything, including disabled categories/items, so they can be re-enabled. */
+/**
+ * Manager view — everything, including disabled categories/items, so they
+ * can be re-enabled. Also pulls each dish's linked stock item, which the
+ * public findMenu() above deliberately does not (that endpoint is
+ * unauthenticated; stock structure isn't public information).
+ */
 export function findMenuForManagement() {
   return prisma.category.findMany({
     orderBy: { sortOrder: "asc" },
-    include: { menuItems: { orderBy: { name: "asc" } } },
+    include: {
+      menuItems: {
+        orderBy: { name: "asc" },
+        include: { ingredients: { include: { inventoryItem: true }, orderBy: { createdAt: "asc" } } },
+      },
+    },
+  });
+}
+
+/** Replaces a dish's whole recipe in one transaction — see setMenuItemRecipe. */
+export function replaceMenuItemRecipe(
+  menuItemId: string,
+  lines: { inventoryItemId: string; quantityPerSale: number }[]
+) {
+  return prisma.$transaction(async (tx) => {
+    await tx.menuItemIngredient.deleteMany({ where: { menuItemId } });
+    if (lines.length > 0) {
+      await tx.menuItemIngredient.createMany({
+        data: lines.map((l) => ({ menuItemId, inventoryItemId: l.inventoryItemId, quantityPerSale: l.quantityPerSale })),
+      });
+    }
+    return tx.menuItem.findUniqueOrThrow({
+      where: { id: menuItemId },
+      include: { ingredients: { include: { inventoryItem: true }, orderBy: { createdAt: "asc" } } },
+    });
   });
 }
 

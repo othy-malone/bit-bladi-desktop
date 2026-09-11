@@ -2,7 +2,12 @@ import type { Request, Response } from "express";
 import * as menuService from "../services/menuService.js";
 import * as menuImageService from "../services/menuImageService.js";
 import { AppError } from "../lib/AppError.js";
-import type { CreateCategoryInput, CreateMenuItemInput, UpdateMenuItemInput } from "@bit-bladi/validation";
+import type {
+  CreateCategoryInput,
+  CreateMenuItemInput,
+  SetMenuItemRecipeInput,
+  UpdateMenuItemInput,
+} from "@bit-bladi/validation";
 
 function requestContext(req: Request) {
   return { ip: req.ip, userAgent: req.headers["user-agent"] };
@@ -11,6 +16,10 @@ function requestContext(req: Request) {
 export async function getMenuHandler(_req: Request, res: Response) {
   const menu = await menuService.getMenu();
   res.json({ data: menu });
+}
+
+export async function getMenuAvailabilityHandler(_req: Request, res: Response) {
+  res.json({ data: await menuService.getMenuAvailability() });
 }
 
 export async function getMenuForManagementHandler(_req: Request, res: Response) {
@@ -77,6 +86,16 @@ export async function getMenuItemImageHandler(req: Request, res: Response) {
 
 export async function deleteMenuItemImageHandler(req: Request, res: Response) {
   const item = await menuImageService.deleteMenuItemImage(req.params.id!, req.user!.id, requestContext(req));
+  res.json({ data: item });
+}
+
+export async function setMenuItemRecipeHandler(req: Request, res: Response) {
+  const item = await menuService.setMenuItemRecipe(
+    req.params.id!,
+    req.body as SetMenuItemRecipeInput,
+    req.user!.id,
+    requestContext(req)
+  );
   res.json({ data: item });
 }
 

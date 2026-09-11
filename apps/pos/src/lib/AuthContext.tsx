@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import type { LoginResponseBody, PublicUser } from "@bit-bladi/types";
-import { apiRequest } from "./apiClient";
+import { ApiError, apiRequest } from "./apiClient";
 
 const REFRESH_TOKEN_KEY = "bitbladi.refreshToken";
 const LAST_USER_ID_KEY = "bitbladi.lastUserId";
@@ -38,6 +38,10 @@ interface AuthContextValue {
   // logout. Throws (and clears the session) if the refresh token itself is
   // no longer valid — that's a real "please log in again", not a bug.
   refreshAccessToken: () => Promise<string>;
+  // Change your own PIN — the only thing a must-change-PIN session can do.
+  changePin: (currentPin: string, newPin: string) => Promise<PublicUser>;
+  // First launch of a fresh install: create the Owner account and sign in.
+  setupOwner: (name: string, pin: string) => Promise<PublicUser>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -156,6 +160,40 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return promise;
   }, [applySession, clearSession]);
 
+  const changePin = useCallback(
+    async (currentPin: string, newPin: string) => {
+      const send = (token: string | null) =>
+        apiRequest<LoginResponseBody & { refreshToken: string }>("/auth/change-pin", {
+          method: "POST",
+          body: { currentPin, newPin },
+          accessToken: token,
+        });
+      let data: LoginResponseBody & { refreshToken: string };
+      try {
+        data = await send(accessToken);
+      } catch (err) {
+        // The access token may simply have expired while this screen was open.
+        if (!(err instanceof ApiError && err.status === 401)) throw err;
+        data = await send(await refreshAccessToken());
+      }
+      applySession(data);
+      return data.user;
+    },
+    [accessToken, applySession, refreshAccessToken]
+  );
+
+  const setupOwner = useCallback(
+    async (name: string, pin: string) => {
+      const data = await apiRequest<LoginResponseBody & { refreshToken: string }>("/auth/setup", {
+        method: "POST",
+        body: { name, pin },
+      });
+      applySession(data);
+      return data.user;
+    },
+    [applySession]
+  );
+
   const logout = useCallback(async () => {
     const storedRefreshToken = localStorage.getItem(REFRESH_TOKEN_KEY);
     clearSession();
@@ -212,7 +250,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   return (
     <AuthContext.Provider
-      value={{ user, accessToken, isLoading, login, logout, refreshUser, refreshAccessToken }}
+      value={{ user, accessToken, isLoading, login, logout, refreshUser, refreshAccessToken, changePin, setupOwner }}
     >
       {children}
     </AuthContext.Provider>

@@ -15,6 +15,21 @@ router.post(
   validateBody(recordPaymentSchema),
   asyncHandler(paymentController.recordPaymentHandler)
 );
+// The to-do list of payments nobody has confirmed yet (M-Pesa/card unverified).
+router.get(
+  "/unconfirmed",
+  requireAuth,
+  requireRole(...ROLE_PERMISSIONS.CONFIRM_PAYMENT),
+  asyncHandler(paymentController.listUnconfirmedHandler)
+);
+// Confirming the money arrived. The recorder can't confirm their own
+// payment — paymentService.confirmPayment enforces that per payment.
+router.post(
+  "/:id/confirm",
+  requireAuth,
+  requireRole(...ROLE_PERMISSIONS.CONFIRM_PAYMENT),
+  asyncHandler(paymentController.confirmPaymentHandler)
+);
 router.post(
   "/:id/void",
   requireAuth,

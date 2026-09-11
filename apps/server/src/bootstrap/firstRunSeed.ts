@@ -1,7 +1,3 @@
-import fs from "node:fs";
-import path from "node:path";
-import crypto from "node:crypto";
-import bcrypt from "bcryptjs";
 import type { PrismaClient } from "@prisma/client";
 
 const TABLES = [
@@ -45,31 +41,24 @@ const PAYMENT_METHODS = [
   { code: "CARD", label: "Card" },
 ];
 
-function randomPin(): string {
-  return crypto.randomInt(0, 10000).toString().padStart(4, "0");
-}
-
 /**
- * Runs once, only when the database has zero users — i.e. the very first
- * launch of a freshly installed standalone copy. Unlike prisma/seed.ts
- * (development only, fixed 1111/2222/3333/4444 PINs), this creates exactly
- * one Owner account with a randomly generated PIN so a real install never
- * ships a guessable default credential. The PIN is written to a text file
- * in the app's data directory and logged, since there is no UI yet to
- * display it (the Owner uses it for the very first login, then should
- * create real staff accounts and can change it from there).
+ * Runs only while the database has no users — the very first launch of a
+ * freshly installed standalone copy (every step is an idempotent upsert, so
+ * running it again before setup finishes is harmless). It fills in starter
+ * tables, menu, payment methods, counters and settings.
+ *
+ * It deliberately creates NO account and writes NO file. The Owner account
+ * is created on the POS screen at first launch (POST /auth/setup →
+ * bootstrap/firstOwner.ts), with a PIN only that person ever knows; that
+ * step also opens the first business day. (Until 2026-09-11 this generated a
+ * random Owner PIN and wrote it to a plain-text file — legacyPinFile.ts
+ * retires any such file left on an existing install.)
  */
-export async function runFirstRunSeedIfNeeded(prisma: PrismaClient, appDataDir: string): Promise<void> {
+export async function runFirstRunSeedIfNeeded(prisma: PrismaClient): Promise<void> {
   const userCount = await prisma.user.count();
   if (userCount > 0) return;
 
-  console.log("First run detected (no users in database) — seeding starter data...");
-
-  const ownerPin = randomPin();
-  const pinHash = await bcrypt.hash(ownerPin, 10);
-  const owner = await prisma.user.create({
-    data: { name: "Owner", email: "owner@local.bitbladi", pinHash, role: "OWNER" },
-  });
+  console.log("First run detected (no accounts yet) — preparing starter data. The Owner account is created on the POS screen.");
 
   for (const t of TABLES) {
     await prisma.restaurantTable.upsert({
@@ -116,18 +105,4 @@ export async function runFirstRunSeedIfNeeded(prisma: PrismaClient, appDataDir: 
       socials: JSON.stringify({}),
     },
   });
-
-  await prisma.businessDay.create({ data: { openedById: owner.id } });
-
-  const credsPath = path.join(appDataDir, "FIRST-RUN-OWNER-PIN.txt");
-  const message =
-    `Bit Bladi — first run setup\n\n` +
-    `Owner login PIN: ${ownerPin}\n\n` +
-    `Use this PIN once to log in as Owner, then go to Users and create real\n` +
-    `staff accounts (and change this PIN) — menu items, tables, and payment\n` +
-    `methods have been pre-filled with starter data you can edit from Manager.\n\n` +
-    `Delete this file once you've logged in and set things up.\n`;
-  fs.writeFileSync(credsPath, message, { mode: 0o600 });
-
-  console.log(`First-run Owner PIN: ${ownerPin} (also written to ${credsPath})`);
 }

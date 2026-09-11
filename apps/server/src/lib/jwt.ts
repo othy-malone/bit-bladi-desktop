@@ -6,6 +6,8 @@ import type { Role } from "@bit-bladi/types";
 export interface AccessTokenPayload {
   sub: string; // user id
   role: Role;
+  /** "PIN change required": this session may only change its own PIN (middleware/auth.ts). */
+  pcr?: boolean;
 }
 
 const JWT_ALGORITHM = "HS256" as const;

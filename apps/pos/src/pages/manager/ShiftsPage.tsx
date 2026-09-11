@@ -1,19 +1,17 @@
 import { useState } from "react";
 import { Button, StatusBadge } from "@bit-bladi/ui";
 import { formatMoney } from "@bit-bladi/types";
-import type { ShiftDto } from "@bit-bladi/types";
+import type { MethodReconciliationRow, ShiftDto } from "@bit-bladi/types";
 import { PageContainer } from "../../components/PageContainer";
+import { ReconciliationTable } from "../../components/ReconciliationTable";
 import { usePageHeader } from "../../lib/PageHeaderContext";
 import { useAuth } from "../../lib/AuthContext";
 import { ApiError } from "../../lib/apiClient";
 import { fetchShiftReportPdf } from "../../lib/receiptPdf";
 import { usePdfPreview } from "../../lib/usePdfPreview";
 import { PdfPreviewOverlay } from "../../components/PdfPreviewOverlay";
-import {
-  useOverrideCloseShiftMutation,
-  useShiftBalanceForOverrideQuery,
-  useShiftsQuery,
-} from "../../lib/managerQueries";
+import { useConfirmPaymentMutation, useShiftBalanceQuery, type ShiftCounts } from "../../lib/queries";
+import { useOverrideCloseShiftMutation, useShiftsQuery } from "../../lib/managerQueries";
 
 /**
  * Manager/owner oversight of every cashier's shift (§ cashier balancing).
@@ -103,7 +101,7 @@ function ShiftRow({ shift, accessToken }: { shift: ShiftDto; accessToken: string
       {shift.status === "OPEN" && (
         <div className="mt-2">
           <button className="text-sm text-sage-green underline" onClick={() => setShowOverride((v) => !v)}>
-            {showOverride ? "Hide" : "Override Close"}
+            {showOverride ? "Hide" : "Review / Override Close"}
           </button>
           {showOverride && <OverrideCloseForm shift={shift} onDone={() => setShowOverride(false)} />}
         </div>
@@ -115,51 +113,88 @@ function ShiftRow({ shift, accessToken }: { shift: ShiftDto; accessToken: string
   );
 }
 
+const COUNT_FIELD_BY_RAIL: Record<string, keyof ShiftCounts> = {
+  CASH: "cashCounted",
+  MPESA_PAYBILL: "mpesaPaybillCounted",
+  MPESA_SEND_MONEY: "mpesaSendMoneyCounted",
+  MPESA_POCHI: "mpesaPochiCounted",
+  CARD: "cardCounted",
+};
+
 function OverrideCloseForm({ shift, onDone }: { shift: ShiftDto; onDone: () => void }) {
-  const balance = useShiftBalanceForOverrideQuery(shift.id);
+  const { user } = useAuth();
+  const [inputs, setInputs] = useState<Record<string, string>>({});
+  const counts: ShiftCounts = {};
+  for (const [field, raw] of Object.entries(inputs)) {
+    const parsed = Number(raw);
+    if (raw.trim() && Number.isFinite(parsed) && parsed >= 0) counts[field as keyof ShiftCounts] = parsed;
+  }
+  const balance = useShiftBalanceQuery(shift.id, counts);
   const override = useOverrideCloseShiftMutation();
-  const [cashCounted, setCashCounted] = useState("");
+  const confirm = useConfirmPaymentMutation();
   const [reason, setReason] = useState("");
+  const data = balance.data;
 
   function handleSubmit() {
     if (reason.trim().length < 3) return;
-    override.mutate(
-      {
-        shiftId: shift.id,
-        input: {
-          reason: reason.trim(),
-          ...(cashCounted.trim() ? { cashCounted: Number(cashCounted) } : {}),
-        },
-      },
-      { onSuccess: onDone }
+    override.mutate({ shiftId: shift.id, input: { ...counts, reason: reason.trim() } }, { onSuccess: onDone });
+  }
+
+  function renderActual(row: MethodReconciliationRow) {
+    const field = COUNT_FIELD_BY_RAIL[row.key]!;
+    return (
+      <input
+        type="number"
+        inputMode="decimal"
+        min="0"
+        placeholder={row.actual ?? "—"}
+        value={inputs[field] ?? ""}
+        onChange={(e) => setInputs((prev) => ({ ...prev, [field]: e.target.value }))}
+        className="min-h-9 w-28 rounded-md border border-soft-sage px-2 py-1 text-right"
+      />
     );
   }
 
+  const willRaise =
+    (data?.reconciliation.filter((r) => r.actual !== null && !r.isBalanced).length ?? 0) + (data?.pendingBills.length ?? 0);
+
   return (
-    <div className="mt-3 rounded-lg bg-neutral-50 p-3">
-      {balance.data && !balance.data.canCloseOrPrint && (
-        <ul className="mb-2 list-disc pl-4 text-xs text-red-700">
-          {balance.data.blockReasons.map((r) => (
+    <div className="mt-3 space-y-3 rounded-lg bg-neutral-50 p-3">
+      {data && (
+        <ReconciliationTable
+          rows={data.reconciliation}
+          renderActual={renderActual}
+          canConfirm={(row) => row.cashierId !== user?.id}
+          onConfirm={(paymentId) => confirm.mutate(paymentId)}
+          confirmingId={confirm.isPending ? (confirm.variables ?? null) : null}
+        />
+      )}
+      {confirm.isError && (
+        <p className="text-xs text-red-700" role="alert">
+          {confirm.error instanceof ApiError ? confirm.error.message : "Couldn't confirm that payment."}
+        </p>
+      )}
+      {data && !data.canCloseOrPrint && (
+        <ul className="list-disc pl-4 text-xs text-red-700">
+          {data.blockReasons.map((r) => (
             <li key={r}>{r}</li>
           ))}
         </ul>
       )}
-      <input
-        type="number"
-        inputMode="decimal"
-        placeholder="Cash counted (optional)"
-        value={cashCounted}
-        onChange={(e) => setCashCounted(e.target.value)}
-        className="mb-2 min-h-11 w-full rounded-lg border border-soft-sage px-3 py-2"
-      />
+      {data && willRaise > 0 && (
+        <p className="text-xs text-amber-800">
+          Forcing this close will record {willRaise} discrepancy(ies) — every rail that doesn't balance and every
+          bill still owing. Nothing is hidden or written off.
+        </p>
+      )}
       <textarea
         placeholder="Reason for override (required)"
         value={reason}
         onChange={(e) => setReason(e.target.value)}
-        className="mb-2 min-h-20 w-full rounded-lg border border-soft-sage px-3 py-2 text-sm"
+        className="min-h-20 w-full rounded-lg border border-soft-sage px-3 py-2 text-sm"
       />
       {override.isError && (
-        <p className="mb-2 text-sm text-red-700" role="alert">
+        <p className="text-sm text-red-700" role="alert">
           {override.error instanceof ApiError ? override.error.message : "Couldn't override-close the shift."}
         </p>
       )}

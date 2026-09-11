@@ -1,0 +1,374 @@
+import type { PrintDocumentDto, PrintDocumentRow, ReceiptPriceMode } from "@bit-bladi/types";
+import type { TicketLine } from "./escPosClient.js";
+import { LOGO_TICKET_LINE } from "./logoTicket.js";
+
+/**
+ * The three printed documents — RECEIPT, BILL and KOT — each defined ONCE
+ * here as rows, and drawn from those rows by every output: the thermal
+ * printer (documentToTicketLines), the receipt PDF (DocumentPdf.ts) and the
+ * on-screen preview (the POS renders the same rows). So what staff preview
+ * is exactly what prints.
+ *
+ * These builders only lay data out. Every figure — lines, subtotal,
+ * discount, total, payments — is computed by the existing billing rules and
+ * passed in by documentService; nothing here recalculates money.
+ */
+
+/**
+ * Characters per line on the thermal printer. The restaurant's Xprinter
+ * XP-80 is an 80 mm printer: 576 dots across ÷ 12-dot Font A = 48 columns.
+ * If a 58 mm printer (32 columns) is ever installed, change it here.
+ */
+export const DOCUMENT_COLUMNS = 48;
+// Item | Qty | Price-or-Notes on the 48-column grid (two spaces after Item).
+const QTY_WIDTH = 4;
+const LAST_WIDTH = 12;
+const ITEM_WIDTH = DOCUMENT_COLUMNS - QTY_WIDTH - LAST_WIDTH - 2;
+
+export interface DocumentBranding {
+  name: string;
+  phone: string;
+  address: string;
+  kotShowLogo: boolean;
+  priceMode: ReceiptPriceMode;
+}
+
+export interface DocumentLine {
+  name: string;
+  quantity: number;
+  unitPrice: number;
+}
+
+export interface ReceiptDocumentInput {
+  receiptNumber: number;
+  tableNumber: string;
+  waiterNames: string[];
+  paidAt: Date;
+  lines: DocumentLine[];
+  subtotal: number;
+  discountTotal: number;
+  /** The complete bill total (every live order on the table). */
+  total: number;
+  methodLabel: string;
+  reference: string | null;
+  /** What the customer handed over for this payment. */
+  amountTendered: number;
+  change: number;
+  /** What this payment actually brought in (tendered − change). */
+  amountPaid: number;
+}
+
+export interface BillDocumentInput {
+  /** Null only for a bill not printed yet — its number is reserved at first print. */
+  billNumber: number | null;
+  tableNumber: string;
+  waiterNames: string[];
+  /** When the bill was printed (or now, for a preview before first print). */
+  at: Date;
+  lines: DocumentLine[];
+  subtotal: number;
+  discountTotal: number;
+  total: number;
+  /** Payments already recorded against this bill (none before the cashier takes money). */
+  payments: { methodLabel: string; reference: string | null; amountTendered: number; change: number }[];
+  amountPaid: number;
+}
+
+export interface KotDocumentInput {
+  orderNumber: number;
+  tableNumber: string;
+  waiterName: string;
+  createdAt: Date;
+  items: { name: string; quantity: number; notes: string | null }[];
+  /** The order-level kitchen note. */
+  kitchenNote: string | null;
+}
+
+// ── Formatting ───────────────────────────────────────────────────────
+
+/** Amounts on documents: two decimals with thousands separators — 1,500.00. */
+export function money(value: number): string {
+  return value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+const pad2 = (n: number) => String(n).padStart(2, "0");
+/** DD/MM/YYYY in the computer's own local time (the restaurant's clock). */
+export function formatDocumentDate(date: Date): string {
+  return `${pad2(date.getDate())}/${pad2(date.getMonth() + 1)}/${date.getFullYear()}`;
+}
+/** HH:MM, 24-hour, local time. */
+export function formatDocumentTime(date: Date): string {
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+export const receiptDocumentNumber = (n: number) => `R${n}`;
+export const billDocumentNumber = (n: number) => `B${n}`;
+export const kotDocumentNumber = (orderNumber: number) => `K${orderNumber}`;
+
+// ── Shared blocks ────────────────────────────────────────────────────
+
+const pair = (label: string, value: string): PrintDocumentRow => ({ kind: "pair", label, value });
+
+function header(branding: DocumentBranding, waiterNames: string[], showLogo: boolean): PrintDocumentRow[] {
+  const rows: PrintDocumentRow[] = [];
+  if (showLogo) rows.push({ kind: "logo" });
+  rows.push({ kind: "center", text: branding.name, bold: true, large: true });
+  // Settings-driven: a line only appears once a manager has filled it in.
+  if (branding.address.trim()) rows.push({ kind: "center", text: branding.address.trim() });
+  if (branding.phone.trim()) rows.push({ kind: "center", text: `Tel: ${branding.phone.trim()}` });
+  if (waiterNames.length > 0) {
+    rows.push({ kind: "center", text: `${waiterNames.length > 1 ? "Waiters" : "Waiter"}: ${waiterNames.join(", ")}` });
+  }
+  rows.push({ kind: "divider" });
+  return rows;
+}
+
+function itemTable(lines: DocumentLine[], priceMode: ReceiptPriceMode): PrintDocumentRow[] {
+  return [
+    { kind: "columns", item: "Item", qty: "Qty", last: "Price", header: true, bold: true },
+    ...lines.map(
+      (line): PrintDocumentRow => ({
+        kind: "columns",
+        item: line.name,
+        qty: String(line.quantity),
+        last: money(priceMode === "UNIT_PRICE" ? line.unitPrice : line.unitPrice * line.quantity),
+      })
+    ),
+  ];
+}
+
+function totals(subtotal: number, discountTotal: number, total: number): PrintDocumentRow[] {
+  return [
+    pair("Subtotal:", money(subtotal)),
+    ...(discountTotal > 0.005 ? [pair("Discount:", `-${money(discountTotal)}`)] : []),
+    { kind: "pair", label: "TOTAL:", value: money(total), bold: true, large: true },
+  ];
+}
+
+const customerFooter: PrintDocumentRow[] = [
+  { kind: "blank" },
+  { kind: "center", text: "THANK YOU", bold: true },
+  { kind: "divider" },
+  { kind: "center", text: "Please Come Again" },
+];
+
+// ── The three documents ──────────────────────────────────────────────
+
+/** RECEIPT — the customer's completed transaction record. */
+export function buildReceiptDocument(input: ReceiptDocumentInput, branding: DocumentBranding): PrintDocumentDto {
+  // A split/part payment's receipt covers less than the bill — say what this
+  // payment actually came to, so TOTAL isn't read as "all paid".
+  const isPartOfBill = Math.abs(input.amountPaid - input.total) >= 0.005;
+  return {
+    kind: "RECEIPT",
+    number: receiptDocumentNumber(input.receiptNumber),
+    rows: [
+      ...header(branding, input.waiterNames, true),
+      pair("Table:", input.tableNumber),
+      pair("Date:", formatDocumentDate(input.paidAt)),
+      pair("Time:", formatDocumentTime(input.paidAt)),
+      pair("Receipt #:", receiptDocumentNumber(input.receiptNumber)),
+      { kind: "divider" },
+      ...itemTable(input.lines, branding.priceMode),
+      { kind: "divider" },
+      ...totals(input.subtotal, input.discountTotal, input.total),
+      { kind: "divider" },
+      pair("Payment:", input.methodLabel),
+      ...(input.reference ? [pair("Reference:", input.reference)] : []),
+      pair("Received:", money(input.amountTendered)),
+      pair("Change:", money(input.change)),
+      ...(isPartOfBill ? [pair("Paid:", money(input.amountPaid))] : []),
+      ...customerFooter,
+    ],
+  };
+}
+
+/**
+ * BILL — the table's complete bill: every live order merged into one list
+ * and ONE total. It's normally printed before the customer pays, so the
+ * payment block reports what has actually been recorded so far — never an
+ * invented "received" figure.
+ */
+export function buildBillDocument(input: BillDocumentInput, branding: DocumentBranding): PrintDocumentDto {
+  const balance = Math.max(0, input.total - input.amountPaid);
+  const paymentRows: PrintDocumentRow[] =
+    input.payments.length === 0
+      ? [pair("Payment:", "Not paid yet"), pair("Amount due:", money(input.total))]
+      : [
+          ...input.payments.flatMap((p) => [
+            pair("Payment:", p.methodLabel),
+            ...(p.reference ? [pair("Reference:", p.reference)] : []),
+            pair("Received:", money(p.amountTendered)),
+            pair("Change:", money(p.change)),
+          ]),
+          ...(balance > 0.005 ? [pair("Balance due:", money(balance))] : []),
+        ];
+
+  return {
+    kind: "BILL",
+    number: input.billNumber !== null ? billDocumentNumber(input.billNumber) : null,
+    rows: [
+      ...header(branding, input.waiterNames, true),
+      pair("Table:", input.tableNumber),
+      pair("Date:", formatDocumentDate(input.at)),
+      pair("Time:", formatDocumentTime(input.at)),
+      pair("Bill #:", input.billNumber !== null ? billDocumentNumber(input.billNumber) : "(given when printed)"),
+      { kind: "divider" },
+      ...itemTable(input.lines, branding.priceMode),
+      { kind: "divider" },
+      ...totals(input.subtotal, input.discountTotal, input.total),
+      { kind: "divider" },
+      ...paymentRows,
+      { kind: "blank" },
+      { kind: "center", text: "This is not a payment receipt." },
+      ...(balance > 0.005 ? [{ kind: "center", text: "Please pay at the cashier." } as PrintDocumentRow] : []),
+      ...customerFooter,
+    ],
+  };
+}
+
+/**
+ * KOT — the kitchen's preparation ticket for ONE sent order. No prices, no
+ * totals, no payment: item names are bold capitals so the kitchen can read
+ * them at a glance, with any note written under its item.
+ */
+export function buildKotDocument(input: KotDocumentInput, branding: DocumentBranding): PrintDocumentDto {
+  const splitLines = (text: string | null) =>
+    (text ?? "")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+  const totalItems = input.items.reduce((sum, item) => sum + item.quantity, 0);
+  const kitchenNote = splitLines(input.kitchenNote);
+
+  return {
+    kind: "KOT",
+    number: kotDocumentNumber(input.orderNumber),
+    rows: [
+      ...header(branding, [input.waiterName], branding.kotShowLogo),
+      pair("Table:", input.tableNumber),
+      pair("Date:", formatDocumentDate(input.createdAt)),
+      pair("Time:", formatDocumentTime(input.createdAt)),
+      { kind: "pair", label: "KOT #:", value: kotDocumentNumber(input.orderNumber), bold: true },
+      { kind: "divider" },
+      { kind: "columns", item: "Item", qty: "Qty", last: "Notes", header: true, bold: true },
+      ...input.items.flatMap((item): PrintDocumentRow[] => {
+        const notes = splitLines(item.notes);
+        return [
+          { kind: "columns", item: item.name.toUpperCase(), qty: String(item.quantity), last: notes.length ? "" : "-", bold: true },
+          ...notes.map((note): PrintDocumentRow => ({ kind: "note", text: `Note: ${note}` })),
+        ];
+      }),
+      ...(kitchenNote.length
+        ? [
+            { kind: "divider" } as PrintDocumentRow,
+            { kind: "center", text: "SPECIAL NOTE", bold: true } as PrintDocumentRow,
+            ...kitchenNote.map((line): PrintDocumentRow => ({ kind: "center", text: line, bold: true })),
+          ]
+        : []),
+      { kind: "divider" },
+      { kind: "center", text: `TOTAL ITEMS: ${totalItems}`, bold: true },
+      { kind: "divider" },
+      { kind: "center", text: "KITCHEN ORDER", bold: true, large: true },
+      { kind: "blank" },
+      { kind: "center", text: "Please prepare the above items" },
+      { kind: "center", text: "as soon as possible." },
+      { kind: "divider" },
+      { kind: "center", text: "THANK YOU", bold: true },
+    ],
+  };
+}
+
+// ── Thermal printer rendering (48 columns) ───────────────────────────
+
+/** Splits text into lines of at most `first` chars, then `rest` chars, breaking at spaces where possible. */
+function wrapWords(text: string, first: number, rest: number): string[] {
+  const lines: string[] = [];
+  let current = "";
+  let limit = first;
+  for (const word of text.split(/\s+/).filter(Boolean)) {
+    let remaining = word;
+    while (remaining.length > 0) {
+      const candidate = current ? `${current} ${remaining}` : remaining;
+      if (candidate.length <= limit) {
+        current = candidate;
+        remaining = "";
+      } else if (current) {
+        lines.push(current);
+        current = "";
+        limit = rest;
+      } else {
+        // A single word longer than the line — hard-split it.
+        lines.push(remaining.slice(0, limit));
+        remaining = remaining.slice(limit);
+        limit = rest;
+      }
+    }
+  }
+  if (current || lines.length === 0) lines.push(current);
+  return lines;
+}
+
+/**
+ * One label/value pair as fixed-width lines: label left, value flush right
+ * on the first line. A too-long label wraps onto indented lines below.
+ */
+export function formatPairLines(label: string, value: string, width = DOCUMENT_COLUMNS): string[] {
+  const room = width - value.length - 1; // always at least one space before the value
+  const indent = "   ";
+  const [firstLabel, ...more] = wrapWords(label, Math.max(1, room), width - indent.length);
+  return [
+    firstLabel! + " ".repeat(Math.max(1, width - firstLabel!.length - value.length)) + value,
+    ...more.map((line) => indent + line),
+  ];
+}
+
+/**
+ * One Item / Qty / Price-or-Notes row. A long item name wraps inside its own
+ * column (continuation lines indented), so Qty and Price never move.
+ */
+export function formatColumnLines(item: string, qty: string, last: string): string[] {
+  const [first, ...more] = wrapWords(item, ITEM_WIDTH, ITEM_WIDTH - 2);
+  return [
+    // trimEnd: a KOT item with notes has an empty Notes cell — no trailing blanks to the printer.
+    (first!.padEnd(ITEM_WIDTH) + "  " + qty.padStart(QTY_WIDTH) + last.padStart(LAST_WIDTH)).trimEnd(),
+    ...more.map((line) => `  ${line}`),
+  ];
+}
+
+/** The document as styled thermal-printer lines (ESC/POS bold/centre/tall per line). */
+export function documentToTicketLines(doc: PrintDocumentDto, width = DOCUMENT_COLUMNS): TicketLine[] {
+  const lines: TicketLine[] = [];
+  for (const row of doc.rows) {
+    switch (row.kind) {
+      case "logo":
+        lines.push(LOGO_TICKET_LINE);
+        break;
+      case "center":
+        lines.push({ text: row.text, align: "center", bold: row.bold, tall: row.large });
+        break;
+      case "pair":
+        for (const text of formatPairLines(row.label, row.value, width)) {
+          lines.push({ text, bold: row.bold, tall: row.large });
+        }
+        break;
+      case "columns":
+        for (const text of formatColumnLines(row.item, row.qty, row.last)) {
+          lines.push({ text, bold: row.bold });
+        }
+        break;
+      case "note":
+        for (const text of wrapWords(row.text, width - 4, width - 6)) {
+          lines.push({ text: `    ${text}` });
+        }
+        break;
+      case "divider":
+        lines.push({ text: "-".repeat(width) });
+        break;
+      case "blank":
+        lines.push({ blank: true });
+        break;
+    }
+  }
+  return lines;
+}

@@ -19,7 +19,7 @@ export function create(openedById: string, openingCash: number) {
   return prisma.businessDay.create({ data: { openedById, openingCash }, include: businessDayInclude });
 }
 
-export function close(
+export async function close(
   id: string,
   closedById: string,
   closedAt: Date,
@@ -33,9 +33,11 @@ export function close(
     cashDifference: number | null;
   }
 ) {
-  return prisma.businessDay.update({
-    where: { id },
+  // Only closes a day that is still open — two managers pressing Close at
+  // the same moment can't both close it (the second gets null → "already closed").
+  const { count } = await prisma.businessDay.updateMany({
+    where: { id, isClosed: false },
     data: { isClosed: true, closedById, closedAt, ...totals },
-    include: businessDayInclude,
   });
+  return count === 0 ? null : findById(id);
 }

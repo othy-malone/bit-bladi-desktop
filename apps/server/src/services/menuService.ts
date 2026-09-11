@@ -1,18 +1,86 @@
+import { prisma } from "../lib/prisma.js";
 import { AppError } from "../lib/AppError.js";
 import * as menuRepository from "../repositories/menuRepository.js";
 import { recordAuditLog } from "./auditService.js";
-import { toCategoryDto } from "./mappers.js";
-import type { CreateCategoryInput, CreateMenuItemInput, UpdateMenuItemInput } from "@bit-bladi/validation";
+import { toCategoryDto, toManagedCategoryDto, toManagedMenuItemDto } from "./mappers.js";
+import type {
+  CreateCategoryInput,
+  CreateMenuItemInput,
+  SetMenuItemRecipeInput,
+  UpdateMenuItemInput,
+} from "@bit-bladi/validation";
 import type { RequestContext } from "./authService.js";
+import type { MenuAvailabilityRow } from "@bit-bladi/types";
+import { computeMenuAvailability, notifyStockChanged } from "./inventoryService.js";
 
 export async function getMenu() {
   const categories = await menuRepository.findMenu();
-  return categories.map(toCategoryDto);
+  const availability = await computeMenuAvailability(prisma);
+  return categories.map((category) => toCategoryDto(category, availability));
 }
 
 export async function getMenuForManagement() {
   const categories = await menuRepository.findMenuForManagement();
-  return categories.map(toCategoryDto);
+  const availability = await computeMenuAvailability(prisma);
+  return categories.map((category) => toManagedCategoryDto(category, availability));
+}
+
+/** Live sellable counts for every stock-tracked dish — what the waiter screen caps the cart with. */
+export async function getMenuAvailability(): Promise<MenuAvailabilityRow[]> {
+  const availability = await computeMenuAvailability(prisma);
+  return [...availability].map(([menuItemId, availableQuantity]) => ({
+    menuItemId,
+    availableQuantity,
+    isOutOfStock: availableQuantity < 1,
+  }));
+}
+
+/**
+ * A recipe may only reference stock items that exist and are still active.
+ * Checked here, when the manager saves the recipe, rather than at sale time
+ * — a sale must never fail because of a stale link (applySaleDeduction
+ * skips such lines instead).
+ */
+async function assertLinkableStockItems(inventoryItemIds: string[]) {
+  if (inventoryItemIds.length === 0) return;
+  const found = await prisma.inventoryItem.findMany({
+    where: { id: { in: inventoryItemIds }, isActive: true },
+    select: { id: true },
+  });
+  if (found.length !== inventoryItemIds.length) {
+    throw AppError.badRequest("One of those stock items doesn't exist or has been deactivated");
+  }
+}
+
+/** Replaces a dish's recipe wholesale — an empty list unlinks it from stock entirely. */
+export async function setMenuItemRecipe(
+  id: string,
+  input: SetMenuItemRecipeInput,
+  actorId: string,
+  ctx: RequestContext
+) {
+  const existing = await menuRepository.findMenuItemById(id);
+  if (!existing) {
+    throw AppError.notFound("Menu item not found");
+  }
+  await assertLinkableStockItems(input.ingredients.map((i) => i.inventoryItemId));
+
+  const updated = await menuRepository.replaceMenuItemRecipe(id, input.ingredients);
+
+  await recordAuditLog({
+    userId: actorId,
+    action: "MENU_ITEM_RECIPE_SET",
+    entityType: "MenuItem",
+    entityId: id,
+    newValue: { name: existing.name, ingredients: input.ingredients },
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
+
+  // A new or changed recipe can make the dish sellable, sold out, or untracked.
+  notifyStockChanged([]);
+
+  return toManagedMenuItemDto(updated, await computeMenuAvailability(prisma, [id]));
 }
 
 export async function createCategory(input: CreateCategoryInput, actorId: string, ctx: RequestContext) {

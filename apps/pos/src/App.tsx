@@ -55,6 +55,12 @@ const ExpensesPage = lazy(() =>
 const InventoryPage = lazy(() =>
   import("./pages/manager/InventoryPage").then((m) => ({ default: m.InventoryPage }))
 );
+const AccountabilityPage = lazy(() =>
+  import("./pages/manager/AccountabilityPage").then((m) => ({ default: m.AccountabilityPage }))
+);
+const MyAccountabilityPage = lazy(() =>
+  import("./pages/MyAccountabilityPage").then((m) => ({ default: m.MyAccountabilityPage }))
+);
 
 function RouteLoading() {
   return <div className="flex min-h-screen items-center justify-center bg-warm-white text-neutral-500">Loading...</div>;
@@ -201,6 +207,22 @@ export function App() {
             element={
               <Protected>
                 <InventoryPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/manager/accountability"
+            element={
+              <Protected>
+                <AccountabilityPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/my-accountability"
+            element={
+              <Protected>
+                <MyAccountabilityPage />
               </Protected>
             }
           />

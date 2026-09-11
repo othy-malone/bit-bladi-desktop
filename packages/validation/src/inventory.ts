@@ -1,15 +1,21 @@
 import { z } from "zod";
 import { INVENTORY_TX_TYPES } from "@bit-bladi/types";
 
+export const createInventoryCategorySchema = z.object({
+  name: z.string().trim().min(1).max(60),
+});
+
 export const createInventoryItemSchema = z.object({
   name: z.string().trim().min(1).max(80),
   unit: z.string().trim().min(1).max(20),
+  categoryId: z.string().uuid(),
   lowStockThreshold: z.number().min(0).default(0),
 });
 
 export const updateInventoryItemSchema = z.object({
   name: z.string().trim().min(1).max(80).optional(),
   unit: z.string().trim().min(1).max(20).optional(),
+  categoryId: z.string().uuid().optional(),
   lowStockThreshold: z.number().min(0).optional(),
   isActive: z.boolean().optional(),
 });
@@ -29,6 +35,7 @@ export const recordInventoryTransactionSchema = z.object({
   direction: z.enum(["INCREASE", "DECREASE"]).optional(),
 });
 
+export type CreateInventoryCategoryInput = z.infer<typeof createInventoryCategorySchema>;
 export type CreateInventoryItemInput = z.infer<typeof createInventoryItemSchema>;
 export type UpdateInventoryItemInput = z.infer<typeof updateInventoryItemSchema>;
 export type RecordInventoryTransactionInput = z.infer<typeof recordInventoryTransactionSchema>;

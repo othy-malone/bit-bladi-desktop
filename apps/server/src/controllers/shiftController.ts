@@ -30,17 +30,27 @@ export async function openHandler(req: Request, res: Response) {
   res.status(201).json({ data: shift });
 }
 
+const COUNT_PARAMS = [
+  "cashCounted",
+  "mpesaPaybillCounted",
+  "mpesaSendMoneyCounted",
+  "mpesaPochiCounted",
+  "cardCounted",
+] as const;
+
+/** Live preview: any of the five counted figures may be passed as query params while the cashier types. */
 export async function getBalanceHandler(req: Request, res: Response) {
-  const cashCountedParam = req.query.cashCounted;
-  let cashCounted: number | undefined;
-  if (cashCountedParam !== undefined) {
-    const parsed = Number(cashCountedParam);
+  const entered: Partial<Record<(typeof COUNT_PARAMS)[number], number>> = {};
+  for (const key of COUNT_PARAMS) {
+    const raw = req.query[key];
+    if (raw === undefined || raw === "") continue;
+    const parsed = Number(raw);
     if (!Number.isFinite(parsed) || parsed < 0) {
-      throw AppError.badRequest("cashCounted must be a non-negative number");
+      throw AppError.badRequest(`${key} must be a non-negative number`);
     }
-    cashCounted = parsed;
+    entered[key] = parsed;
   }
-  const balance = await shiftService.getBalance(req.params.id!, actor(req), cashCounted);
+  const balance = await shiftService.getBalance(req.params.id!, actor(req), entered);
   res.json({ data: balance });
 }
 
@@ -50,8 +60,8 @@ export async function getPendingBillsHandler(req: Request, res: Response) {
 }
 
 export async function closeHandler(req: Request, res: Response) {
-  const { cashCounted } = req.body as CloseShiftInput;
-  const result = await shiftService.close(req.params.id!, cashCounted, actor(req), requestContext(req));
+  const input = req.body as CloseShiftInput;
+  const result = await shiftService.close(req.params.id!, input, actor(req), requestContext(req));
   res.json({ data: result });
 }
 

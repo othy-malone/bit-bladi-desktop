@@ -15,8 +15,8 @@ import { test, expect, type Page } from "@playwright/test";
  * Two separate browser contexts simulate two separate staff terminals.
  */
 
-const WAITER = { pin: "4444" };
-const CASHIER = { pin: "3333" };
+const WAITER = { pin: "4862" };
+const CASHIER = { pin: "3790" };
 const TABLE = "T02";
 
 async function login(page: Page, creds: { pin: string }) {
@@ -27,6 +27,8 @@ async function login(page: Page, creds: { pin: string }) {
   for (const digit of creds.pin) {
     await page.getByRole("button", { name: digit, exact: true }).click();
   }
+  // PINs are 4–6 digits now, so the pad waits for "Sign in" instead of submitting at 4.
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
 }
 
 test("waiter sends an order and prints the bill, cashier settles it", async ({ browser }) => {

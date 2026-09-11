@@ -16,6 +16,20 @@ router.post(
   validateBody(createBillSchema),
   asyncHandler(billController.createBillHandler)
 );
+// Fixed paths must come before "/:id".
+router.get("/pending-printed", requireAuth, canSettle, asyncHandler(billController.pendingPrintedHandler));
+router.get(
+  "/pending-printed/mine",
+  requireAuth,
+  requireRole(...ROLE_PERMISSIONS.CREATE_ORDER),
+  asyncHandler(billController.myPendingPrintedHandler)
+);
+router.get(
+  "/ledger",
+  requireAuth,
+  requireRole(...ROLE_PERMISSIONS.REVIEW_DISCREPANCY),
+  asyncHandler(billController.ledgerHandler)
+);
 router.get("/:id", requireAuth, canSettle, asyncHandler(billController.getBillHandler));
 
 export default router;

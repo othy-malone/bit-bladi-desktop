@@ -7,5 +7,9 @@ import type { ReactNode } from "react";
  * column the same width/gutters instead of each one picking its own.
  */
 export function PageContainer({ children, wide = false }: { children: ReactNode; wide?: boolean }) {
-  return <div className={`mx-auto px-6 py-6 ${wide ? "max-w-6xl" : "max-w-4xl"}`}>{children}</div>;
+  return (
+    <div className={`mx-auto px-6 py-6 print:max-w-none print:px-0 ${wide ? "max-w-6xl" : "max-w-4xl"}`}>
+      {children}
+    </div>
+  );
 }

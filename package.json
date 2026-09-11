@@ -1,7 +1,7 @@
 {
   "name": "bit-bladi",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Bit Bladi restaurant POS monorepo",
   "workspaces": [
     "apps/*",
@@ -21,7 +21,6 @@
     "db:migrate": "prisma migrate dev",
     "db:seed": "tsx --env-file=.env prisma/seed.ts",
     "db:studio": "prisma studio",
-    "db:backup": "node scripts/backup-db.mjs",
     "build:desktop": "node scripts/build-desktop.mjs"
   },
   "devDependencies": {

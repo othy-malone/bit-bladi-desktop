@@ -5,6 +5,8 @@ import { setIo } from "./websocket/realtime.js";
 import { env } from "./lib/env.js";
 import { logger } from "./lib/logger.js";
 import { ensureDefaultCategories } from "./services/expenseService.js";
+import { ensureDefaultCategories as ensureDefaultInventoryCategories } from "./services/inventoryService.js";
+import { startBackupScheduler } from "./services/backupService.js";
 
 const app = createApp();
 const httpServer = createServer(app);
@@ -14,9 +16,12 @@ setIo(initSocketServer(httpServer));
 // merely upgrading to this feature also gets the default categories —
 // unlike firstRunSeed, which only ever runs once, on a totally empty DB.
 await ensureDefaultCategories();
+await ensureDefaultInventoryCategories();
 
 const onListening = () => {
   logger.info(`Bit Bladi server listening on ${env.HOST ?? "0.0.0.0"}:${env.PORT}`);
+  // Daily automatic backups — independent of anyone closing the day.
+  startBackupScheduler();
 };
 
 // Only in standalone desktop mode (HOST=127.0.0.1, set by standalone.ts):
