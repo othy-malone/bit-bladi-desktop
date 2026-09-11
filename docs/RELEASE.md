@@ -77,6 +77,13 @@ Never delete an archived installer that is, or was recently, installed.
 6. Start the POS; check `http://127.0.0.1:4317/api/v1/health` says `HEALTHY`
    and the version; compare the snapshot (only expected differences: new
    migrations, staff activity).
+7. **Leftover files:** the NSIS installer overwrites files but never deletes
+   ones the new version no longer ships (found installing 0.2.0: four old
+   0.1.0 server files remained). Compare the installed
+   `resources\server\apps\server\dist` with the build's copy in the cargo
+   target folder, confirm nothing current references the extra files, and
+   delete them with the POS closed. (Harmless when unreferenced, but they
+   should not ship.)
 
 ## 5. Rolling back
 
