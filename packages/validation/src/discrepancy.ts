@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { DISCREPANCY_ACCOUNTABILITY } from "@bit-bladi/types";
+import {
+  DISCREPANCY_ACCOUNTABILITY,
+  PAYMENT_METHOD_CODES,
+  SHORTAGE_RECOVERY_SOURCES,
+} from "@bit-bladi/types";
 
 /**
  * A manager raising a discrepancy against a specific bill — money that was
@@ -73,6 +77,48 @@ export const acknowledgeShortageSchema = z.object({
   userId: z.string().uuid().optional(),
 });
 
+/**
+ * Money coming back against a posted shortage.
+ *
+ * CUSTOMER goes through the ordinary payment path and becomes a real
+ * Payment on the bill — so it needs the same fields any payment needs, and
+ * `paidByUserId` is meaningless for it. RESPONSIBLE_PERSON is a named
+ * person paying down their own share and must say who; it creates no
+ * Payment and never touches revenue.
+ */
+export const recordRecoverySchema = z
+  .object({
+    source: z.enum(SHORTAGE_RECOVERY_SOURCES),
+    amount: z.number().positive(),
+    methodCode: z.enum(PAYMENT_METHOD_CODES),
+    /** Required for RESPONSIBLE_PERSON, refused for CUSTOMER — see the refine below. */
+    paidByUserId: z.string().uuid().optional(),
+    channel: z.string().trim().max(60).optional(),
+    reference: z.string().trim().max(120).optional(),
+    note: z.string().trim().max(300).optional(),
+    /** Protects a double-tapped "Record recovery" exactly as payments are protected. */
+    idempotencyKey: z.string().trim().min(8).max(120).optional(),
+  })
+  .refine((v) => v.source !== "RESPONSIBLE_PERSON" || !!v.paidByUserId, {
+    message: "Say which responsible person is paying",
+    path: ["paidByUserId"],
+  })
+  .refine((v) => v.source !== "CUSTOMER" || !v.paidByUserId, {
+    message: "A customer payment is not paid by a member of staff",
+    path: ["paidByUserId"],
+  });
+
+/**
+ * Management accepting part or all of a shortage as a loss. Never
+ * automatic: the amount and the reason are both mandatory, and an
+ * unassigned or simply uncollected balance is never written off on its
+ * own.
+ */
+export const writeOffShortageSchema = z.object({
+  amount: z.number().positive(),
+  reason: z.string().trim().min(3).max(500),
+});
+
 /** Manager approval of the assignment set — the step that posts it. */
 export const approveShortageSchema = z.object({
   reason: z.string().trim().min(3).max(500).optional(),
@@ -96,4 +142,6 @@ export type AssignDiscrepancyInput = z.infer<typeof assignDiscrepancySchema>;
 export type AssignResponsibilityInput = z.infer<typeof assignResponsibilitySchema>;
 export type AcknowledgeShortageInput = z.infer<typeof acknowledgeShortageSchema>;
 export type ApproveShortageInput = z.infer<typeof approveShortageSchema>;
+export type RecordRecoveryInput = z.infer<typeof recordRecoverySchema>;
+export type WriteOffShortageInput = z.infer<typeof writeOffShortageSchema>;
 export type ShiftActualsInput = z.infer<typeof shiftActualsSchema>;

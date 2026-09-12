@@ -43,6 +43,14 @@ const EXPECTED_TRIGGERS = [
   "PaymentDiscrepancy_stage_check_update",
   "ShortageAssignment_amount_check_insert",
   "ShortageAssignment_amount_check_update",
+  // Recovery and write-off (2026-09-13): money back is always a positive
+  // amount from one of two sources, and a write-off amount is never edited.
+  "ShortageRecovery_amount_check_insert",
+  "ShortageRecovery_amount_check_update",
+  "ShortageRecovery_source_check_insert",
+  "ShortageRecovery_source_check_update",
+  "ShortageWriteOff_amount_check_insert",
+  "ShortageWriteOff_amount_check_update",
 ];
 
 let dir: string;

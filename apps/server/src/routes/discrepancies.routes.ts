@@ -5,7 +5,9 @@ import {
   assignDiscrepancySchema,
   assignResponsibilitySchema,
   createDiscrepancySchema,
+  recordRecoverySchema,
   resolveDiscrepancySchema,
+  writeOffShortageSchema,
 } from "@bit-bladi/validation";
 import { ROLE_PERMISSIONS } from "@bit-bladi/types";
 import { asyncHandler } from "../lib/asyncHandler.js";
@@ -21,6 +23,8 @@ const canReview = requireRole(...ROLE_PERMISSIONS.REVIEW_DISCREPANCY);
 // service, not here — a role list cannot express "your own".
 const canAcknowledge = requireRole(...ROLE_PERMISSIONS.ACKNOWLEDGE_ACCOUNTABILITY);
 const canApprove = requireRole(...ROLE_PERMISSIONS.APPROVE_ACCOUNTABILITY);
+const canRecordRecovery = requireRole(...ROLE_PERMISSIONS.RECORD_RECOVERY);
+const canWriteOff = requireRole(...ROLE_PERMISSIONS.WRITE_OFF_ACCOUNTABILITY);
 
 /**
  * A staff member's own accountability view. Must come before "/:id"-style
@@ -66,6 +70,24 @@ router.post(
   canApprove,
   validateBody(approveShortageSchema),
   asyncHandler(discrepancyController.approveHandler)
+);
+
+// Money back, and accepting a loss. A cashier may take a recovery (it is
+// till work); only management may write one off.
+router.get("/:id", requireAuth, canRecordRecovery, asyncHandler(discrepancyController.getOneHandler));
+router.post(
+  "/:id/recoveries",
+  requireAuth,
+  canRecordRecovery,
+  validateBody(recordRecoverySchema),
+  asyncHandler(discrepancyController.recordRecoveryHandler)
+);
+router.post(
+  "/:id/write-off",
+  requireAuth,
+  canWriteOff,
+  validateBody(writeOffShortageSchema),
+  asyncHandler(discrepancyController.writeOffHandler)
 );
 
 router.post(

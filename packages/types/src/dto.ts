@@ -15,6 +15,7 @@ import type {
   RefundStatus,
   Role,
   ShiftStatus,
+  ShortageRecoverySource,
   ShortageStage,
   TableStatus,
 } from "./enums.js";
@@ -998,10 +999,42 @@ export interface ShortageAssignmentDto {
   assignedByName: string;
   assignedAt: string;
   reason: string;
+  /**
+   * What this person still owes: their share, less their own payments,
+   * less their proportional part of any customer money or write-off. A
+   * customer settling the bill clears everyone; one person paying never
+   * reduces another's share.
+   */
+  remaining: string;
   /** Set once the signed paper form is back. Null means still awaiting signature. */
   acknowledgedAt: string | null;
   /** Who recorded the signature — the person themselves, or a manager on their behalf. */
   acknowledgedByName: string | null;
+}
+
+/** One payment back against a shortage — see ShortageRecovery in schema.prisma. */
+export interface ShortageRecoveryDto {
+  id: string;
+  amount: string;
+  source: ShortageRecoverySource;
+  methodCode: string;
+  reference: string | null;
+  note: string | null;
+  /** The responsible person who paid; null for a customer settlement. */
+  paidByName: string | null;
+  paidByRole: Role | null;
+  /** The real Payment this created, for a customer settlement. */
+  paymentId: string | null;
+  receivedByName: string;
+  createdAt: string;
+}
+
+export interface ShortageWriteOffDto {
+  id: string;
+  amount: string;
+  reason: string;
+  authorizedByName: string;
+  createdAt: string;
 }
 
 export interface PaymentDiscrepancyDto {
@@ -1066,6 +1099,28 @@ export interface PaymentDiscrepancyDto {
   reviewedAt: string | null;
   postedByName: string | null;
   postedAt: string | null;
+
+  // ── Recovery and write-off (2026-09-13) ────────────────────────────
+  recoveries: ShortageRecoveryDto[];
+  writeOffs: ShortageWriteOffDto[];
+  /** Paid back by the people held responsible. Never counted as revenue. */
+  staffRecovered: string;
+  /** Settled by the customer through the ordinary payment path. Revenue, on the day it arrived. */
+  customerRecovered: string;
+  writtenOff: string;
+  /**
+   * What is still unaccounted for: shortage − staff recoveries − customer
+   * payments − write-offs, never below zero. This is the restaurant's
+   * remaining loss, and is NOT the same number as what the customer owes.
+   */
+  accountabilityOutstanding: string;
+  /**
+   * What the CUSTOMER still owes on the bill, read live from the bill and
+   * its payments. Deliberately separate: a member of staff repaying their
+   * share does not pay the customer's bill, and this number does not move
+   * when they do. Null when the shortage isn't tied to a bill.
+   */
+  customerOutstanding: string | null;
 }
 
 export interface ShiftReportDto {

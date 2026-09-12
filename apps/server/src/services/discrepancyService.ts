@@ -4,7 +4,9 @@ import { AppError } from "../lib/AppError.js";
 import { recordAuditLog } from "./auditService.js";
 import { emitToRoles } from "../websocket/realtime.js";
 import { railForDiscrepancy } from "../domain/paymentRails.js";
-import { sumNetPayments } from "../domain/paymentMath.js";
+import { netPaymentAmount, sumNetPayments } from "../domain/paymentMath.js";
+import { assertRecoveryFits, computeShortageBalance, stageAfterRecovery } from "../domain/shortageBalance.js";
+import * as paymentService from "./paymentService.js";
 import {
   deriveAccountabilityBucket,
   originalWaiter,
@@ -22,12 +24,16 @@ import type {
   AssignDiscrepancyInput,
   AssignResponsibilityInput,
   CreateDiscrepancyInput,
+  RecordPaymentInput,
+  RecordRecoveryInput,
   ResolveDiscrepancyInput,
+  WriteOffShortageInput,
 } from "@bit-bladi/validation";
 import type {
   DiscrepancyAccountability,
   PaymentDiscrepancyDto,
   ReconciliationTransactionRow,
+  ShortageRecoverySource,
   ShortageStage,
 } from "@bit-bladi/types";
 
@@ -863,6 +869,391 @@ export async function approve(
     userAgent: ctx.userAgent,
   });
   notifyManagers(id);
+  return toDto(updated);
+}
+
+
+// ── Recovery and write-off (2026-09-13, commit 2) ────────────────────
+//
+// The rule this whole section exists to protect: a member of staff
+// repaying a loss is NOT a sale. Revenue is computed from Payment rows
+// alone (paymentTotals.moneyReceivedByMethod), so a RESPONSIBLE_PERSON
+// recovery — which writes only a ShortageRecovery row — cannot reach the
+// day's takings, the shift rails, or any report. A CUSTOMER settlement is
+// the opposite: it goes through paymentService.recordPayment like any
+// other payment and IS revenue, on the day the money arrived, while the
+// bill and its orders keep the business day they have always had.
+
+const recoveryInclude = { paidByUser: true, receivedBy: true } as const;
+const writeOffInclude = { authorizedBy: true } as const;
+
+const fullInclude = {
+  ...accountabilityInclude,
+  recoveries: { include: recoveryInclude, orderBy: { createdAt: "asc" } },
+  writeOffs: { include: writeOffInclude, orderBy: { createdAt: "asc" } },
+} as const;
+
+/**
+ * What the CUSTOMER still owes on the bill — the existing billing
+ * arithmetic, not a second one: the bill's total less what its own
+ * non-voided payments actually received (tendered − change, via
+ * sumNetPayments). Deliberately independent of anything in the
+ * accountability ledger, because a waiter repaying his share does not pay
+ * the customer's bill.
+ */
+async function customerOutstandingFor(billId: string | null): Promise<number | null> {
+  if (!billId) return null;
+  const bill = await prisma.bill.findUnique({ where: { id: billId }, include: { payments: true } });
+  if (!bill) return null;
+  const received = sumNetPayments(bill.payments.filter((p) => !p.voidedAt));
+  return Math.max(0, money(Number(bill.total) - received));
+}
+
+/**
+ * Loads a shortage with everything the money rules need, and fills in the
+ * live customer-side balance alongside it.
+ */
+async function findWithLedger(id: string): Promise<DiscrepancyWithContext> {
+  const row = (await prisma.paymentDiscrepancy.findUnique({
+    where: { id },
+    include: fullInclude,
+  })) as DiscrepancyWithContext | null;
+  if (!row) {
+    throw AppError.notFound("Shortage not found");
+  }
+  row.customerOutstanding = await customerOutstandingFor(row.billId);
+  return row;
+}
+
+function balanceOf(row: DiscrepancyWithContext) {
+  return computeShortageBalance(
+    shortageAmountOf(row),
+    (row.recoveries ?? []).map((r) => ({
+      amount: Number(r.amount),
+      source: r.source as ShortageRecoverySource,
+      paidByUserId: r.paidByUserId,
+    })),
+    (row.writeOffs ?? []).map((w) => ({ amount: Number(w.amount) }))
+  );
+}
+
+/**
+ * Moves a posted shortage's stage to match its money, and closes the
+ * legacy `status` once nothing is left owing. Before posting, stage is
+ * driven by the review/assign/sign path instead and this leaves it alone.
+ *
+ * Settling is the ONLY thing that sets status = RESOLVED. Assigning
+ * responsibility never does — a named, signed, posted shortage is still
+ * money the restaurant has not got back.
+ */
+async function syncAfterMoneyMoved(id: string): Promise<DiscrepancyWithContext> {
+  const row = await findWithLedger(id);
+  if (!row.postedAt) return row;
+
+  const balance = balanceOf(row);
+  const stage = stageAfterRecovery(balance);
+  const settled = balance.outstanding <= 0;
+  const status = settled ? "RESOLVED" : "OPEN";
+  if (stage === row.stage && status === row.status) return row;
+
+  await prisma.paymentDiscrepancy.update({
+    where: { id },
+    data: {
+      stage,
+      status,
+      // Resolving through recovery is not a manager's written decision, so
+      // resolutionReason stays null — the ledger says how it was settled.
+      ...(settled && !row.resolvedAt ? { resolvedAt: new Date() } : {}),
+    },
+  });
+  return findWithLedger(id);
+}
+
+/**
+ * Links any payment the customer has already made on the bill since the
+ * shortage was raised into the ledger, so the normal "cashier settles the
+ * bill at the till" path feeds accountability without anyone having to
+ * remember a special screen.
+ *
+ * Idempotent by construction: ShortageRecovery.paymentId is UNIQUE, so a
+ * payment can never be counted against a shortage twice, however many
+ * times this runs.
+ */
+async function linkCustomerPayments(row: DiscrepancyWithContext, actorId: string): Promise<boolean> {
+  if (!row.billId) return false;
+  const known = new Set((row.recoveries ?? []).map((r) => r.paymentId).filter(Boolean));
+  const payments = await prisma.payment.findMany({
+    where: { billId: row.billId, voidedAt: null, createdAt: { gte: row.createdAt } },
+    include: { method: true },
+    orderBy: { createdAt: "asc" },
+  });
+
+  let linked = false;
+  let outstanding = balanceOf(row).outstanding;
+  for (const payment of payments) {
+    if (known.has(payment.id) || outstanding <= 0) continue;
+    // Only what actually arrived, and never more than is still
+    // unaccounted for — a customer who overpays does not create a credit
+    // against the shortage.
+    const received = money(Math.min(netPaymentAmount(payment), outstanding));
+    if (received <= 0) continue;
+    await prisma.shortageRecovery.create({
+      data: {
+        discrepancyId: row.id,
+        amount: received,
+        source: "CUSTOMER",
+        methodCode: payment.method.code,
+        reference: payment.reference,
+        note: "Customer settled the bill",
+        paymentId: payment.id,
+        receivedById: payment.cashierId,
+      },
+    });
+    await recordAuditLog({
+      userId: actorId,
+      action: "SHORTAGE_RECOVERY_RECORDED",
+      entityType: "PaymentDiscrepancy",
+      entityId: row.id,
+      newValue: {
+        ...auditContext(row),
+        source: "CUSTOMER",
+        amount: received.toString(),
+        methodCode: payment.method.code,
+        paymentId: payment.id,
+        receivedBy: payment.cashierId,
+        note: "Matched from a payment recorded on the bill",
+      },
+    });
+    outstanding = money(outstanding - received);
+    linked = true;
+  }
+  return linked;
+}
+
+/**
+ * A shortage as the manager screens need it: ledger, balances, and the
+ * customer side, with any bill payments made in the meantime picked up
+ * first so the figures are never stale.
+ */
+export async function getWithLedger(id: string, actorId: string): Promise<PaymentDiscrepancyDto> {
+  let row = await findWithLedger(id);
+  if (await linkCustomerPayments(row, actorId)) {
+    row = await syncAfterMoneyMoved(id);
+  }
+  return toDto(row);
+}
+
+/**
+ * Records money coming back against a posted shortage.
+ *
+ * RESPONSIBLE_PERSON writes only a ledger row. It creates no Payment,
+ * touches no bill, and changes no revenue figure — the customer's bill
+ * stays unpaid, permanently and truthfully, because the customer never
+ * paid it.
+ *
+ * CUSTOMER goes through paymentService.recordPayment, the same path the
+ * till uses: the bill is settled, a receipt is raised, the table is
+ * released, and the money counts as revenue on the day it arrived. The
+ * bill and its orders keep the business day they were created on, which is
+ * what makes a next-day settlement land correctly on both dates at once.
+ */
+export async function recordRecovery(
+  id: string,
+  input: RecordRecoveryInput,
+  actor: { id: string },
+  ctx: RequestContext
+): Promise<PaymentDiscrepancyDto> {
+  let existing = await findWithLedger(id);
+  // Pick up anything already settled at the till before judging what is left.
+  if (await linkCustomerPayments(existing, actor.id)) {
+    existing = await syncAfterMoneyMoved(id);
+  }
+
+  if (!existing.postedAt) {
+    throw AppError.conflict(
+      "This accountability has not been posted yet — review it, assign responsibility and approve it first"
+    );
+  }
+
+  // Checked before the general "does this fit" rule below, so a cashier
+  // who tries to take money from a customer who has already settled gets
+  // the reason that actually applies to them, rather than a message about
+  // the accountability ledger they are not looking at.
+  if (input.source === "CUSTOMER") {
+    if (!existing.billId) {
+      throw AppError.badRequest("This shortage is not attached to a bill, so there is no customer payment to take");
+    }
+    const owes = (await customerOutstandingFor(existing.billId)) ?? 0;
+    if (owes <= 0) {
+      throw AppError.conflict(
+        "This customer's bill is already fully paid — there is nothing more to collect from them. " +
+          "If the shortage is still outstanding it has to be recovered from the people responsible, or written off."
+      );
+    }
+  }
+
+  const balance = balanceOf(existing);
+  const assignmentLines = (existing.assignments ?? []).map((a) => ({ userId: a.userId, amount: Number(a.amount) }));
+  const recoveryLines = (existing.recoveries ?? []).map((r) => ({
+    amount: Number(r.amount),
+    source: r.source as ShortageRecoverySource,
+    paidByUserId: r.paidByUserId,
+  }));
+  const writeOffLines = (existing.writeOffs ?? []).map((w) => ({ amount: Number(w.amount) }));
+
+  const problem = assertRecoveryFits(
+    { amount: input.amount, source: input.source, paidByUserId: input.paidByUserId ?? null },
+    balance,
+    assignmentLines,
+    recoveryLines,
+    writeOffLines
+  );
+  if (problem) {
+    throw AppError.badRequest(problem);
+  }
+
+  if (input.source === "RESPONSIBLE_PERSON") {
+    const assignment = (existing.assignments ?? []).find((a) => a.userId === input.paidByUserId);
+    if (!assignment) {
+      throw AppError.badRequest("That person does not carry any part of this shortage");
+    }
+    await prisma.shortageRecovery.create({
+      data: {
+        discrepancyId: id,
+        amount: input.amount,
+        source: "RESPONSIBLE_PERSON",
+        methodCode: input.methodCode,
+        reference: input.reference,
+        note: input.note,
+        paidByUserId: input.paidByUserId,
+        receivedById: actor.id,
+      },
+    });
+    const updated = await syncAfterMoneyMoved(id);
+    await recordAuditLog({
+      userId: actor.id,
+      action: "SHORTAGE_RECOVERY_RECORDED",
+      entityType: "PaymentDiscrepancy",
+      entityId: id,
+      newValue: {
+        ...accountabilityAudit(updated),
+        source: "RESPONSIBLE_PERSON",
+        amount: input.amount.toString(),
+        methodCode: input.methodCode,
+        paidBy: assignment.user.name,
+        paidByRole: assignment.user.role,
+        receivedBy: actor.id,
+        // Stated explicitly because it is the point of the whole design.
+        countsAsRevenue: false,
+        accountabilityOutstanding: balanceOf(updated).outstanding.toString(),
+      },
+      ip: ctx.ip,
+      userAgent: ctx.userAgent,
+    });
+    return toDto(updated);
+  }
+
+  // CUSTOMER — the ordinary payment path, not a second one. The bill is
+  // known to be outstanding: checked above, before the ledger rule.
+  const settled = await paymentService.recordPayment(
+    {
+      billId: existing.billId!,
+      methodCode: input.methodCode,
+      amount: input.amount,
+      channel: input.channel,
+      reference: input.reference,
+      idempotencyKey: input.idempotencyKey,
+    } as RecordPaymentInput,
+    actor.id,
+    ctx
+  );
+
+  // recordPayment has audited the payment itself. This is the
+  // accountability side of the same event: linkCustomerPayments picks up
+  // the new Payment and writes the ledger row, and the UNIQUE on
+  // paymentId makes that safe however many times it runs.
+  const afterPayment = await findWithLedger(id);
+  await linkCustomerPayments(afterPayment, actor.id);
+  const final = await syncAfterMoneyMoved(id);
+
+  await recordAuditLog({
+    userId: actor.id,
+    action: "SHORTAGE_RECOVERY_RECORDED",
+    entityType: "PaymentDiscrepancy",
+    entityId: id,
+    newValue: {
+      ...accountabilityAudit(final),
+      source: "CUSTOMER",
+      amount: input.amount.toString(),
+      methodCode: input.methodCode,
+      paymentId: settled.payment?.id ?? null,
+      receivedBy: actor.id,
+      countsAsRevenue: true,
+      // The two dates that must never be conflated.
+      originalBusinessDatePreserved: true,
+      accountabilityOutstanding: balanceOf(final).outstanding.toString(),
+    },
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
+  return toDto(final);
+}
+
+/**
+ * Management accepting part or all of a shortage as a loss.
+ *
+ * Never automatic. An unassigned remainder, or one simply not collected,
+ * stays outstanding until somebody with authority writes it off in an
+ * amount, with a reason. The shortage is not deleted or edited — the
+ * write-off sits beside it, like every other correction in this system.
+ */
+export async function writeOff(
+  id: string,
+  input: WriteOffShortageInput,
+  actor: { id: string },
+  ctx: RequestContext
+): Promise<PaymentDiscrepancyDto> {
+  let existing = await findWithLedger(id);
+  if (await linkCustomerPayments(existing, actor.id)) {
+    existing = await syncAfterMoneyMoved(id);
+  }
+
+  if (!existing.postedAt) {
+    throw AppError.conflict("This accountability has not been posted yet — there is nothing to write off");
+  }
+  const balance = balanceOf(existing);
+  if (balance.outstanding <= 0) {
+    throw AppError.conflict("There is nothing left outstanding on this shortage");
+  }
+  if (input.amount > balance.outstanding + 0.005) {
+    throw AppError.badRequest(
+      `Only KES ${balance.outstanding} is still outstanding — a write-off can never be more than that`
+    );
+  }
+
+  await prisma.shortageWriteOff.create({
+    data: { discrepancyId: id, amount: input.amount, reason: input.reason, authorizedById: actor.id },
+  });
+  const updated = await syncAfterMoneyMoved(id);
+  const after = balanceOf(updated);
+
+  await recordAuditLog({
+    userId: actor.id,
+    action: "SHORTAGE_WRITTEN_OFF",
+    entityType: "PaymentDiscrepancy",
+    entityId: id,
+    oldValue: { stage: existing.stage, outstanding: balance.outstanding.toString() },
+    newValue: {
+      ...accountabilityAudit(updated),
+      writtenOffAmount: input.amount.toString(),
+      writeOffReason: input.reason,
+      authorizedBy: actor.id,
+      accountabilityOutstanding: after.outstanding.toString(),
+      fullyWrittenOff: after.outstanding <= 0,
+    },
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
   return toDto(updated);
 }
 

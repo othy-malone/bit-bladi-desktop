@@ -12,7 +12,9 @@ import type {
   AssignDiscrepancyInput,
   AssignResponsibilityInput,
   CreateDiscrepancyInput,
+  RecordRecoveryInput,
   ResolveDiscrepancyInput,
+  WriteOffShortageInput,
 } from "@bit-bladi/validation";
 
 function requestContext(req: Request) {
@@ -98,6 +100,31 @@ export async function approveHandler(req: Request, res: Response) {
     requestContext(req)
   );
   res.json({ data: posted });
+}
+
+/** One shortage with its ledger and both outstanding balances. */
+export async function getOneHandler(req: Request, res: Response) {
+  res.json({ data: await discrepancyService.getWithLedger(req.params.id!, req.user!.id) });
+}
+
+export async function recordRecoveryHandler(req: Request, res: Response) {
+  const updated = await discrepancyService.recordRecovery(
+    req.params.id!,
+    req.body as RecordRecoveryInput,
+    req.user!,
+    requestContext(req)
+  );
+  res.status(201).json({ data: updated });
+}
+
+export async function writeOffHandler(req: Request, res: Response) {
+  const updated = await discrepancyService.writeOff(
+    req.params.id!,
+    req.body as WriteOffShortageInput,
+    req.user!,
+    requestContext(req)
+  );
+  res.status(201).json({ data: updated });
 }
 
 export async function resolveHandler(req: Request, res: Response) {

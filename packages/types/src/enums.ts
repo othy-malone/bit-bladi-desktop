@@ -99,6 +99,15 @@ export const SHORTAGE_STAGES = [
 ] as const;
 export type ShortageStage = (typeof SHORTAGE_STAGES)[number];
 
+/**
+ * Where money recovered against a shortage came from. The two are never
+ * converted into one another: a customer settling their bill is revenue
+ * and creates a real Payment; a member of staff repaying a loss is neither
+ * and creates only a ledger row.
+ */
+export const SHORTAGE_RECOVERY_SOURCES = ["CUSTOMER", "RESPONSIBLE_PERSON"] as const;
+export type ShortageRecoverySource = (typeof SHORTAGE_RECOVERY_SOURCES)[number];
+
 /** Stages at which the shortage is settled — no further money is expected. */
 export const SETTLED_SHORTAGE_STAGES: readonly ShortageStage[] = ["RECOVERED", "WRITTEN_OFF"];
 
@@ -242,9 +251,18 @@ export const ROLE_PERMISSIONS = {
   // share, unless you are a manager recording that the signed paper form
   // came back.
   ACKNOWLEDGE_ACCOUNTABILITY: ["OWNER", "MANAGER", "CASHIER", "WAITER"],
-  // Approving and posting a shortage, and (from commit 2) writing one off.
-  // Same audience as the other money-decision permissions.
+  // Approving and posting a shortage. Same audience as the other
+  // money-decision permissions.
   APPROVE_ACCOUNTABILITY: ["OWNER", "MANAGER"],
+  // Taking money back against a posted shortage — a cashier act, like
+  // settling any other payment (SETTLE_PAYMENT's audience). A customer
+  // returning the next day to pay an old bill is handled at the till by
+  // whoever is on it.
+  RECORD_RECOVERY: ["OWNER", "MANAGER", "CASHIER"],
+  // Accepting a loss. Deliberately narrower than recording money coming
+  // back: writing off is management deciding the restaurant will not get
+  // it, and is never something a till operator does.
+  WRITE_OFF_ACCOUNTABILITY: ["OWNER", "MANAGER"],
 } as const satisfies Record<string, readonly Role[]>;
 
 export type Permission = keyof typeof ROLE_PERMISSIONS;

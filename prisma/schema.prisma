@@ -63,6 +63,9 @@ model User {
   shortagesOwed          ShortageAssignment[]   @relation("ShortageAssignee")
   shortagesAssignedByMe  ShortageAssignment[]   @relation("ShortageAssignedBy")
   shortagesAcknowledged  ShortageAssignment[]   @relation("ShortageAcknowledgedBy")
+  shortagesPaid          ShortageRecovery[]     @relation("ShortagePaidBy")
+  shortageRecoveriesTaken ShortageRecovery[]    @relation("ShortageReceivedBy")
+  shortagesWrittenOff    ShortageWriteOff[]     @relation("ShortageWrittenOffBy")
   refundsRequested       RefundRequest[]        @relation("RefundRequestedBy")
   refundsDecided         RefundRequest[]        @relation("RefundDecidedBy")
   refundsCompleted       RefundRequest[]        @relation("RefundCompletedBy")
@@ -453,6 +456,10 @@ model Payment {
 
   receipt Receipt?
   refunds RefundRequest[]
+  // Set when this payment was the customer finally settling a bill that
+  // had already been raised as a shortage. Nothing about the payment
+  // itself differs — it is an ordinary payment on an ordinary bill.
+  shortageRecovery ShortageRecovery?
 
   @@index([billId])
 }
@@ -809,6 +816,8 @@ model PaymentDiscrepancy {
   // | AWAITING_APPROVAL | POSTED | OUTSTANDING | PARTIALLY_RECOVERED
   // | RECOVERED | WRITTEN_OFF
   assignments  ShortageAssignment[]
+  recoveries   ShortageRecovery[]
+  writeOffs    ShortageWriteOff[]
 
   // The manager has looked at it and accepted it is a real shortage —
   // deliberately its own step before naming anyone, so "nobody has looked
@@ -871,6 +880,72 @@ model ShortageAssignment {
   @@unique([discrepancyId, userId])
   @@index([discrepancyId])
   @@index([userId])
+}
+
+// Money that came back against a shortage. Deliberately its own ledger,
+// never a Payment: a member of staff repaying what went missing is not a
+// sale, and must never reach revenue. Revenue is computed from Payment
+// rows alone (paymentTotals.moneyReceivedByMethod), so a table the
+// reporting code never reads cannot leak into the day's takings.
+//
+// The two sources stay financially distinct and are never converted into
+// one another:
+//  - RESPONSIBLE_PERSON — a named person paying down their own share.
+//    Writes only this row. The customer's bill stays unpaid, historically
+//    and permanently, because the customer never paid it.
+//  - CUSTOMER — the customer finally settling the bill. That goes through
+//    the ordinary payment path (paymentService.recordPayment) exactly like
+//    any other payment, and `paymentId` links the resulting Payment here.
+//    The bill is then genuinely paid and the money is genuinely revenue,
+//    on the date it was received — while the bill and its orders keep the
+//    business day they were always on.
+model ShortageRecovery {
+  id            String             @id @default(uuid())
+  discrepancyId String
+  discrepancy   PaymentDiscrepancy @relation(fields: [discrepancyId], references: [id], onDelete: Cascade)
+  amount        Decimal
+  source        String // CUSTOMER | RESPONSIBLE_PERSON
+  methodCode    String // CASH | MPESA | CARD
+  reference     String?
+  note          String?
+
+  // Whose share this pays down. Set for RESPONSIBLE_PERSON, null for a
+  // customer payment — which reduces what is owed overall rather than any
+  // one person's share.
+  paidByUserId String?
+  paidByUser   User?   @relation("ShortagePaidBy", fields: [paidByUserId], references: [id])
+
+  // The real Payment, for a CUSTOMER recovery. Unique: one payment can
+  // only ever be counted once against a shortage, which is what stops the
+  // same settlement being recovered twice.
+  paymentId String?  @unique
+  payment   Payment? @relation(fields: [paymentId], references: [id])
+
+  receivedById String
+  receivedBy   User     @relation("ShortageReceivedBy", fields: [receivedById], references: [id])
+  createdAt    DateTime @default(now())
+
+  @@index([discrepancyId])
+  @@index([paidByUserId])
+  @@index([source])
+}
+
+// Management accepting part or all of a shortage as a loss. Never
+// automatic and never implied by an unassigned remainder: somebody with
+// authority has to say so, in an amount, with a reason. The shortage is
+// not deleted or edited — this sits beside it, like every other correction
+// in this system.
+model ShortageWriteOff {
+  id            String             @id @default(uuid())
+  discrepancyId String
+  discrepancy   PaymentDiscrepancy @relation(fields: [discrepancyId], references: [id], onDelete: Cascade)
+  amount        Decimal
+  reason        String
+  authorizedById String
+  authorizedBy   User     @relation("ShortageWrittenOffBy", fields: [authorizedById], references: [id])
+  createdAt      DateTime @default(now())
+
+  @@index([discrepancyId])
 }
 
 // A refund of money on an already-PAID bill. A cashier can never refund

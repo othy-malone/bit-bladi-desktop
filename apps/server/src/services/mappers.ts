@@ -26,6 +26,8 @@ import type {
   RefundRequest,
   RestaurantTable,
   ShortageAssignment,
+  ShortageRecovery,
+  ShortageWriteOff,
   TableSession,
   User,
 } from "@prisma/client";
@@ -71,11 +73,15 @@ import type {
   ShiftDto,
   ShiftStatus,
   ShortageAssignmentDto,
+  ShortageRecoveryDto,
+  ShortageRecoverySource,
   ShortageStage,
+  ShortageWriteOffDto,
   TableDto,
   TableStatus,
 } from "@bit-bladi/types";
 import { netPaymentAmount, sumNetPayments } from "../domain/paymentMath.js";
+import { computeShortageBalance, remainingForPerson } from "../domain/shortageBalance.js";
 
 /**
  * `availability` is inventoryService.computeMenuAvailability's result
@@ -341,6 +347,10 @@ export type DiscrepancyWithContext = PaymentDiscrepancy & {
   reviewedBy?: User | null;
   postedBy?: User | null;
   assignments?: ShortageAssignmentWithPeople[];
+  recoveries?: (ShortageRecovery & { paidByUser: User | null; receivedBy: User })[];
+  writeOffs?: (ShortageWriteOff & { authorizedBy: User })[];
+  /** Live customer-side balance, computed by the caller from the bill's own payments. */
+  customerOutstanding?: number | null;
 };
 
 /**
@@ -378,9 +388,41 @@ export function deriveAccountabilityBucket(
   return "UNASSIGNED";
 }
 
-export function toShortageAssignmentDto(row: ShortageAssignmentWithPeople): ShortageAssignmentDto {
+export function toShortageRecoveryDto(
+  row: ShortageRecovery & { paidByUser: User | null; receivedBy: User }
+): ShortageRecoveryDto {
   return {
     id: row.id,
+    amount: row.amount.toString(),
+    source: row.source as ShortageRecoverySource,
+    methodCode: row.methodCode,
+    reference: row.reference,
+    note: row.note,
+    paidByName: row.paidByUser?.name ?? null,
+    paidByRole: (row.paidByUser?.role as Role | undefined) ?? null,
+    paymentId: row.paymentId,
+    receivedByName: row.receivedBy.name,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+export function toShortageWriteOffDto(row: ShortageWriteOff & { authorizedBy: User }): ShortageWriteOffDto {
+  return {
+    id: row.id,
+    amount: row.amount.toString(),
+    reason: row.reason,
+    authorizedByName: row.authorizedBy.name,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+export function toShortageAssignmentDto(
+  row: ShortageAssignmentWithPeople,
+  remaining = Number(row.amount)
+): ShortageAssignmentDto {
+  return {
+    id: row.id,
+    remaining: remaining.toString(),
     userId: row.userId,
     userName: row.user.name,
     // Read live from the User row, never stored on the assignment: if
@@ -444,10 +486,31 @@ function shortageFields(row: DiscrepancyWithContext) {
   const assignments = row.assignments ?? [];
   const shortage = shortageAmountOf(row);
   const assignedTotal = assignments.reduce((sum, a) => sum + Number(a.amount), 0);
+
+  const recoveryLines = (row.recoveries ?? []).map((r) => ({
+    amount: Number(r.amount),
+    source: r.source as ShortageRecoverySource,
+    paidByUserId: r.paidByUserId,
+  }));
+  const writeOffLines = (row.writeOffs ?? []).map((w) => ({ amount: Number(w.amount) }));
+  const assignmentLines = assignments.map((a) => ({ userId: a.userId, amount: Number(a.amount) }));
+  const balance = computeShortageBalance(shortage, recoveryLines, writeOffLines);
+
   return {
     stage: row.stage as ShortageStage,
     shortageAmount: shortage.toString(),
-    assignments: assignments.map(toShortageAssignmentDto),
+    assignments: assignments.map((a) =>
+      toShortageAssignmentDto(a, remainingForPerson(a.userId, assignmentLines, recoveryLines, writeOffLines))
+    ),
+    recoveries: (row.recoveries ?? []).map(toShortageRecoveryDto),
+    writeOffs: (row.writeOffs ?? []).map(toShortageWriteOffDto),
+    staffRecovered: balance.staffRecovered.toString(),
+    customerRecovered: balance.customerRecovered.toString(),
+    writtenOff: balance.writtenOff.toString(),
+    accountabilityOutstanding: balance.outstanding.toString(),
+    customerOutstanding: row.customerOutstanding === undefined || row.customerOutstanding === null
+      ? null
+      : row.customerOutstanding.toString(),
     assignedTotal: assignedTotal.toString(),
     // Rounded to 2dp so a shared split of an odd amount doesn't leave
     // 0.000000001 outstanding and block a RECOVERED transition later.
