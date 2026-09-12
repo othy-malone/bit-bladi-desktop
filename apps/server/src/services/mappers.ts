@@ -25,9 +25,11 @@ import type {
   Receipt,
   RefundRequest,
   RestaurantTable,
+  ShortageAssignment,
   TableSession,
   User,
 } from "@prisma/client";
+import type { Prisma } from "@prisma/client";
 import type {
   BillDto,
   BillStatus,
@@ -65,8 +67,11 @@ import type {
   ReconciliationTransactionRow,
   RefundRequestDto,
   RefundStatus,
+  Role,
   ShiftDto,
   ShiftStatus,
+  ShortageAssignmentDto,
+  ShortageStage,
   TableDto,
   TableStatus,
 } from "@bit-bladi/types";
@@ -319,6 +324,12 @@ export function toCashWithdrawalDto(
   };
 }
 
+export type ShortageAssignmentWithPeople = ShortageAssignment & {
+  user: User;
+  assignedBy: User;
+  acknowledgedBy: User | null;
+};
+
 export type DiscrepancyWithContext = PaymentDiscrepancy & {
   bill: (Bill & { tableSession: TableSession & { table: RestaurantTable } }) | null;
   shift: CashierShift | null;
@@ -327,7 +338,63 @@ export type DiscrepancyWithContext = PaymentDiscrepancy & {
   createdBy: User;
   resolvedBy: User | null;
   assignedBy: User | null;
+  reviewedBy?: User | null;
+  postedBy?: User | null;
+  assignments?: ShortageAssignmentWithPeople[];
 };
+
+/**
+ * The money at stake as a positive figure. An overage is not a shortage:
+ * nobody owes it, so there is nothing to assign and this reads 0.
+ */
+export function shortageAmountOf(row: { difference: Prisma.Decimal | number | string }): number {
+  const diff = Number(row.difference);
+  return diff < 0 ? Math.abs(diff) : 0;
+}
+
+/**
+ * The legacy WAITER | CASHIER | UNASSIGNED bucket, derived from the
+ * per-person assignments so the old field stays truthful without being
+ * typed in twice. The existing shift-close gate, /my-accountability and
+ * the headline all keep reading it.
+ *
+ * One assignee maps to their own role's bucket; a shared responsibility
+ * maps to the bucket of the largest share, because the bucket can only
+ * hold one value and the biggest share is the least misleading answer.
+ * Ties go to the first assigned. A role with no bucket of its own
+ * (MANAGER, OWNER) reads UNASSIGNED — the assignments carry the real
+ * answer, and pretending a manager is "the waiter" would be worse.
+ */
+export function deriveAccountabilityBucket(
+  assignments: { amount: Prisma.Decimal | number; user: { role: string }; assignedAt: Date }[]
+): DiscrepancyAccountability {
+  if (assignments.length === 0) return "UNASSIGNED";
+  const ranked = [...assignments].sort(
+    (a, b) => Number(b.amount) - Number(a.amount) || a.assignedAt.getTime() - b.assignedAt.getTime()
+  );
+  const role = ranked[0]!.user.role;
+  if (role === "WAITER") return "WAITER";
+  if (role === "CASHIER") return "CASHIER";
+  return "UNASSIGNED";
+}
+
+export function toShortageAssignmentDto(row: ShortageAssignmentWithPeople): ShortageAssignmentDto {
+  return {
+    id: row.id,
+    userId: row.userId,
+    userName: row.user.name,
+    // Read live from the User row, never stored on the assignment: if
+    // someone is promoted the debt stays theirs and the label stays right.
+    userRole: row.user.role as Role,
+    userIsActive: row.user.isActive,
+    amount: row.amount.toString(),
+    assignedByName: row.assignedBy.name,
+    assignedAt: row.assignedAt.toISOString(),
+    reason: row.reason,
+    acknowledgedAt: row.acknowledgedAt ? row.acknowledgedAt.toISOString() : null,
+    acknowledgedByName: row.acknowledgedBy?.name ?? null,
+  };
+}
 
 function kes(amount: number): string {
   return `KES ${Math.abs(amount).toFixed(2).replace(/\.00$/, "")}`;
@@ -372,6 +439,27 @@ function accountabilityExplanation(row: DiscrepancyWithContext): string {
   return "The transaction records do not show who handled this money, so nobody is blamed automatically — a manager must review it and decide.";
 }
 
+/** The accountability half of the DTO, kept together so the shape is obvious. */
+function shortageFields(row: DiscrepancyWithContext) {
+  const assignments = row.assignments ?? [];
+  const shortage = shortageAmountOf(row);
+  const assignedTotal = assignments.reduce((sum, a) => sum + Number(a.amount), 0);
+  return {
+    stage: row.stage as ShortageStage,
+    shortageAmount: shortage.toString(),
+    assignments: assignments.map(toShortageAssignmentDto),
+    assignedTotal: assignedTotal.toString(),
+    // Rounded to 2dp so a shared split of an odd amount doesn't leave
+    // 0.000000001 outstanding and block a RECOVERED transition later.
+    unassignedAmount: Math.max(0, Math.round((shortage - assignedTotal) * 100) / 100).toString(),
+    fullySigned: assignments.length > 0 && assignments.every((a) => a.acknowledgedAt !== null),
+    reviewedByName: row.reviewedBy?.name ?? null,
+    reviewedAt: row.reviewedAt ? row.reviewedAt.toISOString() : null,
+    postedByName: row.postedBy?.name ?? null,
+    postedAt: row.postedAt ? row.postedAt.toISOString() : null,
+  };
+}
+
 export function toPaymentDiscrepancyDto(
   row: DiscrepancyWithContext,
   affectedTransactions: ReconciliationTransactionRow[] = []
@@ -398,6 +486,7 @@ export function toPaymentDiscrepancyDto(
     createdAt: row.createdAt.toISOString(),
     resolvedByName: row.resolvedBy?.name ?? null,
     resolvedAt: row.resolvedAt ? row.resolvedAt.toISOString() : null,
+    ...shortageFields(row),
     resolutionReason: row.resolutionReason,
     resolvedAccountability: (row.resolvedAccountability as DiscrepancyAccountability | null) ?? null,
     assignedByName: row.assignedBy?.name ?? null,

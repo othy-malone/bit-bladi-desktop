@@ -38,6 +38,47 @@ export const assignDiscrepancySchema = z.object({
 });
 
 /**
+ * Naming who carries a shortage, as people and amounts rather than a role
+ * bucket. Sent as the whole set, replacing whatever was there before —
+ * same reasoning as the menu recipe editor: the manager's screen is always
+ * the truth and there is no partial-update state to reconcile.
+ *
+ * An empty list is allowed and means "nobody is named any more", which is
+ * how a manager undoes a wrong assignment. The service refuses a total
+ * above the shortage; a total *below* it is deliberately allowed, leaving
+ * the remainder visibly outstanding rather than silently absorbed.
+ */
+export const assignResponsibilitySchema = z.object({
+  assignments: z
+    .array(
+      z.object({
+        userId: z.string().uuid(),
+        amount: z.number().positive(),
+      })
+    )
+    .max(10)
+    .refine((rows) => new Set(rows.map((r) => r.userId)).size === rows.length, {
+      message: "The same person is listed twice — combine their shares into one amount",
+    }),
+  reason: z.string().trim().min(3).max(500),
+});
+
+/**
+ * Recording the signature on the printed accountability form. `userId` is
+ * whose share is being signed for: omitted means "my own". A manager may
+ * pass someone else's id to record that their signed paper form came back;
+ * anyone else passing another person's id is refused by the service.
+ */
+export const acknowledgeShortageSchema = z.object({
+  userId: z.string().uuid().optional(),
+});
+
+/** Manager approval of the assignment set — the step that posts it. */
+export const approveShortageSchema = z.object({
+  reason: z.string().trim().min(3).max(500).optional(),
+});
+
+/**
  * What actually arrived on each rail, entered at shift close. Cash keeps
  * its existing dedicated field; these are the non-cash counterparts, all
  * optional so a shift with nothing on a rail doesn't have to type a zero.
@@ -52,4 +93,7 @@ export const shiftActualsSchema = z.object({
 export type CreateDiscrepancyInput = z.infer<typeof createDiscrepancySchema>;
 export type ResolveDiscrepancyInput = z.infer<typeof resolveDiscrepancySchema>;
 export type AssignDiscrepancyInput = z.infer<typeof assignDiscrepancySchema>;
+export type AssignResponsibilityInput = z.infer<typeof assignResponsibilitySchema>;
+export type AcknowledgeShortageInput = z.infer<typeof acknowledgeShortageSchema>;
+export type ApproveShortageInput = z.infer<typeof approveShortageSchema>;
 export type ShiftActualsInput = z.infer<typeof shiftActualsSchema>;

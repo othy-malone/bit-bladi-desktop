@@ -36,6 +36,13 @@ const EXPECTED_TRIGGERS = [
   "Payment_amount_check_update",
   "TableSession_one_open_insert",
   "TableSession_one_open_update",
+  // Shortage accountability (2026-09-13): stage is plain TEXT like every
+  // other status column here, and a share of a shortage must be a positive
+  // amount of money.
+  "PaymentDiscrepancy_stage_check_insert",
+  "PaymentDiscrepancy_stage_check_update",
+  "ShortageAssignment_amount_check_insert",
+  "ShortageAssignment_amount_check_update",
 ];
 
 let dir: string;
@@ -99,6 +106,37 @@ describe("database integrity guards", () => {
 
     await refused(db.bill.create({ data: { billNumber: 1, tableSessionId: session.id, cashierId: ownerId, status: "UNPAID" } }));
     expect(await db.bill.count()).toBe(0);
+
+    // Shortage accountability (2026-09-13): a stage no screen renders, and
+    // a share of a shortage that isn't a positive amount of money.
+    // A high number: the payment-amount test below owns billNumber 2.
+    const bill = await db.bill.create({ data: { billNumber: 9001, tableSessionId: session.id, cashierId: ownerId } });
+    const shortage = await db.paymentDiscrepancy.create({
+      data: {
+        billId: bill.id,
+        methodCode: "CASH",
+        expectedAmount: 2500,
+        actualAmount: 0,
+        difference: -2500,
+        accountability: "UNASSIGNED",
+        reason: "Walkout",
+        createdById: ownerId,
+      },
+    });
+    expect(shortage.stage).toBe("AWAITING_REVIEW");
+    await refused(db.paymentDiscrepancy.update({ where: { id: shortage.id }, data: { stage: "NOWHERE" } }));
+    expect((await db.paymentDiscrepancy.findUniqueOrThrow({ where: { id: shortage.id } })).stage).toBe(
+      "AWAITING_REVIEW"
+    );
+
+    for (const amount of [0, -100]) {
+      await refused(
+        db.shortageAssignment.create({
+          data: { discrepancyId: shortage.id, userId: ownerId, amount, assignedById: ownerId, reason: "Bad amount" },
+        })
+      );
+    }
+    expect(await db.shortageAssignment.count()).toBe(0);
 
     // Valid values still go straight through.
     await db.order.update({ where: { id: order.id }, data: { status: "PAID" } });

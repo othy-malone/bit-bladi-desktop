@@ -6,7 +6,9 @@ import { emitToRoles } from "../websocket/realtime.js";
 import { railForDiscrepancy } from "../domain/paymentRails.js";
 import { sumNetPayments } from "../domain/paymentMath.js";
 import {
+  deriveAccountabilityBucket,
   originalWaiter,
+  shortageAmountOf,
   toPaymentDiscrepancyDto,
   toReconciliationTransactionRow,
   transactionPaymentInclude,
@@ -15,7 +17,10 @@ import {
 } from "./mappers.js";
 import type { RequestContext } from "./authService.js";
 import type {
+  AcknowledgeShortageInput,
+  ApproveShortageInput,
   AssignDiscrepancyInput,
+  AssignResponsibilityInput,
   CreateDiscrepancyInput,
   ResolveDiscrepancyInput,
 } from "@bit-bladi/validation";
@@ -23,6 +28,7 @@ import type {
   DiscrepancyAccountability,
   PaymentDiscrepancyDto,
   ReconciliationTransactionRow,
+  ShortageStage,
 } from "@bit-bladi/types";
 
 export const discrepancyInclude = {
@@ -311,6 +317,7 @@ export interface DiscrepancyFilters {
   waiterId?: string;
   shiftId?: string;
   accountability?: DiscrepancyAccountability;
+  stage?: ShortageStage;
 }
 
 export async function list(filters: DiscrepancyFilters): Promise<PaymentDiscrepancyDto[]> {
@@ -320,8 +327,12 @@ export async function list(filters: DiscrepancyFilters): Promise<PaymentDiscrepa
       waiterId: filters.waiterId,
       shiftId: filters.shiftId,
       accountability: filters.accountability,
+      stage: filters.stage,
     },
-    include: discrepancyInclude,
+    // The fuller include: every list is also an accountability list now,
+    // so who owes what travels with the row instead of needing a second
+    // request per card.
+    include: accountabilityInclude,
     orderBy: [{ status: "asc" }, { createdAt: "desc" }],
   });
   return Promise.all(rows.map((r) => toDto(r as DiscrepancyWithContext)));
@@ -329,13 +340,21 @@ export async function list(filters: DiscrepancyFilters): Promise<PaymentDiscrepa
 
 /**
  * A staff member's own accountability view — everything recorded against
- * them as the waiter or as the cashier. Read-only by design: they can see
- * what they are carrying, and only a manager can resolve or reassign it.
+ * them as the waiter, as the cashier, or (since 2026-09-13) as a named
+ * responsible person carrying a share of a shortage. That third case is
+ * the one that matters now: responsibility is no longer implied by the
+ * role you happened to be playing, so a manager or owner assigned a share
+ * must be able to see it here too.
+ *
+ * Read-only by design, with one exception: the person may sign for their
+ * own share (acknowledge), which is their acknowledgement, not a decision.
  */
 export async function listForUser(userId: string): Promise<PaymentDiscrepancyDto[]> {
   const rows = await prisma.paymentDiscrepancy.findMany({
-    where: { OR: [{ waiterId: userId }, { cashierId: userId }] },
-    include: discrepancyInclude,
+    where: {
+      OR: [{ waiterId: userId }, { cashierId: userId }, { assignments: { some: { userId } } }],
+    },
+    include: accountabilityInclude,
     orderBy: [{ status: "asc" }, { createdAt: "desc" }],
   });
   return Promise.all(rows.map((r) => toDto(r as DiscrepancyWithContext)));
@@ -459,6 +478,386 @@ export async function resolve(
       decision: "RESOLVED",
       resolvedAccountability: updated.resolvedAccountability,
       resolutionReason: input.resolutionReason,
+    },
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
+  notifyManagers(id);
+  return toDto(updated);
+}
+
+
+// ── Shortage accountability workflow (2026-09-13) ────────────────────
+//
+// Layered on top of everything above, not replacing it. A shortage keeps
+// its `status` (OPEN until settled) and its `accountability` bucket — both
+// still read by the shift-close gate, /my-accountability and the headline.
+// What is new is `stage`, and responsibility recorded as *people and
+// amounts* in ShortageAssignment instead of a single role.
+//
+// The path a case walks:
+//   AWAITING_REVIEW → review() → AWAITING_RESPONSIBILITY
+//                   → assignResponsibility() → AWAITING_SIGNATURE
+//                   → acknowledge() ×N        → AWAITING_APPROVAL
+//                   → approve()               → POSTED
+// Recovery and write-off (the stages after POSTED) come next.
+
+/** Assignments with the people attached — everything the DTO and the rules need. */
+const assignmentInclude = { user: true, assignedBy: true, acknowledgedBy: true } as const;
+
+/** discrepancyInclude plus the accountability rows. Used by every path below. */
+const accountabilityInclude = {
+  ...discrepancyInclude,
+  reviewedBy: true,
+  postedBy: true,
+  assignments: { include: assignmentInclude, orderBy: { assignedAt: "asc" } },
+} as const;
+
+async function findForAccountability(id: string): Promise<DiscrepancyWithContext> {
+  const row = (await prisma.paymentDiscrepancy.findUnique({
+    where: { id },
+    include: accountabilityInclude,
+  })) as DiscrepancyWithContext | null;
+  if (!row) {
+    throw AppError.notFound("Shortage not found");
+  }
+  return row;
+}
+
+/** Money to 2dp — shares of an odd amount must not leave floating-point dust behind. */
+const money = (n: number) => Math.round(n * 100) / 100;
+
+/**
+ * Where a case stands, computed from its own rows rather than stored
+ * independently — so the stage can never drift from the assignments it
+ * describes. Only the stages up to POSTED are decided here; once a case is
+ * posted its stage is driven by recovery and write-off instead, and is
+ * left alone.
+ */
+function stageFor(row: {
+  stage: string;
+  reviewedAt: Date | null;
+  postedAt: Date | null;
+  assignments?: { acknowledgedAt: Date | null }[];
+}): ShortageStage {
+  if (row.postedAt) return row.stage as ShortageStage;
+  const assignments = row.assignments ?? [];
+  if (assignments.length === 0) return row.reviewedAt ? "AWAITING_RESPONSIBILITY" : "AWAITING_REVIEW";
+  return assignments.every((a) => a.acknowledgedAt !== null) ? "AWAITING_APPROVAL" : "AWAITING_SIGNATURE";
+}
+
+/** Audit detail shared by every accountability action. */
+function accountabilityAudit(row: DiscrepancyWithContext) {
+  const assignments = row.assignments ?? [];
+  return {
+    ...auditContext(row),
+    stage: row.stage,
+    shortageAmount: shortageAmountOf(row).toString(),
+    assignedTotal: assignments.reduce((sum, a) => sum + Number(a.amount), 0).toString(),
+    responsible: assignments.map((a) => ({
+      name: a.user.name,
+      role: a.user.role,
+      amount: a.amount.toString(),
+      signed: a.acknowledgedAt !== null,
+    })),
+  };
+}
+
+/**
+ * Re-derives stage and the legacy accountability bucket together, in one
+ * write, so the two can never disagree about the same set of assignments.
+ * Every mutation below finishes by calling this.
+ */
+async function syncDerivedFields(id: string): Promise<DiscrepancyWithContext> {
+  const row = await findForAccountability(id);
+  const assignments = row.assignments ?? [];
+  const stage = stageFor(row);
+  const bucket = deriveAccountabilityBucket(assignments);
+  if (stage === row.stage && bucket === row.accountability) return row;
+  return (await prisma.paymentDiscrepancy.update({
+    where: { id },
+    data: { stage, accountability: bucket },
+    include: accountabilityInclude,
+  })) as DiscrepancyWithContext;
+}
+
+/**
+ * A manager confirming the shortage is real and worth pursuing, before
+ * anyone is named. Its own step on purpose: "nobody has looked at this"
+ * and "looked at, owner not yet decided" are different things to a manager
+ * working through a queue.
+ */
+export async function review(
+  id: string,
+  actor: { id: string },
+  ctx: RequestContext
+): Promise<PaymentDiscrepancyDto> {
+  const existing = await findForAccountability(id);
+  if (existing.status === "RESOLVED") {
+    throw AppError.conflict("This shortage has already been resolved");
+  }
+  if (existing.reviewedAt) {
+    throw AppError.conflict(`Already reviewed by ${existing.reviewedBy?.name ?? "a manager"}`);
+  }
+  if (shortageAmountOf(existing) <= 0) {
+    throw AppError.badRequest("This is an overage, not a shortage — there is nothing to hold anyone to");
+  }
+
+  await prisma.paymentDiscrepancy.update({
+    where: { id },
+    data: { reviewedById: actor.id, reviewedAt: new Date() },
+  });
+  const updated = await syncDerivedFields(id);
+
+  await recordAuditLog({
+    userId: actor.id,
+    action: "SHORTAGE_REVIEWED",
+    entityType: "PaymentDiscrepancy",
+    entityId: id,
+    newValue: accountabilityAudit(updated),
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
+  notifyManagers(id);
+  return toDto(updated);
+}
+
+/**
+ * Names who carries the shortage, as people and amounts. Replaces the
+ * whole set: the manager's screen is the truth, and sending the full list
+ * avoids any partial-update state to reconcile (same shape as the menu
+ * recipe editor).
+ *
+ * The responsible person is never assumed to be the waiter. Any active
+ * user may be named — waiter, cashier, manager, owner — and more than one
+ * person may share it.
+ *
+ * Amounts may total *less* than the shortage: a manager who can only
+ * account for part of it must be able to say so, leaving the remainder
+ * visibly outstanding rather than quietly absorbed or auto-written-off.
+ * They may never total more.
+ */
+export async function assignResponsibility(
+  id: string,
+  input: AssignResponsibilityInput,
+  actor: { id: string },
+  ctx: RequestContext
+): Promise<PaymentDiscrepancyDto> {
+  const existing = await findForAccountability(id);
+  if (existing.status === "RESOLVED") {
+    throw AppError.conflict("This shortage has already been resolved");
+  }
+  if (existing.postedAt) {
+    throw AppError.conflict(
+      "This accountability has been posted — who owes what is fixed. Reverse the posting before reassigning."
+    );
+  }
+
+  const shortage = shortageAmountOf(existing);
+  if (shortage <= 0) {
+    throw AppError.badRequest("This is an overage, not a shortage — there is nothing to assign");
+  }
+
+  const total = money(input.assignments.reduce((sum, a) => sum + a.amount, 0));
+  if (total > shortage) {
+    throw AppError.badRequest(
+      `That assigns KES ${total} against a KES ${shortage} shortage. The total held against people can never exceed the shortage itself.`
+    );
+  }
+
+  // Only people who actually work here, and only active ones — a
+  // deactivated account can't sign a form or be asked for the money. An
+  // existing assignment on someone since deactivated is left alone; this
+  // only blocks *newly* naming them.
+  const userIds = input.assignments.map((a) => a.userId);
+  if (userIds.length > 0) {
+    const users = await prisma.user.findMany({ where: { id: { in: userIds } }, select: { id: true, name: true, isActive: true } });
+    const byId = new Map(users.map((u) => [u.id, u]));
+    const alreadyAssigned = new Set((existing.assignments ?? []).map((a) => a.userId));
+    for (const userId of userIds) {
+      const user = byId.get(userId);
+      if (!user) throw AppError.badRequest("One of those people is not a user of this system");
+      if (!user.isActive && !alreadyAssigned.has(userId)) {
+        throw AppError.badRequest(`${user.name}'s account is deactivated and cannot be newly assigned a shortage`);
+      }
+    }
+  }
+
+  const previous = (existing.assignments ?? []).map((a) => ({
+    name: a.user.name,
+    role: a.user.role,
+    amount: a.amount.toString(),
+  }));
+
+  await prisma.$transaction(async (tx) => {
+    // Replaced wholesale. A signature belongs to the amount that was
+    // signed for, so changing the set clears the acknowledgements with it
+    // — otherwise a manager could raise someone's share after they signed
+    // for a smaller one.
+    await tx.shortageAssignment.deleteMany({ where: { discrepancyId: id } });
+    for (const row of input.assignments) {
+      await tx.shortageAssignment.create({
+        data: {
+          discrepancyId: id,
+          userId: row.userId,
+          amount: row.amount,
+          assignedById: actor.id,
+          reason: input.reason,
+        },
+      });
+    }
+    // Naming someone implies the manager has looked at it.
+    await tx.paymentDiscrepancy.update({
+      where: { id },
+      data: {
+        assignedById: actor.id,
+        assignedAt: new Date(),
+        assignmentReason: input.reason,
+        ...(existing.reviewedAt ? {} : { reviewedById: actor.id, reviewedAt: new Date() }),
+      },
+    });
+  });
+
+  const updated = await syncDerivedFields(id);
+
+  await recordAuditLog({
+    userId: actor.id,
+    action: previous.length > 0 ? "SHORTAGE_RESPONSIBILITY_CHANGED" : "SHORTAGE_RESPONSIBILITY_ASSIGNED",
+    entityType: "PaymentDiscrepancy",
+    entityId: id,
+    oldValue: { responsible: previous, accountability: existing.accountability, stage: existing.stage },
+    newValue: { ...accountabilityAudit(updated), assignmentReason: input.reason },
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
+  notifyManagers(id);
+  return toDto(updated);
+}
+
+/**
+ * Records the signature on the printed accountability form. The POS has no
+ * electronic signature and deliberately does not invent one: the person
+ * signs paper, and this is the record that it came back.
+ *
+ * Either the named person acknowledges their own share, or a manager marks
+ * it received on their behalf — acknowledgedById keeps the two apart, so
+ * the trail never claims someone signed in the app when a manager filed
+ * their paperwork.
+ */
+export async function acknowledge(
+  id: string,
+  input: AcknowledgeShortageInput,
+  actor: { id: string; role: string },
+  ctx: RequestContext
+): Promise<PaymentDiscrepancyDto> {
+  const existing = await findForAccountability(id);
+  if (existing.status === "RESOLVED") {
+    throw AppError.conflict("This shortage has already been resolved");
+  }
+  if (existing.postedAt) {
+    throw AppError.conflict("This accountability has already been posted");
+  }
+
+  const targetUserId = input.userId ?? actor.id;
+  const isManager = actor.role === "MANAGER" || actor.role === "OWNER";
+  if (targetUserId !== actor.id && !isManager) {
+    throw AppError.forbidden("You can only sign for your own share of a shortage");
+  }
+
+  const assignment = (existing.assignments ?? []).find((a) => a.userId === targetUserId);
+  if (!assignment) {
+    throw AppError.badRequest(
+      targetUserId === actor.id
+        ? "You have not been assigned any part of this shortage"
+        : "That person has not been assigned any part of this shortage"
+    );
+  }
+  if (assignment.acknowledgedAt) {
+    throw AppError.conflict(`${assignment.user.name}'s share is already signed for`);
+  }
+
+  await prisma.shortageAssignment.update({
+    where: { id: assignment.id },
+    data: { acknowledgedAt: new Date(), acknowledgedById: actor.id },
+  });
+  const updated = await syncDerivedFields(id);
+
+  await recordAuditLog({
+    userId: actor.id,
+    action: "SHORTAGE_ACKNOWLEDGED",
+    entityType: "PaymentDiscrepancy",
+    entityId: id,
+    newValue: {
+      ...accountabilityAudit(updated),
+      signedFor: assignment.user.name,
+      signedForRole: assignment.user.role,
+      amount: assignment.amount.toString(),
+      // The distinction that matters in a dispute: did they sign, or did
+      // a manager record that their paper form came back?
+      recordedBy: targetUserId === actor.id ? "THE PERSON THEMSELVES" : "A MANAGER ON THEIR BEHALF",
+    },
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
+  notifyManagers(id);
+  return toDto(updated);
+}
+
+/**
+ * Manager approval — the step that posts the accountability and freezes
+ * who owes what. Everyone named must have signed first; recovery and
+ * write-off then work against the posted set without ever editing it.
+ *
+ * A partial assignment may be posted. The unassigned remainder stays
+ * visible and outstanding; it is never auto-written-off, which is a
+ * separate, explicit management decision.
+ */
+export async function approve(
+  id: string,
+  input: ApproveShortageInput,
+  actor: { id: string },
+  ctx: RequestContext
+): Promise<PaymentDiscrepancyDto> {
+  const existing = await findForAccountability(id);
+  if (existing.status === "RESOLVED") {
+    throw AppError.conflict("This shortage has already been resolved");
+  }
+  if (existing.postedAt) {
+    throw AppError.conflict(`Already posted by ${existing.postedBy?.name ?? "a manager"}`);
+  }
+
+  const assignments = existing.assignments ?? [];
+  if (assignments.length === 0) {
+    throw AppError.badRequest("Nobody has been made responsible yet — assign responsibility before posting");
+  }
+  const unsigned = assignments.filter((a) => a.acknowledgedAt === null);
+  if (unsigned.length > 0) {
+    throw AppError.conflict(
+      `Still waiting for ${unsigned.map((a) => a.user.name).join(", ")} to sign the accountability form.`
+    );
+  }
+
+  const updated = (await prisma.paymentDiscrepancy.update({
+    where: { id },
+    data: { postedById: actor.id, postedAt: new Date(), stage: "POSTED" },
+    include: accountabilityInclude,
+  })) as DiscrepancyWithContext;
+
+  await recordAuditLog({
+    userId: actor.id,
+    action: "SHORTAGE_POSTED",
+    entityType: "PaymentDiscrepancy",
+    entityId: id,
+    oldValue: { stage: existing.stage },
+    newValue: {
+      ...accountabilityAudit(updated),
+      approvalReason: input.reason ?? null,
+      // Recorded at posting time because it is the number that has to be
+      // chased afterwards, and it must not silently change later.
+      unassignedRemainder: Math.max(
+        0,
+        money(shortageAmountOf(updated) - assignments.reduce((s, a) => s + Number(a.amount), 0))
+      ).toString(),
     },
     ip: ctx.ip,
     userAgent: ctx.userAgent,

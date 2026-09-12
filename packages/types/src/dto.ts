@@ -15,6 +15,7 @@ import type {
   RefundStatus,
   Role,
   ShiftStatus,
+  ShortageStage,
   TableStatus,
 } from "./enums.js";
 
@@ -981,6 +982,28 @@ export interface ShiftBalanceDto {
   blockReasons: string[];
 }
 
+/**
+ * One person's share of one shortage, as the manager screens show it.
+ * `userRole` is read live from the User row rather than stored, so it stays
+ * correct if someone changes role — the responsibility stays with the
+ * person either way.
+ */
+export interface ShortageAssignmentDto {
+  id: string;
+  userId: string;
+  userName: string;
+  userRole: Role;
+  userIsActive: boolean;
+  amount: string;
+  assignedByName: string;
+  assignedAt: string;
+  reason: string;
+  /** Set once the signed paper form is back. Null means still awaiting signature. */
+  acknowledgedAt: string | null;
+  /** Who recorded the signature — the person themselves, or a manager on their behalf. */
+  acknowledgedByName: string | null;
+}
+
 export interface PaymentDiscrepancyDto {
   id: string;
   billId: string | null;
@@ -1022,6 +1045,27 @@ export interface PaymentDiscrepancyDto {
   shiftNumber: number | null;
   /** The payments behind the gap: the bill's payments, or the shift rail's. */
   affectedTransactions: ReconciliationTransactionRow[];
+
+  // ── Shortage accountability (2026-09-13) ───────────────────────────
+  /** Finer workflow position than `status`, which keeps its old meaning. */
+  stage: ShortageStage;
+  /**
+   * The money at stake, as a positive figure: |difference| for a shortage,
+   * "0" for an overage (nothing is owed, so nothing can be assigned).
+   */
+  shortageAmount: string;
+  /** Who owes what. Empty until a manager names someone; more than one row is a shared responsibility. */
+  assignments: ShortageAssignmentDto[];
+  /** Sum of the assignments. Never more than shortageAmount. */
+  assignedTotal: string;
+  /** shortageAmount - assignedTotal: the part nobody has been held to yet. */
+  unassignedAmount: string;
+  /** True once every assignment carries a signature. False when there are none. */
+  fullySigned: boolean;
+  reviewedByName: string | null;
+  reviewedAt: string | null;
+  postedByName: string | null;
+  postedAt: string | null;
 }
 
 export interface ShiftReportDto {

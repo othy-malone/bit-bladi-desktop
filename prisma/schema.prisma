@@ -58,6 +58,11 @@ model User {
   discrepanciesRaised    PaymentDiscrepancy[]   @relation("DiscrepancyCreatedBy")
   discrepanciesResolved  PaymentDiscrepancy[]   @relation("DiscrepancyResolvedBy")
   discrepanciesAssigned  PaymentDiscrepancy[]   @relation("DiscrepancyAssignedBy")
+  discrepanciesReviewed  PaymentDiscrepancy[]   @relation("DiscrepancyReviewedBy")
+  discrepanciesPosted    PaymentDiscrepancy[]   @relation("DiscrepancyPostedBy")
+  shortagesOwed          ShortageAssignment[]   @relation("ShortageAssignee")
+  shortagesAssignedByMe  ShortageAssignment[]   @relation("ShortageAssignedBy")
+  shortagesAcknowledged  ShortageAssignment[]   @relation("ShortageAcknowledgedBy")
   refundsRequested       RefundRequest[]        @relation("RefundRequestedBy")
   refundsDecided         RefundRequest[]        @relation("RefundDecidedBy")
   refundsCompleted       RefundRequest[]        @relation("RefundCompletedBy")
@@ -785,11 +790,87 @@ model PaymentDiscrepancy {
   assignedAt       DateTime?
   assignmentReason String?
 
+  // ── Shortage accountability workflow (2026-09-12) ──────────────────
+  //
+  // `status` above stays OPEN | RESOLVED and keeps its existing meaning —
+  // the shift-close gate, /my-accountability and the reconciliation tests
+  // all query it, and none of them should change. `stage` is the finer
+  // workflow position layered on top: a shortage is OPEN for its whole
+  // journey from AWAITING_REVIEW to POSTED, and only becomes RESOLVED once
+  // it is fully recovered or written off.
+  //
+  // Likewise `accountability` above stays the coarse WAITER/CASHIER/
+  // UNASSIGNED bucket the existing screens read. It is now *derived* from
+  // the per-person assignments below rather than typed in: one assignee ->
+  // their role's bucket, several -> the bucket of the largest share. The
+  // assignments are the authoritative record of who owes what.
+  stage        String  @default("AWAITING_REVIEW")
+  // AWAITING_REVIEW | AWAITING_RESPONSIBILITY | AWAITING_SIGNATURE
+  // | AWAITING_APPROVAL | POSTED | OUTSTANDING | PARTIALLY_RECOVERED
+  // | RECOVERED | WRITTEN_OFF
+  assignments  ShortageAssignment[]
+
+  // The manager has looked at it and accepted it is a real shortage —
+  // deliberately its own step before naming anyone, so "nobody has looked
+  // at this yet" and "looked at, owner not yet decided" are distinct.
+  reviewedById String?
+  reviewedBy   User?     @relation("DiscrepancyReviewedBy", fields: [reviewedById], references: [id])
+  reviewedAt   DateTime?
+
+  // Manager approval of the assignment set, after every assignee has
+  // signed. Posting freezes who owes what; recovery and write-off then
+  // work against it without ever editing it.
+  postedById   String?
+  postedBy     User?     @relation("DiscrepancyPostedBy", fields: [postedById], references: [id])
+  postedAt     DateTime?
+
   @@index([status])
+  @@index([stage])
   @@index([waiterId])
   @@index([cashierId])
   @@index([shiftId])
   @@index([billId])
+}
+
+// One person's share of one shortage. Several rows on the same discrepancy
+// are a shared responsibility: Adeng KES 1,500 + Sarah KES 1,000 against a
+// KES 2,500 shortage. The service refuses a set whose total exceeds the
+// shortage; it deliberately allows a set that totals *less*, because a
+// manager may only be able to account for part of it and the remainder has
+// to stay visibly outstanding rather than be silently absorbed.
+//
+// Responsibility is a person, never a role: any active user can be named —
+// waiter, cashier, manager, owner — and their role is read from the User
+// row for display rather than stored here, so it stays correct if someone
+// is promoted.
+model ShortageAssignment {
+  id            String             @id @default(uuid())
+  discrepancyId String
+  discrepancy   PaymentDiscrepancy @relation(fields: [discrepancyId], references: [id], onDelete: Cascade)
+  userId        String
+  user          User               @relation("ShortageAssignee", fields: [userId], references: [id])
+  amount        Decimal
+
+  assignedById String
+  assignedBy   User     @relation("ShortageAssignedBy", fields: [assignedById], references: [id])
+  assignedAt   DateTime @default(now())
+  reason       String
+
+  // The signature on the printed accountability form. The POS has no
+  // electronic signature and deliberately does not invent one: the person
+  // signs paper, and this records that it came back. Either the assignee
+  // acknowledges it themselves in the app, or a manager marks the signed
+  // form as received — acknowledgedById says which, and is never assumed
+  // to be the assignee.
+  acknowledgedAt   DateTime?
+  acknowledgedById String?
+  acknowledgedBy   User?     @relation("ShortageAcknowledgedBy", fields: [acknowledgedById], references: [id])
+
+  // One row per person per shortage; changing someone's share replaces
+  // their row rather than adding a second one.
+  @@unique([discrepancyId, userId])
+  @@index([discrepancyId])
+  @@index([userId])
 }
 
 // A refund of money on an already-PAID bill. A cashier can never refund

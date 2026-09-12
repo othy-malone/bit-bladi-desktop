@@ -69,6 +69,40 @@ export const DISCREPANCY_STATUSES = ["OPEN", "RESOLVED"] as const;
 export type DiscrepancyStatus = (typeof DISCREPANCY_STATUSES)[number];
 
 /**
+ * Where a shortage has got to, in order. Layered on top of the coarse
+ * DISCREPANCY_STATUSES above rather than replacing it: a shortage stays
+ * OPEN for its whole journey from AWAITING_REVIEW to POSTED, and only
+ * becomes RESOLVED once it is fully recovered or written off. The
+ * shift-close gate and /my-accountability keep reading `status`, so none
+ * of their behaviour changes.
+ *
+ * - AWAITING_REVIEW        nobody has looked at it yet
+ * - AWAITING_RESPONSIBILITY a manager accepted it is real; nobody named yet
+ * - AWAITING_SIGNATURE     people are named, not everyone has signed
+ * - AWAITING_APPROVAL      everyone named has signed; manager must approve
+ * - POSTED                 approved; who owes what is now frozen
+ * - OUTSTANDING            posted and still owed (recovery not started)
+ * - PARTIALLY_RECOVERED    some money back, a balance remains
+ * - RECOVERED              nothing left owing
+ * - WRITTEN_OFF            management wrote off the remainder
+ */
+export const SHORTAGE_STAGES = [
+  "AWAITING_REVIEW",
+  "AWAITING_RESPONSIBILITY",
+  "AWAITING_SIGNATURE",
+  "AWAITING_APPROVAL",
+  "POSTED",
+  "OUTSTANDING",
+  "PARTIALLY_RECOVERED",
+  "RECOVERED",
+  "WRITTEN_OFF",
+] as const;
+export type ShortageStage = (typeof SHORTAGE_STAGES)[number];
+
+/** Stages at which the shortage is settled — no further money is expected. */
+export const SETTLED_SHORTAGE_STAGES: readonly ShortageStage[] = ["RECOVERED", "WRITTEN_OFF"];
+
+/**
  * A refund on a PAID bill: requested by a cashier (reason required), then
  * APPROVED or REJECTED by a manager (reason required), and only an APPROVED
  * one can be COMPLETED — the moment the money actually goes back.
@@ -198,8 +232,19 @@ export const ROLE_PERMISSIONS = {
   // refund (handing the money back) is the same audience as asking.
   REQUEST_REFUND: ["OWNER", "MANAGER", "CASHIER"],
   DECIDE_REFUND: ["OWNER", "MANAGER"],
-  // Raising, assigning and resolving payment discrepancies.
+  // Raising, assigning and resolving payment discrepancies — and, since
+  // 2026-09-13, reviewing a shortage and naming who carries it.
   REVIEW_DISCREPANCY: ["OWNER", "MANAGER"],
+  // Signing for a share of a shortage. Deliberately the widest list here:
+  // anyone who can be held responsible must be able to acknowledge it, and
+  // that is any active member of staff. discrepancyService enforces the
+  // real rule this list cannot express — you may only acknowledge your own
+  // share, unless you are a manager recording that the signed paper form
+  // came back.
+  ACKNOWLEDGE_ACCOUNTABILITY: ["OWNER", "MANAGER", "CASHIER", "WAITER"],
+  // Approving and posting a shortage, and (from commit 2) writing one off.
+  // Same audience as the other money-decision permissions.
+  APPROVE_ACCOUNTABILITY: ["OWNER", "MANAGER"],
 } as const satisfies Record<string, readonly Role[]>;
 
 export type Permission = keyof typeof ROLE_PERMISSIONS;

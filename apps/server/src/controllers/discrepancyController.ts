@@ -1,8 +1,16 @@
 import type { Request, Response } from "express";
-import { DISCREPANCY_ACCOUNTABILITY, type DiscrepancyAccountability } from "@bit-bladi/types";
+import {
+  DISCREPANCY_ACCOUNTABILITY,
+  SHORTAGE_STAGES,
+  type DiscrepancyAccountability,
+  type ShortageStage,
+} from "@bit-bladi/types";
 import * as discrepancyService from "../services/discrepancyService.js";
 import type {
+  AcknowledgeShortageInput,
+  ApproveShortageInput,
   AssignDiscrepancyInput,
+  AssignResponsibilityInput,
   CreateDiscrepancyInput,
   ResolveDiscrepancyInput,
 } from "@bit-bladi/validation";
@@ -18,7 +26,10 @@ export async function listHandler(req: Request, res: Response) {
   const accountability = (DISCREPANCY_ACCOUNTABILITY as readonly string[]).includes(String(req.query.accountability))
     ? (req.query.accountability as DiscrepancyAccountability)
     : undefined;
-  res.json({ data: await discrepancyService.list({ status, waiterId, shiftId, accountability }) });
+  const stage = (SHORTAGE_STAGES as readonly string[]).includes(String(req.query.stage))
+    ? (req.query.stage as ShortageStage)
+    : undefined;
+  res.json({ data: await discrepancyService.list({ status, waiterId, shiftId, accountability, stage }) });
 }
 
 /**
@@ -47,6 +58,46 @@ export async function assignHandler(req: Request, res: Response) {
     requestContext(req)
   );
   res.json({ data: assigned });
+}
+
+export async function reviewHandler(req: Request, res: Response) {
+  const reviewed = await discrepancyService.review(req.params.id!, req.user!, requestContext(req));
+  res.json({ data: reviewed });
+}
+
+export async function assignResponsibilityHandler(req: Request, res: Response) {
+  const assigned = await discrepancyService.assignResponsibility(
+    req.params.id!,
+    req.body as AssignResponsibilityInput,
+    req.user!,
+    requestContext(req)
+  );
+  res.json({ data: assigned });
+}
+
+/**
+ * Signing for a share. The service decides whether the caller may sign for
+ * the person named in the body — their own share always, someone else's
+ * only as a manager recording the returned paper form.
+ */
+export async function acknowledgeHandler(req: Request, res: Response) {
+  const acknowledged = await discrepancyService.acknowledge(
+    req.params.id!,
+    req.body as AcknowledgeShortageInput,
+    req.user!,
+    requestContext(req)
+  );
+  res.json({ data: acknowledged });
+}
+
+export async function approveHandler(req: Request, res: Response) {
+  const posted = await discrepancyService.approve(
+    req.params.id!,
+    req.body as ApproveShortageInput,
+    req.user!,
+    requestContext(req)
+  );
+  res.json({ data: posted });
 }
 
 export async function resolveHandler(req: Request, res: Response) {
