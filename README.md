@@ -128,6 +128,56 @@ Based on real usage feedback after Phase 7:
 **Note on website imagery**: moot — see "Public website — not required"
 directly below.
 
+## Menu ↔ stock linking (2026-09-12)
+
+Selling a dish has deducted stock since 2026-09-10 and cancelling has put
+it back (`inventoryService.applySaleDeduction` / `reverseSaleDeduction`).
+What was missing was any way to know whether a given dish was *actually*
+tracked, and any way to undo the duplicate stock items a busy kitchen
+accumulates.
+
+- **A dish's link now has a status, not just a row count.** `TRACKED`,
+  `NOT_LINKED`, or `BROKEN` on `ManagedMenuItemDto.stockLinkStatus`, shown
+  as a badge on each Menu Management card. `BROKEN` is the one that
+  mattered: a recipe line pointing at a *deactivated* stock item looks
+  exactly like a working link on every screen and deducts nothing, because
+  `applySaleDeduction` skips inactive items so a stale link can never fail
+  a sale. Counting recipe rows cannot tell the two apart.
+- **Deactivating a stock item a recipe still uses is refused**, naming the
+  dishes that would silently stop tracking. That is how a `BROKEN` link got
+  created in the first place.
+- **Duplicate stock names are refused case- and space-insensitively.** The
+  database's own `@unique` on `InventoryItem.name` is exact, which is how
+  "Rice" and "rice" both came to exist with half the count each.
+- **Existing duplicates merge** — `POST /inventory/items/:id/merge` with
+  `{ intoId }`, and a "Merge into..." control on each Stock row. Quantities
+  add, recipe lines re-point at the survivor (a line the dish already has
+  is dropped rather than deducting twice), the history moves across, and
+  the duplicate is left deactivated at zero with its name intact so old
+  reports still read correctly. Units must match; there is no safe
+  automatic conversion from bottles to kg. Nothing is ever deleted.
+- **A stock item's name and unit are editable** from the Stock row
+  ("Rename / change unit"), because how something was first entered often
+  isn't how the kitchen actually prepares it — Kisra went in as flour by
+  the kg and is sold as pieces. The quantity on hand is deliberately **not**
+  converted: only the kitchen knows how many pieces a sack of flour makes,
+  so the number is left exactly as it was, the warning says so, and the
+  correction is the ordinary Record movement → Adjustment. Recipe amounts
+  are likewise left alone and re-read in the new unit, which the recipe
+  editor now shows next to every line. Nothing about any dish's quantities
+  is hard-coded anywhere — `quantityPerSale` is any positive number,
+  fractional included, set and re-set by the manager on Menu Management.
+- **`node scripts/inventory-audit.mjs [db]`** reports the whole picture for
+  any database, read-only: every dish's status and what it deducts, dishes
+  that can't be sold because their stock is at zero, duplicate names still
+  worth merging, stock stranded on deactivated items, and whether every
+  cancelled order returned exactly what it took. Point it at the installed
+  app's database (`%APPDATA%\com.bitbladi.pos\bitbladi.db`) to check the
+  real restaurant without putting a test order through the live POS.
+
+Covered by `apps/server/test/menuStockCoverage.test.ts`, alongside the
+existing `stockDeduction.test.ts` and `outOfStock.test.ts`.
+
 ## Public website — not required
 
 **This system does not need a public website, and building one is
@@ -286,6 +336,8 @@ npm run typecheck    # typecheck all workspaces
 npm run db:migrate   # apply Prisma migrations (dev)
 npm run db:seed      # seed development data
 npm run db:studio    # open Prisma Studio to browse the local database
+
+node scripts/inventory-audit.mjs [db]   # menu ↔ stock coverage report (read-only)
 ```
 
 Operations (backups, restore, moving to a new PC, logs): `docs/OPERATIONS.md`.

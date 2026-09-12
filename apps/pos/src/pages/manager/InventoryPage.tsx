@@ -18,6 +18,7 @@ import {
   useInventoryCategoriesQuery,
   useInventoryItemsQuery,
   useInventoryTransactionsQuery,
+  useMergeInventoryItemMutation,
   useRecordInventoryTransactionMutation,
   useUpdateInventoryItemMutation,
 } from "../../lib/managerQueries";
@@ -288,7 +289,184 @@ function ChangeCategoryControl({ item, categories }: { item: InventoryItemDto; c
   );
 }
 
-function ItemRow({ item, categories }: { item: InventoryItemDto; categories: InventoryCategoryDto[] }) {
+/**
+ * Folds this item into another one, for the duplicate pairs a restaurant
+ * accumulates by typing the same thing twice ("Rice" and "rice"). The
+ * survivor's list is filtered to items counted in the same unit, because
+ * the API refuses any other merge — better to not offer it than to explain
+ * the refusal afterwards.
+ */
+function MergeItemControl({ item, allItems }: { item: InventoryItemDto; allItems: InventoryItemDto[] }) {
+  const mergeItem = useMergeInventoryItemMutation();
+  const [open, setOpen] = useState(false);
+  const [intoId, setIntoId] = useState("");
+
+  const candidates = allItems.filter(
+    (other) =>
+      other.id !== item.id && other.isActive && other.unit.trim().toLowerCase() === item.unit.trim().toLowerCase()
+  );
+
+  if (!open) {
+    return (
+      <button className="text-xs font-medium text-neutral-500 underline" onClick={() => setOpen(true)}>
+        Merge into...
+      </button>
+    );
+  }
+
+  const chosen = candidates.find((c) => c.id === intoId);
+
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1.5">
+      <select
+        value={intoId}
+        onChange={(e) => setIntoId(e.target.value)}
+        className="min-h-8 rounded border border-soft-sage bg-white px-1.5 text-xs"
+        autoFocus
+      >
+        <option value="">Keep which item?</option>
+        {candidates.map((c) => (
+          <option key={c.id} value={c.id}>
+            {c.name} ({c.quantityOnHand} {c.unit})
+          </option>
+        ))}
+      </select>
+      {chosen && (
+        <span className="text-[11px] text-neutral-500">
+          {chosen.name} becomes {Number(chosen.quantityOnHand) + Number(item.quantityOnHand)} {chosen.unit}; {item.name}{" "}
+          is deactivated.
+        </span>
+      )}
+      <button
+        className="text-xs font-medium text-sage-green disabled:opacity-40"
+        disabled={!intoId || mergeItem.isPending}
+        onClick={() =>
+          mergeItem.mutate({ id: item.id, intoId }, { onSuccess: () => { setOpen(false); setIntoId(""); } })
+        }
+      >
+        {mergeItem.isPending ? "Merging..." : "Merge"}
+      </button>
+      <button className="text-xs text-neutral-500" onClick={() => setOpen(false)}>
+        Cancel
+      </button>
+      {candidates.length === 0 && (
+        <span className="text-[11px] text-neutral-500">
+          Nothing else is counted in {item.unit} — give them the same unit first.
+        </span>
+      )}
+      {mergeItem.isError && (
+        <span className="text-[11px] text-red-600" role="alert">
+          {mergeItem.error instanceof ApiError ? mergeItem.error.message : "Couldn't merge those items."}
+        </span>
+      )}
+    </span>
+  );
+}
+
+/**
+ * Renames a stock item and/or changes the unit it is counted in — the
+ * controls a manager needs when the kitchen's actual preparation turns out
+ * to be different from how the item was first entered. Kisra is the case
+ * that prompted it: entered as flour by the kg, actually sold as pieces.
+ *
+ * It deliberately does NOT convert the quantity on hand. There is no
+ * honest conversion — how many pieces 25 kg of flour makes is something
+ * only the kitchen knows, and guessing would silently rewrite a physical
+ * count. The number stays exactly as it was, the warning says so, and the
+ * correction is the ordinary "Record movement → Adjustment" the manager
+ * already uses for a recount.
+ */
+function EditItemDetailsControl({ item }: { item: InventoryItemDto }) {
+  const updateItem = useUpdateInventoryItemMutation();
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState(item.name);
+  const [unit, setUnit] = useState(item.unit);
+
+  if (!open) {
+    return (
+      <button
+        className="text-xs font-medium text-neutral-500 underline"
+        onClick={() => {
+          setName(item.name);
+          setUnit(item.unit);
+          setOpen(true);
+        }}
+      >
+        Rename / change unit
+      </button>
+    );
+  }
+
+  const unitChanged = unit.trim() !== "" && unit.trim() !== item.unit;
+  const nameChanged = name.trim() !== "" && name.trim() !== item.name;
+
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1.5">
+      <input
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        aria-label="Stock item name"
+        className="min-h-8 w-40 rounded border border-soft-sage bg-white px-1.5 text-xs"
+        autoFocus
+      />
+      <UnitPicker
+        value={unit}
+        onChange={setUnit}
+        selectClassName="min-h-8 w-28 rounded border border-soft-sage bg-white px-1 text-xs"
+        inputClassName="min-h-8 w-20 rounded border border-soft-sage px-1 text-xs"
+      />
+      <button
+        className="text-xs font-medium text-sage-green disabled:opacity-40"
+        disabled={(!nameChanged && !unitChanged) || !name.trim() || !unit.trim() || updateItem.isPending}
+        onClick={() =>
+          updateItem.mutate(
+            {
+              id: item.id,
+              input: {
+                ...(nameChanged ? { name: name.trim() } : {}),
+                ...(unitChanged ? { unit: unit.trim() } : {}),
+              },
+            },
+            { onSuccess: () => setOpen(false) }
+          )
+        }
+      >
+        {updateItem.isPending ? "Saving..." : "Save"}
+      </button>
+      <button className="text-xs text-neutral-500" onClick={() => setOpen(false)}>
+        Cancel
+      </button>
+      {unitChanged && (
+        <span className="basis-full text-[11px] leading-tight text-amber-800">
+          {item.quantityOnHand} {item.unit} stays {item.quantityOnHand} {unit.trim()} — the count is not converted.
+          Use Record movement → Adjustment afterwards if the real figure is different.
+          {item.usedInRecipeCount > 0 && (
+            <>
+              {" "}
+              {item.usedInRecipeCount} dish recipe{item.usedInRecipeCount === 1 ? "" : "s"} keep their numbers too, now
+              read in {unit.trim()} — check them on Menu Management.
+            </>
+          )}
+        </span>
+      )}
+      {updateItem.isError && (
+        <span className="basis-full text-[11px] text-red-600" role="alert">
+          {updateItem.error instanceof ApiError ? updateItem.error.message : "Couldn't save that change."}
+        </span>
+      )}
+    </span>
+  );
+}
+
+function ItemRow({
+  item,
+  categories,
+  allItems,
+}: {
+  item: InventoryItemDto;
+  categories: InventoryCategoryDto[];
+  allItems: InventoryItemDto[];
+}) {
   const updateItem = useUpdateInventoryItemMutation();
   // Neither sales nor manual movements can take stock below zero any more;
   // a negative figure can only be left over from before that rule, and
@@ -329,6 +507,14 @@ function ItemRow({ item, categories }: { item: InventoryItemDto; categories: Inv
               {item.quantityOnHand} {item.unit}
             </span>{" "}
             on hand · alert below {item.lowStockThreshold} {item.unit}
+            {item.usedInRecipeCount > 0 && (
+              <>
+                {" · "}
+                <span className="text-neutral-600">
+                  used by {item.usedInRecipeCount} dish{item.usedInRecipeCount === 1 ? "" : "es"}
+                </span>
+              </>
+            )}
           </div>
         </div>
         <button
@@ -341,7 +527,9 @@ function ItemRow({ item, categories }: { item: InventoryItemDto; categories: Inv
       {item.isActive && (
         <div className="mt-2 flex flex-wrap items-center gap-3">
           <RecordTransactionControl item={item} />
+          <EditItemDetailsControl item={item} />
           <ChangeCategoryControl item={item} categories={categories} />
+          <MergeItemControl item={item} allItems={allItems} />
         </div>
       )}
       {updateItem.isError && (
@@ -358,12 +546,15 @@ function CategorySection({
   title,
   items,
   categories,
+  allItems,
   expanded,
   onToggle,
 }: {
   title: string;
   items: InventoryItemDto[];
   categories: InventoryCategoryDto[];
+  /** Every stock item, not just this section's — a merge target can live in any category. */
+  allItems: InventoryItemDto[];
   expanded: boolean;
   onToggle: () => void;
 }) {
@@ -394,7 +585,9 @@ function CategorySection({
           {items.length === 0 ? (
             <p className="py-3 text-sm text-neutral-500">No items in this category yet.</p>
           ) : (
-            items.map((item) => <ItemRow key={item.id} item={item} categories={categories} />)
+            items.map((item) => (
+              <ItemRow key={item.id} item={item} categories={categories} allItems={allItems} />
+            ))
           )}
         </div>
       )}
@@ -551,6 +744,7 @@ export function InventoryPage() {
           title={group.title}
           items={group.items}
           categories={categoryList}
+          allItems={items.data ?? []}
           expanded={collapsed[group.id] !== true}
           onToggle={() => setCollapsed((prev) => ({ ...prev, [group.id]: prev[group.id] !== true }))}
         />

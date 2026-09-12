@@ -2,6 +2,7 @@ import { Router } from "express";
 import {
   createInventoryCategorySchema,
   createInventoryItemSchema,
+  mergeInventoryItemSchema,
   recordInventoryTransactionSchema,
   updateInventoryItemSchema,
 } from "@bit-bladi/validation";
@@ -37,6 +38,15 @@ router.patch(
   canManage,
   validateBody(updateInventoryItemSchema),
   asyncHandler(inventoryController.updateItemHandler)
+);
+// The duplicate being folded away is the :id; the survivor is in the body
+// (see mergeInventoryItemSchema) — the destructive half is the one in the URL.
+router.post(
+  "/items/:id/merge",
+  requireAuth,
+  canManage,
+  validateBody(mergeInventoryItemSchema),
+  asyncHandler(inventoryController.mergeItemHandler)
 );
 router.post(
   "/items/:id/transactions",

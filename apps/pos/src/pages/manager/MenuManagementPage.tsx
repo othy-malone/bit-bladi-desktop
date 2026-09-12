@@ -179,7 +179,15 @@ function RecipeControl({ item }: { item: ManagedMenuItemDto }) {
       >
         {item.ingredients.length === 0
           ? "Set recipe"
-          : item.ingredients.map((i) => `${i.inventoryItemName} × ${i.quantityPerSale}`).join(", ")}
+          : item.ingredients
+              .map(
+                (i) =>
+                  // The unit is part of the amount — "Kisra × 2 piece" reads
+                  // very differently from "Kisra × 2 kg", and a manager who
+                  // has just changed an item's unit needs to see which it is.
+                  `${i.inventoryItemName} × ${i.quantityPerSale} ${i.unit}${i.isTracking ? "" : " (off)"}`
+              )
+              .join(", ")}
       </button>
     );
   }
@@ -193,6 +201,11 @@ function RecipeControl({ item }: { item: ManagedMenuItemDto }) {
       <span className="text-[10px] font-semibold uppercase tracking-wide text-neutral-500">
         Uses per one sold
       </span>
+      {lines.length > 1 && (
+        <span className="text-[10px] leading-tight text-neutral-500">
+          Every line is deducted on each sale, and the scarcest one decides how many can be sold.
+        </span>
+      )}
       {lines.map((line, index) => (
         <div key={index} className="flex items-center gap-1">
           <select
@@ -218,7 +231,12 @@ function RecipeControl({ item }: { item: ManagedMenuItemDto }) {
               setLines((prev) => prev.map((l, i) => (i === index ? { ...l, quantityPerSale: e.target.value } : l)))
             }
             className="min-h-8 w-14 rounded border border-soft-sage bg-white px-1 text-[11px]"
+            aria-label="Amount used per sale"
           />
+          {/* The chosen item's own unit, so the number being typed is unambiguous. */}
+          <span className="w-12 shrink-0 truncate text-[10px] text-neutral-500">
+            {available.find((s) => s.id === line.inventoryItemId)?.unit ?? ""}
+          </span>
           <button
             className="px-1 text-[13px] leading-none text-neutral-400"
             title="Remove this ingredient"
@@ -293,6 +311,25 @@ function MenuItemCard({ item, categoryName }: { item: ManagedMenuItemDto; catego
             <span className="text-[11px] font-semibold text-emerald-700">{item.availableQuantity} available</span>
           )}
         </div>
+
+        {/*
+          Selling this dish moves no stock. NOT_LINKED is a choice a manager
+          may have made deliberately; BROKEN never is — the recipe is there
+          but every stock item in it has been deactivated, so it looks linked
+          on this very card while deducting nothing.
+        */}
+        {item.stockLinkStatus === "BROKEN" && (
+          <span className="rounded-md bg-red-50 px-2 py-1 text-[11px] font-semibold text-red-700">
+            Not tracking — {item.ingredients.map((i) => i.inventoryItemName).join(", ")}{" "}
+            {item.ingredients.length === 1 ? "is" : "are"} deactivated. Reactivate on the Stock page, or pick another
+            stock item below.
+          </span>
+        )}
+        {item.stockLinkStatus === "NOT_LINKED" && (
+          <span className="rounded-md bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-800">
+            Not linked to stock — sales won't change any count
+          </span>
+        )}
 
         <div className="mt-auto flex items-center justify-between gap-2">
           {editing ? (

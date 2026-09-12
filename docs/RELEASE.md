@@ -24,6 +24,7 @@ work.
 |---|---|
 | 0.1.0 | Everything up to the receipt/bill/KOT documents (installed 2026-09-11 21:21). Its installer is archived (section 3). |
 | 0.2.0 | Production hardening: PIN policy + forced change, first-run setup, verified daily backups with off-PC copy, logging, health, business-day warnings, payment verification list, idle sign-out, integrity guards, orphan-process safety. |
+| 0.3.0 | Menu ↔ stock linking: TRACKED/NOT_LINKED/BROKEN link status on each dish, a refusal to deactivate a stock item a recipe still uses, case-insensitive duplicate names, duplicate-stock merge (Stock page + `POST /inventory/items/:id/merge`), rename/change-unit on a stock item without converting the count, units shown beside every recipe amount, and `scripts/inventory-audit.mjs`. No change to the deduct-on-sale / restore-on-cancel engine itself. |
 
 ## 2. Building a release
 

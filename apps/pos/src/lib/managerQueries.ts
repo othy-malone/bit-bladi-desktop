@@ -764,6 +764,27 @@ export function useUpdateInventoryItemMutation() {
   });
 }
 
+/**
+ * Folds a duplicate stock item into the one being kept. Invalidates the
+ * menu as well as the inventory: merging re-points recipe lines, so a
+ * dish's "uses per one sold" can name a different stock item afterwards.
+ */
+export function useMergeInventoryItemMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, intoId }: { id: string; intoId: string }) =>
+      request<{ kept: InventoryItemDto; merged: InventoryItemDto; quantityMoved: string }>(
+        `/inventory/items/${id}/merge`,
+        { method: "POST", body: { intoId } }
+      ),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["inventory"] });
+      queryClient.invalidateQueries({ queryKey: ["menu"] });
+    },
+  });
+}
+
 export interface InventoryTransactionFilters {
   itemId?: string;
   from?: string;

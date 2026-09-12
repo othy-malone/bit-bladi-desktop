@@ -101,15 +101,22 @@ export type MenuItemWithRecipe = MenuItem & {
 };
 
 export function toManagedMenuItemDto(item: MenuItemWithRecipe, availability?: Map<string, number>): ManagedMenuItemDto {
+  const lines = item.ingredients ?? [];
   return {
     ...toMenuItemDto(item, availability),
-    ingredients: (item.ingredients ?? []).map((line) => ({
+    ingredients: lines.map((line) => ({
       inventoryItemId: line.inventoryItemId,
       inventoryItemName: line.inventoryItem.name,
       unit: line.inventoryItem.unit,
       quantityPerSale: line.quantityPerSale.toString(),
+      isTracking: line.inventoryItem.isActive,
     })),
     availableQuantity: availability?.get(item.id) ?? null,
+    // A recipe made entirely of deactivated stock items deducts nothing —
+    // indistinguishable from an unlinked dish at sale time, but it looks
+    // linked on screen, so it gets its own status rather than "TRACKED".
+    stockLinkStatus:
+      lines.length === 0 ? "NOT_LINKED" : lines.some((l) => l.inventoryItem.isActive) ? "TRACKED" : "BROKEN",
   };
 }
 
@@ -494,7 +501,16 @@ export function toInventoryCategoryDto(category: InventoryCategory): InventoryCa
   return { id: category.id, name: category.name, sortOrder: category.sortOrder, isDefault: category.isDefault };
 }
 
-export function toInventoryItemDto(item: InventoryItem & { category?: InventoryCategory | null }): InventoryItemDto {
+/**
+ * `_count.recipeLines` comes from the callers that ask Prisma for it (the
+ * Stock list and every write that returns an item). Absent — a caller that
+ * didn't need it — it reads as 0, which only ever under-reports the
+ * deactivation warning; the API's own guard re-checks against the database
+ * rather than trusting this number.
+ */
+export function toInventoryItemDto(
+  item: InventoryItem & { category?: InventoryCategory | null; _count?: { recipeLines: number } }
+): InventoryItemDto {
   return {
     id: item.id,
     name: item.name,
@@ -506,6 +522,7 @@ export function toInventoryItemDto(item: InventoryItem & { category?: InventoryC
     isLowStock: Number(item.quantityOnHand) <= Number(item.lowStockThreshold),
     isOutOfStock: Number(item.quantityOnHand) <= 0,
     isActive: item.isActive,
+    usedInRecipeCount: item._count?.recipeLines ?? 0,
     createdAt: item.createdAt.toISOString(),
     updatedAt: item.updatedAt.toISOString(),
   };

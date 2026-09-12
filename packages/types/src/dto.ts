@@ -99,7 +99,25 @@ export interface MenuItemIngredientDto {
   unit: string;
   /** How much of that stock item one sale of the dish consumes. */
   quantityPerSale: string;
+  /**
+   * False when the stock item behind this line has been deactivated. The
+   * line still exists and still looks like a link, but a sale deducts
+   * nothing from it — applySaleDeduction skips inactive items so a stale
+   * link can never fail a sale — so unless the manager is told, the dish
+   * silently stops being tracked. See StockLinkStatus below.
+   */
+  isTracking: boolean;
 }
+
+/**
+ * Whether selling a dish actually moves stock:
+ * - TRACKED    — at least one recipe line on an active stock item.
+ * - NOT_LINKED — no recipe at all; sells freely, writes no inventory rows.
+ * - BROKEN     — has recipe lines, but every one points at a deactivated
+ *                stock item, so the dish looks linked and tracks nothing.
+ *                Always a mistake, and invisible before this field existed.
+ */
+export type StockLinkStatus = "TRACKED" | "NOT_LINKED" | "BROKEN";
 
 /**
  * The manager-only view of a dish. Carries the recipe, which is
@@ -111,6 +129,8 @@ export interface ManagedMenuItemDto extends MenuItemDto {
   ingredients: MenuItemIngredientDto[];
   /** How many can be sold from current stock; null when the dish doesn't track stock. */
   availableQuantity: number | null;
+  /** Derived from `ingredients` — the single field that says whether selling this dish moves stock. */
+  stockLinkStatus: StockLinkStatus;
 }
 
 export interface ManagedCategoryDto {
@@ -123,7 +143,7 @@ export interface ManagedCategoryDto {
 // ── Tables & Orders ──────────────────────────────────────────────────
 
 /** This build's version — shown by /health and in the release notes (docs/RELEASE.md). */
-export const APP_VERSION = "0.2.0";
+export const APP_VERSION = "0.3.0";
 
 /**
  * The most of one dish a single order line can ask for (production hardening
@@ -621,6 +641,12 @@ export interface InventoryItemDto {
   /** Nothing left on hand (≤ 0) — every dish drawing on it is OUT OF STOCK until restocked. */
   isOutOfStock: boolean;
   isActive: boolean;
+  /**
+   * How many dishes' recipes draw on this item. Deactivating it while this
+   * is above zero would silently stop tracking every one of them, so the
+   * Stock page shows the count and the API refuses that deactivation.
+   */
+  usedInRecipeCount: number;
   createdAt: string;
   updatedAt: string;
 }

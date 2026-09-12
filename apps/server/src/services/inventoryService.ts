@@ -13,12 +13,44 @@ import type {
 import type { InventoryCategoryDto, InventoryItemDto, InventoryTransactionDto } from "@bit-bladi/types";
 
 const txInclude = { inventoryItem: true, user: true, order: { select: { orderNumber: true } } } as const;
-const itemInclude = { category: true } as const;
+// recipeLines is counted on every read and write of an item so the Stock
+// page can show "used by N dishes" and warn before a deactivation that
+// would silently stop tracking them.
+const itemInclude = { category: true, _count: { select: { recipeLines: true } } } as const;
 
-// The eight stock categories called out for this restaurant's inventory —
+/**
+ * Stock item names are compared case- and space-insensitively everywhere
+ * this service looks one up. The database's own @unique on name is exact
+ * (SQLite has no case-insensitive unique index without a COLLATE clause
+ * Prisma can't express), which is how "Rice" and "rice" — and "Eggplant
+ * Salat" and "Eggplant salat" — both came to exist on the live install,
+ * each with its own stock count and its own half of the history. New
+ * duplicates are refused here; the pair already in the database is folded
+ * together with mergeItems().
+ */
+const nameKey = (name: string) => name.trim().toLowerCase();
+
+/** Case-insensitive name lookup — see nameKey. `exceptId` skips the row being renamed. */
+async function findItemByName(name: string, exceptId?: string) {
+  const key = nameKey(name);
+  // The stock list is a restaurant's cupboard, not a warehouse — scanning
+  // it in memory is cheaper than the raw-SQL COLLATE query this would
+  // otherwise need, and it behaves identically on SQLite and Postgres.
+  const candidates = await prisma.inventoryItem.findMany({ include: itemInclude });
+  return candidates.find((i) => nameKey(i.name) === key && i.id !== exceptId) ?? null;
+}
+
+// The stock categories called out for this restaurant's inventory —
 // deliberately separate from menu categories (see schema.prisma comment on
 // InventoryCategory). sortOrder keeps them in this same order on the Stock
 // page instead of alphabetical, so "Meat & Poultry" always leads.
+//
+// "Prepared Dishes" is last but is the busiest one here: this kitchen
+// tracks ready-to-sell plates rather than the raw ingredients that went
+// into them, so most stock items land in it, and it is the category the
+// "Add item" form on Menu Management files a new dish's stock item under.
+// It was created by hand on the existing install before being listed here;
+// ensureDefaultCategories upserts, so that row keeps the sortOrder it has.
 const DEFAULT_CATEGORIES = [
   "Meat & Poultry",
   "Fish & Seafood",
@@ -28,6 +60,7 @@ const DEFAULT_CATEGORIES = [
   "Spices, Sauces & Cooking Ingredients",
   "Drinks",
   "Packaging & Consumables",
+  "Prepared Dishes",
 ];
 
 /** Idempotent — safe to call on every server start (mirrors expenseService's ensureDefaultCategories). */
@@ -99,10 +132,13 @@ export async function createItem(
 ): Promise<InventoryItemDto> {
   await findCategoryOrThrow(input.categoryId);
 
-  const existing = await prisma.inventoryItem.findUnique({ where: { name: input.name } });
+  const existing = await findItemByName(input.name);
   if (existing) {
     if (existing.isActive) {
-      throw AppError.conflict("An inventory item with this name already exists");
+      // Names the existing spelling: the whole point of the case-insensitive
+      // match is that "rice" and "Rice" look like different items to whoever
+      // is typing, so the message has to show which one is already there.
+      throw AppError.conflict(`"${existing.name}" is already a stock item — record stock against that one instead`);
     }
     // Reactivating a previously-deactivated item preserves its transaction
     // history — matches ExpenseCategory's reactivate-on-recreate pattern.
@@ -157,10 +193,32 @@ export async function updateItem(
 ): Promise<InventoryItemDto> {
   const existing = await findItemOrThrow(id);
 
-  if (input.name && input.name !== existing.name) {
-    const nameTaken = await prisma.inventoryItem.findUnique({ where: { name: input.name } });
+  if (input.name && nameKey(input.name) !== nameKey(existing.name)) {
+    const nameTaken = await findItemByName(input.name, id);
     if (nameTaken) {
-      throw AppError.conflict("An inventory item with this name already exists");
+      throw AppError.conflict(`"${nameTaken.name}" is already a stock item — merge the two instead of renaming`);
+    }
+  }
+
+  // Deactivating an item a recipe still points at is the one change that
+  // breaks tracking without any visible sign: applySaleDeduction skips
+  // inactive items (so a stale link can never fail a sale), which means the
+  // dish keeps selling and silently stops moving stock. That is how "Kisra
+  // Flour" ended up looking linked while tracking nothing. Refused here,
+  // with the dishes named so the manager knows what to re-point first —
+  // merging a duplicate away still works, because mergeItems moves the
+  // recipe lines off the duplicate before it deactivates it.
+  if (input.isActive === false && existing.isActive) {
+    const dishes = await prisma.menuItemIngredient.findMany({
+      where: { inventoryItemId: id },
+      select: { menuItem: { select: { name: true } } },
+    });
+    if (dishes.length > 0) {
+      const names = dishes.map((d) => d.menuItem.name).join(", ");
+      throw AppError.conflict(
+        `${existing.name} still feeds ${dishes.length} dish${dishes.length === 1 ? "" : "es"} (${names}). ` +
+          `Change ${dishes.length === 1 ? "that recipe" : "those recipes"} first, or merge this item into the one you're keeping.`
+      );
     }
   }
 
@@ -195,6 +253,140 @@ export async function updateItem(
   notifyStockChanged([id]);
 
   return toInventoryItemDto(updated);
+}
+
+export interface MergeResult {
+  kept: InventoryItemDto;
+  merged: InventoryItemDto;
+  movedRecipeLines: number;
+  droppedRecipeLines: number;
+  movedTransactions: number;
+  quantityMoved: string;
+}
+
+/**
+ * Folds a duplicate stock item into the one being kept, so a restaurant
+ * that ended up with both "Rice" and "rice" has one count and one history
+ * again instead of two halves of each.
+ *
+ * Nothing is deleted. The duplicate's transactions are re-pointed at the
+ * survivor and its quantity is added to the survivor's, which keeps the
+ * invariant this service is built on — quantityOnHand is the running total
+ * of that item's transactions — true for the survivor afterwards without
+ * inventing a correcting ADJUSTMENT row that would double-count the move
+ * in the ledger. The duplicate is left at zero and deactivated, with its
+ * name intact, so old reports still read correctly.
+ *
+ * Units must match. Adding 20 kg to 100 bottles produces a number that
+ * means nothing, and there is no safe way to guess a conversion, so that
+ * is refused rather than resolved.
+ */
+export async function mergeItems(
+  duplicateId: string,
+  intoId: string,
+  actor: { id: string },
+  ctx: RequestContext
+): Promise<MergeResult> {
+  if (duplicateId === intoId) {
+    throw AppError.badRequest("Pick a different stock item to merge into");
+  }
+
+  const duplicate = await findItemOrThrow(duplicateId);
+  const target = await findItemOrThrow(intoId);
+
+  if (!target.isActive) {
+    throw AppError.badRequest(`${target.name} is deactivated — reactivate it first, or merge the other way round`);
+  }
+  if (nameKey(duplicate.unit) !== nameKey(target.unit)) {
+    throw AppError.badRequest(
+      `${duplicate.name} is counted in ${duplicate.unit} and ${target.name} in ${target.unit}. ` +
+        `Give them the same unit before merging — there is no safe way to convert one into the other automatically.`
+    );
+  }
+
+  const quantityMoved = Number(duplicate.quantityOnHand);
+
+  const result = await prisma.$transaction(async (tx) => {
+    // A dish can't hold two recipe lines for one stock item (the schema's
+    // @@unique([menuItemId, inventoryItemId])), and it shouldn't: if a dish
+    // already draws on the survivor, re-pointing its duplicate line would
+    // make the same sale deduct twice. Those lines are dropped instead.
+    const duplicateLines = await tx.menuItemIngredient.findMany({ where: { inventoryItemId: duplicateId } });
+    const targetLines = await tx.menuItemIngredient.findMany({
+      where: { inventoryItemId: intoId },
+      select: { menuItemId: true },
+    });
+    const alreadyOnTarget = new Set(targetLines.map((l) => l.menuItemId));
+
+    const toDrop = duplicateLines.filter((l) => alreadyOnTarget.has(l.menuItemId));
+    const toMove = duplicateLines.filter((l) => !alreadyOnTarget.has(l.menuItemId));
+
+    if (toDrop.length > 0) {
+      await tx.menuItemIngredient.deleteMany({ where: { id: { in: toDrop.map((l) => l.id) } } });
+    }
+    for (const line of toMove) {
+      await tx.menuItemIngredient.update({ where: { id: line.id }, data: { inventoryItemId: intoId } });
+    }
+
+    const { count: movedTransactions } = await tx.inventoryTransaction.updateMany({
+      where: { inventoryItemId: duplicateId },
+      data: { inventoryItemId: intoId },
+    });
+
+    const kept = await tx.inventoryItem.update({
+      where: { id: intoId },
+      data: { quantityOnHand: { increment: quantityMoved } },
+      include: itemInclude,
+    });
+    const merged = await tx.inventoryItem.update({
+      where: { id: duplicateId },
+      data: { quantityOnHand: 0, isActive: false },
+      include: itemInclude,
+    });
+
+    return {
+      kept,
+      merged,
+      movedRecipeLines: toMove.length,
+      droppedRecipeLines: toDrop.length,
+      movedTransactions,
+    };
+  });
+
+  await recordAuditLog({
+    userId: actor.id,
+    action: "INVENTORY_ITEMS_MERGED",
+    entityType: "InventoryItem",
+    entityId: intoId,
+    oldValue: {
+      mergedItemId: duplicateId,
+      mergedItemName: duplicate.name,
+      mergedQuantity: duplicate.quantityOnHand.toString(),
+      keptQuantityBefore: target.quantityOnHand.toString(),
+    },
+    newValue: {
+      keptItemName: target.name,
+      keptQuantityAfter: result.kept.quantityOnHand.toString(),
+      recipeLinesMoved: result.movedRecipeLines,
+      recipeLinesDropped: result.droppedRecipeLines,
+      transactionsMoved: result.movedTransactions,
+    },
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
+
+  // Both sides moved: the survivor gained stock (dishes may be sellable
+  // again) and the duplicate is gone from the pickers.
+  notifyStockChanged([duplicateId, intoId]);
+
+  return {
+    kept: toInventoryItemDto(result.kept),
+    merged: toInventoryItemDto(result.merged),
+    movedRecipeLines: result.movedRecipeLines,
+    droppedRecipeLines: result.droppedRecipeLines,
+    movedTransactions: result.movedTransactions,
+    quantityMoved: duplicate.quantityOnHand.toString(),
+  };
 }
 
 export interface TransactionFilters {

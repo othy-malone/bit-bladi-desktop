@@ -20,6 +20,16 @@ export const updateInventoryItemSchema = z.object({
   isActive: z.boolean().optional(),
 });
 
+/**
+ * Folding a duplicate stock item into the one being kept ("Rice" and
+ * "rice", "Eggplant Salat" and "Eggplant salat"). Only the survivor's id
+ * is in the body — the duplicate is the :id in the path, which is the way
+ * round that makes the destructive half explicit in the URL.
+ */
+export const mergeInventoryItemSchema = z.object({
+  intoId: z.string().uuid(),
+});
+
 export const recordInventoryTransactionSchema = z.object({
   type: z.enum(INVENTORY_TX_TYPES),
   // Always a positive magnitude — STOCK_OUT/WASTAGE subtract it, STOCK_IN
@@ -38,4 +48,5 @@ export const recordInventoryTransactionSchema = z.object({
 export type CreateInventoryCategoryInput = z.infer<typeof createInventoryCategorySchema>;
 export type CreateInventoryItemInput = z.infer<typeof createInventoryItemSchema>;
 export type UpdateInventoryItemInput = z.infer<typeof updateInventoryItemSchema>;
+export type MergeInventoryItemInput = z.infer<typeof mergeInventoryItemSchema>;
 export type RecordInventoryTransactionInput = z.infer<typeof recordInventoryTransactionSchema>;

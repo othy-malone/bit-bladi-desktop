@@ -1,6 +1,11 @@
 import type { Request, Response } from "express";
 import * as inventoryService from "../services/inventoryService.js";
-import type { CreateInventoryItemInput, RecordInventoryTransactionInput, UpdateInventoryItemInput } from "@bit-bladi/validation";
+import type {
+  CreateInventoryItemInput,
+  MergeInventoryItemInput,
+  RecordInventoryTransactionInput,
+  UpdateInventoryItemInput,
+} from "@bit-bladi/validation";
 
 function requestContext(req: Request) {
   return { ip: req.ip, userAgent: req.headers["user-agent"] };
@@ -40,6 +45,12 @@ export async function updateItemHandler(req: Request, res: Response) {
     requestContext(req)
   );
   res.json({ data: item });
+}
+
+export async function mergeItemHandler(req: Request, res: Response) {
+  const { intoId } = req.body as MergeInventoryItemInput;
+  const result = await inventoryService.mergeItems(req.params.id!, intoId, req.user!, requestContext(req));
+  res.json({ data: result });
 }
 
 export async function listTransactionsHandler(req: Request, res: Response) {

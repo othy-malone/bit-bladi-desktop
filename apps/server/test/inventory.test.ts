@@ -68,7 +68,7 @@ describe("Inventory — access control", () => {
 });
 
 describe("Inventory — categories", () => {
-  it("seeds the 8 default stock categories, idempotently, in the given display order", async () => {
+  it("seeds the 9 default stock categories, idempotently, in the given display order", async () => {
     await ensureDefaultCategories();
     const list = await request(app).get("/api/v1/inventory/categories").set("Authorization", `Bearer ${managerToken}`);
     expect(list.status).toBe(200);
@@ -82,6 +82,9 @@ describe("Inventory — categories", () => {
       "Spices, Sauces & Cooking Ingredients",
       "Drinks",
       "Packaging & Consumables",
+      // Where a dish tracked as ready-to-sell plates belongs — most of this
+      // kitchen's stock items, and the default for Menu Management's "Add item".
+      "Prepared Dishes",
     ]);
   });
 
