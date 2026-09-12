@@ -69,6 +69,18 @@ do if that computer dies.
 - **Retention.** The newest 30 backups are kept in each place. The backup just
   made is never the one removed.
 
+### This restaurant's setup (set 2026-09-12)
+The copy folder is **`D:\BitBladi-Backups`** on the USB drive. **Keep that drive
+plugged in.** While it is unplugged:
+
+- backups still run and are still checked — but only on this PC's own disk;
+- each one records a failed copy, and every manager screen shows a red banner;
+- plug the drive back in, then press **Settings → Backups → Backup Now** and
+  check the line says the copy succeeded.
+
+That banner is the reminder — if it is showing, the restaurant currently has no
+backup outside this computer.
+
 ### If backups are failing
 Settings → Backups shows the reason. Common causes: the disk is full; the USB
 drive is unplugged or its letter changed; the network folder can't be reached.
