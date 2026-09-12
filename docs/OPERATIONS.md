@@ -22,7 +22,7 @@ hardening, 2026-09-11.)
 `C:\Users\<you>\AppData\Local`. Paste either into the File Explorer address bar.
 
 The POS is **one computer**: its server only listens on that computer
-(`127.0.0.1:4317`). Other tablets/PCs cannot reach it. See section 6 for what to
+(`127.0.0.1:4317`). Other tablets/PCs cannot reach it. See section 7 for what to
 do if that computer dies.
 
 ---
@@ -134,7 +134,82 @@ with Ctrl+C and delete the test folder. The real database is never opened.
 
 ---
 
-## 5. Logs, health and the audit trail
+## 5. The sales reset of 2026-09-12
+
+Done once, before the v0.3.0 install, so the restaurant could reopen on a
+clean set of books: **KES 0 sales and no old transactions**, with the menu,
+staff and stock left exactly as they were. `scripts/reset-sales.mjs` is what
+ran, and it is the record of what happened.
+
+Before it ran, the database held 100 orders, 58 payments and **KES 140,700**
+of lifetime revenue. A full snapshot was taken first (`VACUUM INTO`,
+integrity-checked, all 31 table row counts matched live) and kept at
+`C:\Users\Poth\Bit Bladi Releases\pre-reset-backup-2026-09-12\`, with a
+second copy set aside in place as `bitbladi.db.before-sales-reset-2026-09-12`.
+**Neither may be deleted** — together they are the only way back to the
+pre-reset history.
+
+**What it cleared.** Orders and their items, kitchen tickets, bills, payments,
+receipts, discounts, cancellation requests, table sessions, cashier shifts,
+business days, expenses, cash withdrawals, refund requests and payment
+discrepancies — and, in the stock ledger, the `SALE`/`SALE_REVERSED` rows
+only. Nine unpaid orders (KES 10,250) were discarded deliberately, at the
+owner's instruction.
+
+**What it did not touch.** Users and PINs, menu categories and items, every
+recipe, stock categories and items, manual stock movements (`STOCK_IN` and
+the pre-existing `ADJUSTMENT` rows), payment methods, expense categories,
+printers, settings, and `_prisma_migrations`.
+
+### Four things to know when reading the stock history
+
+- **`quantityOnHand` is authoritative and was not changed.** Not for a single
+  one of the 53 stock items. The food that was sold had really been eaten;
+  adding it back would have overstated the shelves.
+- **The 15 "Opening balance at sales reset" rows are annotations, not
+  arithmetic.** They mark where each item's sales history was cut, so the
+  Stock page's history does not appear to jump for no reason. They are *not*
+  a correcting entry, and nothing recomputes a balance from them — this
+  schema stores no direction for an `ADJUSTMENT` (only a type and a positive
+  quantity), so a stock movement's meaning has always lived in its note, not
+  in arithmetic that can be replayed. The count on the item is the truth.
+- **Order numbering was left running.** The next order is **#1101**, not
+  #1001. Numbers already printed on tickets #1001–#1100 are never reused,
+  even though the orders behind them are gone. Bills continue at #62,
+  receipts at #5059, shifts at #2.
+- **The audit log was preserved in full** — all 1,481 entries. It is the
+  accountability record, not sales data, and this system does not delete it.
+
+### Starting the POS after a reset
+
+Two things differ from an ordinary morning, both expected:
+
+1. **A manager must open a new business day before any order can be taken.**
+   Deleting the old days leaves none open, so the POS refuses orders with
+   *"No business day is open — ask a manager to open one before taking
+   orders"* until a manager opens one from the dashboard.
+2. **Everyone signs in again.** Refresh tokens were cleared, so all existing
+   sessions ended.
+
+### If it ever needs doing again
+
+Take a backup, close the POS (no `app.exe`/`node.exe` from
+`%LOCALAPPDATA%\Bit Bladi POS\`), then:
+
+```bash
+node scripts/reset-sales.mjs "%APPDATA%\com.bitbladi.pos\bitbladi.db"            # prints the plan, writes nothing
+node scripts/reset-sales.mjs "%APPDATA%\com.bitbladi.pos\bitbladi.db" --confirm  # does it
+```
+
+Without `--confirm` it is a dry run. Add `--reset-counters` only if numbering
+should restart from a fresh install's values (next order #1001) — which will
+duplicate order numbers already printed on paper. The whole reset is one
+transaction with foreign keys enforced, so a failure rolls back completely
+rather than leaving the database half-cleared.
+
+---
+
+## 6. Logs, health and the audit trail
 
 - **Server log** (`%APPDATA%\com.bitbladi.pos\logs\server.log`): one JSON line per
   event — every API request (method, path, status, duration, user id, request id),
@@ -152,7 +227,7 @@ with Ctrl+C and delete the test folder. The real database is never opened.
 
 ---
 
-## 6. If the POS computer dies (moving to a replacement PC)
+## 7. If the POS computer dies (moving to a replacement PC)
 
 The POS runs on one computer. To move it:
 
@@ -174,7 +249,7 @@ empty `bitbladi.db` it created).
 
 ---
 
-## 7. Sign-in security
+## 8. Sign-in security
 
 - **PINs:** 4–6 digits; **owners and managers use 6**. Easy PINs are refused
   everywhere a PIN is set: the same digit (1111), runs (1234, 9876), repeating
@@ -203,7 +278,7 @@ empty `bitbladi.db` it created).
 
 ---
 
-## 8. Starting and stopping
+## 9. Starting and stopping
 
 - The POS starts automatically when Windows starts (and only one copy runs).
 - Closing the window stops the app **and** its server.
@@ -215,10 +290,10 @@ empty `bitbladi.db` it created).
 
 ---
 
-## 9. Known limits
+## 10. Known limits
 
 - **One computer.** No second terminal, no automatic fail-over — the off-PC
-  backup plus section 6 is the recovery plan.
+  backup plus section 7 is the recovery plan.
 - **M-Pesa and card are not checked automatically.** There is no M-Pesa (Daraja)
   or card-terminal connection; payments are recorded from the reference typed at
   the till and must be confirmed by a person (section 2, step 3).

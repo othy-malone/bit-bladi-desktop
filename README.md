@@ -105,7 +105,7 @@ Based on real usage feedback after Phase 7:
 
 - **PIN login replaces email+password.** Staff sign in with a PIN — 4 to 6
   digits since 2026-09-11, 6 for owners and managers, easy PINs refused
-  (see "Development logins" below and `docs/OPERATIONS.md` §7) — `User.passwordHash` became
+  (see "Development logins" below and `docs/OPERATIONS.md` §8) — `User.passwordHash` became
   `User.pinHash`. Since bcrypt hashes can't be looked up by an indexed
   query, login compares the entered PIN against every active user
   (`apps/server/src/services/pinAuth.ts`); PIN uniqueness is enforced the
