@@ -37,7 +37,15 @@ async function findItemByName(name: string, exceptId?: string) {
   // it in memory is cheaper than the raw-SQL COLLATE query this would
   // otherwise need, and it behaves identically on SQLite and Postgres.
   const candidates = await prisma.inventoryItem.findMany({ include: itemInclude });
-  return candidates.find((i) => nameKey(i.name) === key && i.id !== exceptId) ?? null;
+  const matches = candidates.filter((i) => nameKey(i.name) === key && i.id !== exceptId);
+  // An ACTIVE match always wins. A merged-away duplicate keeps its name on
+  // purpose, so old reports still read correctly — which means after
+  // folding "rice" into "Rice" the database holds both, one deactivated.
+  // Returning whichever happened to come back first let a manager typing
+  // "rice" into Add item hit the deactivated row, take the reactivate
+  // branch, and end up with two active items sharing one name again —
+  // precisely the state this release exists to prevent.
+  return matches.find((i) => i.isActive) ?? matches[0] ?? null;
 }
 
 // The stock categories called out for this restaurant's inventory —
@@ -304,9 +312,15 @@ export async function mergeItems(
     );
   }
 
-  const quantityMoved = Number(duplicate.quantityOnHand);
-
   const result = await prisma.$transaction(async (tx) => {
+    // Re-read inside the transaction. Read outside it, a sale or a manual
+    // movement on the duplicate committing in between would have its
+    // InventoryTransaction row moved to the survivor while the survivor
+    // was incremented by the stale pre-movement figure — leaving its
+    // running total no longer equal to the sum of its own rows, the exact
+    // invariant this merge relies on to skip a correcting adjustment.
+    const duplicateNow = await tx.inventoryItem.findUniqueOrThrow({ where: { id: duplicateId } });
+    const quantityMoved = Number(duplicateNow.quantityOnHand);
     // A dish can't hold two recipe lines for one stock item (the schema's
     // @@unique([menuItemId, inventoryItemId])), and it shouldn't: if a dish
     // already draws on the survivor, re-pointing its duplicate line would
@@ -314,13 +328,28 @@ export async function mergeItems(
     const duplicateLines = await tx.menuItemIngredient.findMany({ where: { inventoryItemId: duplicateId } });
     const targetLines = await tx.menuItemIngredient.findMany({
       where: { inventoryItemId: intoId },
-      select: { menuItemId: true },
+      select: { id: true, menuItemId: true, quantityPerSale: true },
     });
     const alreadyOnTarget = new Set(targetLines.map((l) => l.menuItemId));
 
     const toDrop = duplicateLines.filter((l) => alreadyOnTarget.has(l.menuItemId));
     const toMove = duplicateLines.filter((l) => !alreadyOnTarget.has(l.menuItemId));
 
+    // A dish that drew on BOTH items was drawing on the same physical
+    // thing twice, so its real consumption is the two amounts added
+    // together: Rice 1 kg + rice 0.5 kg becomes Rice 1.5 kg. Dropping the
+    // duplicate line outright — as this first did, to avoid deducting
+    // twice — quietly reduced what the dish consumed from then on, a
+    // recipe change nobody approved.
+    for (const line of toDrop) {
+      const survivor = targetLines.find((l) => l.menuItemId === line.menuItemId);
+      if (survivor) {
+        await tx.menuItemIngredient.update({
+          where: { id: survivor.id },
+          data: { quantityPerSale: { increment: line.quantityPerSale } },
+        });
+      }
+    }
     if (toDrop.length > 0) {
       await tx.menuItemIngredient.deleteMany({ where: { id: { in: toDrop.map((l) => l.id) } } });
     }
@@ -350,6 +379,7 @@ export async function mergeItems(
       movedRecipeLines: toMove.length,
       droppedRecipeLines: toDrop.length,
       movedTransactions,
+      quantityMoved,
     };
   });
 
@@ -361,7 +391,7 @@ export async function mergeItems(
     oldValue: {
       mergedItemId: duplicateId,
       mergedItemName: duplicate.name,
-      mergedQuantity: duplicate.quantityOnHand.toString(),
+      mergedQuantity: result.quantityMoved.toString(),
       keptQuantityBefore: target.quantityOnHand.toString(),
     },
     newValue: {
@@ -385,7 +415,7 @@ export async function mergeItems(
     movedRecipeLines: result.movedRecipeLines,
     droppedRecipeLines: result.droppedRecipeLines,
     movedTransactions: result.movedTransactions,
-    quantityMoved: duplicate.quantityOnHand.toString(),
+    quantityMoved: result.quantityMoved.toString(),
   };
 }
 
@@ -432,27 +462,54 @@ export async function recordTransaction(
 
   const subtracts =
     input.type === "STOCK_OUT" || input.type === "WASTAGE" || (input.type === "ADJUSTMENT" && input.direction === "DECREASE");
-  const delta = subtracts ? -input.quantity : input.quantity;
-  const newQuantity = Number(item.quantityOnHand) + delta;
-  if (newQuantity < 0) {
-    throw AppError.badRequest(
-      `That would take ${item.name} below zero (currently ${item.quantityOnHand}, on hand)`
-    );
-  }
 
-  const [updatedItem, transaction] = await prisma.$transaction([
-    prisma.inventoryItem.update({ where: { id: itemId }, data: { quantityOnHand: newQuantity }, include: itemInclude }),
-    prisma.inventoryTransaction.create({
-      data: {
-        inventoryItemId: itemId,
-        type: input.type,
-        quantity: input.quantity,
-        note: input.note,
-        userId: actor.id,
-      },
-      include: txInclude,
-    }),
-  ]);
+  // Relative, never absolute.
+  //
+  // This used to read quantityOnHand, add the delta in JavaScript, and
+  // write the resulting figure back. Two movements recorded in the same
+  // moment — a delivery at the office screen while someone records
+  // wastage at another — would both read the same starting number and the
+  // second write would silently discard the first. Recording 10, 20, 30
+  // and 40 together left 30 on the shelf instead of 100.
+  //
+  // increment/decrement let the database compose the movements instead,
+  // and the conditional `gte` makes the never-below-zero rule atomic with
+  // the write rather than a check that can go stale between reading and
+  // writing. Same shape as applySaleDeduction, which was already doing
+  // this correctly — manual movements were the odd one out.
+  const { updatedItem, transaction } = await prisma.$transaction(async (tx) => {
+    if (subtracts) {
+      const { count } = await tx.inventoryItem.updateMany({
+        where: { id: itemId, quantityOnHand: { gte: input.quantity } },
+        data: { quantityOnHand: { decrement: input.quantity } },
+      });
+      if (count === 0) {
+        const current = await tx.inventoryItem.findUniqueOrThrow({ where: { id: itemId } });
+        throw AppError.badRequest(
+          `That would take ${item.name} below zero (currently ${current.quantityOnHand}, on hand)`
+        );
+      }
+    } else {
+      await tx.inventoryItem.update({
+        where: { id: itemId },
+        data: { quantityOnHand: { increment: input.quantity } },
+      });
+    }
+
+    return {
+      updatedItem: await tx.inventoryItem.findUniqueOrThrow({ where: { id: itemId }, include: itemInclude }),
+      transaction: await tx.inventoryTransaction.create({
+        data: {
+          inventoryItemId: itemId,
+          type: input.type,
+          quantity: input.quantity,
+          note: input.note,
+          userId: actor.id,
+        },
+        include: txInclude,
+      }),
+    };
+  });
 
   await recordAuditLog({
     userId: actor.id,

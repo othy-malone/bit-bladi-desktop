@@ -646,7 +646,16 @@ function RecentTransactions() {
 export function InventoryPage() {
   usePageHeader(<h1 className="text-base font-semibold text-neutral-800">Inventory</h1>);
   const categories = useInventoryCategoriesQuery();
-  const items = useInventoryItemsQuery();
+  // Deactivated items are hidden by default — they are not part of the
+  // day's work — but they must be REACHABLE. A dish whose recipe points at
+  // a deactivated stock item tells the manager to "reactivate it on the
+  // Stock page", and merging into one tells them the same; with no way to
+  // see it here, both were dead ends.
+  const [showDeactivated, setShowDeactivated] = useState(false);
+  // Always fetched, filtered below: one request either way, and the count
+  // beside the toggle stays truthful instead of reading zero because the
+  // very rows it counts were excluded from the response.
+  const items = useInventoryItemsQuery(true);
   // Waiters send orders that silently move stock on this screen, so it has
   // to update on its own. The socket is the fast path; the query's own
   // polling (see useInventoryItemsQuery) is the fallback when it's down —
@@ -672,11 +681,14 @@ export function InventoryPage() {
   const filteredItems = useMemo(() => {
     const query = search.trim().toLowerCase();
     return (items.data ?? []).filter((item) => {
+      if (!showDeactivated && !item.isActive) return false;
       if (query && !item.name.toLowerCase().includes(query)) return false;
       if (categoryFilter && (item.categoryId ?? UNCATEGORIZED_ID) !== categoryFilter) return false;
       return true;
     });
-  }, [items.data, search, categoryFilter]);
+  }, [items.data, search, categoryFilter, showDeactivated]);
+
+  const deactivatedCount = (items.data ?? []).filter((i) => !i.isActive).length;
 
   const groups = useMemo(() => {
     const byCategory = new Map<string, InventoryItemDto[]>();
@@ -709,6 +721,20 @@ export function InventoryPage() {
           onChange={(e) => setSearch(e.target.value)}
           className="min-h-10 flex-1 rounded-lg border border-soft-sage px-3 py-2 text-sm"
         />
+        <label className="flex min-h-10 items-center gap-2 rounded-lg border border-soft-sage bg-white px-3 text-sm text-neutral-700">
+          <input
+            type="checkbox"
+            checked={showDeactivated}
+            onChange={(e) => setShowDeactivated(e.target.checked)}
+            className="h-4 w-4"
+          />
+          Show deactivated
+          {!showDeactivated && deactivatedCount > 0 && (
+            <span className="rounded-full bg-neutral-200 px-1.5 text-[11px] font-semibold text-neutral-600">
+              {deactivatedCount}
+            </span>
+          )}
+        </label>
         <select
           value={categoryFilter}
           onChange={(e) => setCategoryFilter(e.target.value)}

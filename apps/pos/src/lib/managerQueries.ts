@@ -803,7 +803,15 @@ export function useUpdateInventoryItemMutation() {
   return useMutation({
     mutationFn: ({ id, input }: { id: string; input: UpdateInventoryItemInput }) =>
       request<InventoryItemDto>(`/inventory/items/${id}`, { method: "PATCH", body: input }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["inventory"] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["inventory"] });
+      // The menu caches each recipe line's stock item name and unit, and
+      // has no refetch interval — so renaming an item, changing its unit,
+      // or deactivating it would otherwise leave Menu Management showing
+      // the old name and unit, and a stale tracking status, for the rest
+      // of the session. The merge mutation already does this.
+      queryClient.invalidateQueries({ queryKey: ["menu"] });
+    },
   });
 }
 

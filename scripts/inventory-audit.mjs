@@ -59,6 +59,17 @@ function statusOf(dishId) {
   return recipe.some((l) => l.stockActive) ? "TRACKED" : "BROKEN";
 }
 
+/**
+ * A recipe where only SOME lines are dead still counts as TRACKED — one
+ * line really does deduct — but the dish under-deducts every single sale,
+ * silently. That is the same invisible failure BROKEN exists for, so it
+ * gets its own list rather than hiding inside the tracked ones.
+ */
+function partiallyTracked(dishId) {
+  const recipe = byDish.get(dishId) ?? [];
+  return recipe.some((l) => l.stockActive) && recipe.some((l) => !l.stockActive);
+}
+
 /** min over active lines of floor(on hand ÷ per sale) — computeMenuAvailability's rule. */
 function sellableNow(dishId) {
   const recipe = (byDish.get(dishId) ?? []).filter((l) => l.stockActive && Number(l.quantityPerSale) > 0);
@@ -89,6 +100,12 @@ for (const d of buckets.TRACKED) {
     .filter(Boolean)
     .join(", ");
   console.log(`  ${d.category} / ${d.name}: ${describe(d.id)}  → ${left} sellable${flags ? ` (${flags})` : ""}`);
+}
+
+const partial = buckets.TRACKED.filter((d) => partiallyTracked(d.id));
+if (partial.length > 0) {
+  console.log("\nUNDER-DEDUCTING — part of the recipe points at a deactivated stock item");
+  for (const d of partial) console.log(`  ${d.category} / ${d.name}: ${describe(d.id)}`);
 }
 
 if (buckets.BROKEN.length > 0) {

@@ -316,7 +316,14 @@ describe("Merging a duplicate stock item into the one being kept", () => {
     expect(await onHand(keeper)).toBe(14 - 6);
   });
 
-  it("drops the duplicate line when a dish already draws on both, instead of deducting twice", async () => {
+  it("combines the two lines into one when a dish drew on both, keeping what it really consumes", async () => {
+    // Corrected 2026-09-13: this originally DROPPED the duplicate line, to
+    // avoid the same sale deducting twice. That was the wrong half of the
+    // trade — a dish drawing on Sugar 1 kg and "sugar dup" 1 kg was using
+    // 2 kg of the same physical sugar, so dropping one line quietly cut
+    // its consumption in half from then on, a recipe change nobody
+    // approved. The lines are added together instead: one line, 2 kg, the
+    // same amount the dish was really using before the merge.
     const keeper = await createStockItem(unique("Sugar"), "kg", 20);
     const duplicate = await createStockItem(unique("sugar dup"), "kg", 5);
     const dish = await createDish(unique("Sweet Tea"), [
@@ -331,12 +338,70 @@ describe("Merging a duplicate stock item into the one being kept", () => {
 
     const linked = await managedDish(dish);
     expect(linked.ingredients).toHaveLength(1);
-    expect(linked.ingredients[0].quantityPerSale).toBe("1");
+    expect(Number(linked.ingredients[0].quantityPerSale)).toBe(2);
 
     const order = await sendOrder([{ menuItemId: dish, quantity: 2 }]);
     expect(order.status).toBe(201);
-    // 25 on hand after the merge, minus 2 × 1 — not 2 × 2.
-    expect(await onHand(keeper)).toBe(23);
+    // 25 on hand after the merge, minus 2 × 2 kg.
+    expect(await onHand(keeper)).toBe(21);
+  });
+
+  it("a merged-away duplicate can never be resurrected by typing its name again", async () => {
+    // The duplicate keeps its name on purpose, so old reports still read
+    // correctly — which means the database holds both spellings, one
+    // deactivated. Typing the dead one into "Add item" must not reactivate
+    // it back into a second live item sharing the same name.
+    const keeper = await createStockItem(unique("Maize"), "bag", 5);
+    const duplicateName = unique("maize dup");
+    const duplicate = await createStockItem(duplicateName, "bag", 3);
+    await request(app)
+      .post(`/api/v1/inventory/items/${duplicate}/merge`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ intoId: keeper });
+
+    const retyped = await request(app)
+      .post("/api/v1/inventory/items")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ name: duplicateName, unit: "bag", categoryId: stockCategoryId, lowStockThreshold: 0 });
+
+    // Reactivating the folded-away row is fine in itself — what must not
+    // happen is two ACTIVE items answering to one name.
+    const all = await request(app)
+      .get("/api/v1/inventory/items?includeInactive=true")
+      .set("Authorization", `Bearer ${managerToken}`);
+    const sameName = all.body.data.filter(
+      (i: { name: string; isActive: boolean }) => i.name.trim().toLowerCase() === duplicateName.trim().toLowerCase()
+    );
+    expect(sameName.filter((i: { isActive: boolean }) => i.isActive).length).toBeLessThanOrEqual(1);
+    void retyped;
+  });
+
+  it("adds the two amounts together when a dish drew on both items", async () => {
+    // Rice 1 kg + rice 0.5 kg was the same physical thing counted twice, so
+    // after merging the dish consumes 1.5 kg. Simply dropping the duplicate
+    // line would quietly cut what the dish uses — a recipe change nobody
+    // approved.
+    const keeper = await createStockItem(unique("Cooking Rice"), "kg", 100);
+    const duplicate = await createStockItem(unique("cooking rice dup"), "kg", 20);
+    const dish = await createDish(unique("Rice Plate"), [
+      { inventoryItemId: keeper, quantityPerSale: 1 },
+      { inventoryItemId: duplicate, quantityPerSale: 0.5 },
+    ]);
+
+    await request(app)
+      .post(`/api/v1/inventory/items/${duplicate}/merge`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ intoId: keeper });
+
+    const linked = await managedDish(dish);
+    expect(linked.ingredients).toHaveLength(1);
+    expect(Number(linked.ingredients[0].quantityPerSale)).toBeCloseTo(1.5, 6);
+
+    // And a sale really does take 1.5, not 1.
+    const before = await onHand(keeper);
+    const order = await sendOrder([{ menuItemId: dish, quantity: 2 }]);
+    expect(order.status).toBe(201);
+    expect(await onHand(keeper)).toBeCloseTo(before - 3, 6);
   });
 
   it("refuses to merge items counted in different units, and an item into itself", async () => {

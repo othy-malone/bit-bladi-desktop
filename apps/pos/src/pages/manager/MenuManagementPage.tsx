@@ -330,6 +330,19 @@ function MenuItemCard({ item, categoryName }: { item: ManagedMenuItemDto; catego
             Not linked to stock — sales won't change any count
           </span>
         )}
+        {/*
+          A recipe where only SOME lines are dead still reads TRACKED,
+          because at least one line does deduct — but the dish is
+          under-deducting every sale, silently, which is the same invisible
+          failure BROKEN exists for. The status can't say it, so the card does.
+        */}
+        {item.stockLinkStatus === "TRACKED" && item.ingredients.some((i) => !i.isTracking) && (
+          <span className="rounded-md bg-red-50 px-2 py-1 text-[11px] font-semibold text-red-700">
+            Under-deducting — {item.ingredients.filter((i) => !i.isTracking).map((i) => i.inventoryItemName).join(", ")}{" "}
+            {item.ingredients.filter((i) => !i.isTracking).length === 1 ? "is" : "are"} deactivated, so that part of the
+            recipe is not deducted.
+          </span>
+        )}
 
         <div className="mt-auto flex items-center justify-between gap-2">
           {editing ? (
