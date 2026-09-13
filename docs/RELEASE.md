@@ -29,6 +29,8 @@ work.
 
 | 0.4.1 | Fixes garbled characters on the printed accountability form: ticket text goes to the printer as raw UTF-8 with no code-page command, so the em dashes the new form used arrived as unrelated glyphs (Chinese-looking on the XP-80, which defaults to a CJK page). The form is now plain ASCII, and `toPrintableText` folds typographic punctuation to ASCII at both points where ticket text becomes bytes, so no document — or typed reason — can reintroduce it. No schema change. |
 
+| 0.4.2 | Printers become stations. Adds a BILL role beside KOT/RECEIPT/ALL so a waiter station and a cashier station can each have their own printer, and replaces the old undefined printer lookup with deterministic chains — KOT: KOT>BILL>ALL, bill: BILL>RECEIPT>ALL, receipt/accountability/shift report: RECEIPT>ALL — ties broken oldest-first. Printer Settings becomes a list: add, edit, deactivate, remove, test print, role selector, and a live panel showing where each document would actually go. No schema change: Printer.type is plain TEXT, so a single ALL printer keeps behaving exactly as before. |
+
 > **0.4.0 adds two database migrations** (`20260913090000_shortage_accountability`,
 > `20260913140000_shortage_recovery`). Unlike 0.3.0, rolling back from it needs a
 > database restore — see section 5, and take a backup immediately before installing.

@@ -145,7 +145,7 @@ export interface ManagedCategoryDto {
 // ── Tables & Orders ──────────────────────────────────────────────────
 
 /** This build's version — shown by /health and in the release notes (docs/RELEASE.md). */
-export const APP_VERSION = "0.4.1";
+export const APP_VERSION = "0.4.2";
 
 /**
  * The most of one dish a single order line can ask for (production hardening
