@@ -127,6 +127,15 @@ export async function writeOffHandler(req: Request, res: Response) {
   res.status(201).json({ data: updated });
 }
 
+/**
+ * Prints the accountability form. Reports an honest failure rather than
+ * pretending, exactly like the KOT and receipt print paths.
+ */
+export async function printFormHandler(req: Request, res: Response) {
+  const result = await discrepancyService.printAccountabilityForm(req.params.id!, req.user!, requestContext(req));
+  res.json({ data: result });
+}
+
 export async function resolveHandler(req: Request, res: Response) {
   const resolved = await discrepancyService.resolve(
     req.params.id!,

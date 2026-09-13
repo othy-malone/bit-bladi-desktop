@@ -282,6 +282,133 @@ export function buildKotDocument(input: KotDocumentInput, branding: DocumentBran
 // ── Thermal printer rendering (48 columns) ───────────────────────────
 
 /** Splits text into lines of at most `first` chars, then `rest` chars, breaking at spaces where possible. */
+
+export interface AccountabilityResponsibleLine {
+  name: string;
+  role: string;
+  amount: number;
+  signed: boolean;
+}
+
+export interface AccountabilityDocumentInput {
+  billNumber: number | null;
+  tableNumber: string | null;
+  /** When the bill was run up — the original trading date, never the date this form is printed. */
+  originalAt: Date;
+  /** When this form was printed. */
+  printedAt: Date;
+  waiterName: string | null;
+  cashierName: string | null;
+  expected: number;
+  actual: number;
+  shortage: number;
+  reason: string;
+  reviewedByName: string | null;
+  postedByName: string | null;
+  responsible: AccountabilityResponsibleLine[];
+  /** Assigned to nobody yet — printed so it can be filled in by hand at the meeting. */
+  unassigned: number;
+  staffRecovered: number;
+  customerRecovered: number;
+  writtenOff: number;
+  outstanding: number;
+  /** A readable stage, e.g. "AWAITING SIGNATURE". */
+  status: string;
+}
+
+/**
+ * SHORTAGE / ACCOUNTABILITY FORM — the document a responsible person
+ * actually signs.
+ *
+ * Deliberately NOT the customer's bill. A bill is a demand for payment
+ * from a customer; this is an internal record of money that went missing
+ * and who has accepted responsibility for it, and the normal bill printing
+ * path is untouched by it (§ "do not make the responsible person sign the
+ * normal customer bill").
+ *
+ * Two dates appear and are labelled differently on purpose: the date the
+ * bill was run up, which never changes, and the date this form was
+ * printed, which is usually later. Confusing the two is the single
+ * likeliest way for an argument about a shortage to go wrong.
+ */
+export function buildAccountabilityDocument(
+  input: AccountabilityDocumentInput,
+  branding: DocumentBranding
+): PrintDocumentDto {
+  const responsibleRows: PrintDocumentRow[] =
+    input.responsible.length === 0
+      ? [{ kind: "center", text: "NOBODY HAS BEEN MADE RESPONSIBLE YET", bold: true }]
+      : input.responsible.flatMap((person): PrintDocumentRow[] => [
+          { kind: "pair", label: person.name, value: money(person.amount), bold: true },
+          { kind: "note", text: `${person.role}${person.signed ? " — signed" : " — not yet signed"}` },
+        ]);
+
+  // A ruled line per person, because each of them signs for their own
+  // share — a shared shortage is not one signature covering everybody.
+  const signatureRows: PrintDocumentRow[] = (
+    input.responsible.length === 0 ? [{ name: "Responsible person", role: "", amount: 0, signed: false }] : input.responsible
+  ).flatMap((person): PrintDocumentRow[] => [
+    { kind: "signature", label: `${person.name}${person.role ? ` (${person.role})` : ""}` },
+    { kind: "blank" },
+  ]);
+
+  const recoveryRows: PrintDocumentRow[] = [
+    ...(input.staffRecovered > 0.005 ? [pair("Recovered from staff:", money(input.staffRecovered))] : []),
+    ...(input.customerRecovered > 0.005 ? [pair("Paid by customer:", money(input.customerRecovered))] : []),
+    ...(input.writtenOff > 0.005 ? [pair("Written off:", money(input.writtenOff))] : []),
+  ];
+
+  return {
+    kind: "ACCOUNTABILITY",
+    number: input.billNumber !== null ? billDocumentNumber(input.billNumber) : null,
+    rows: [
+      ...header(branding, [], true),
+      { kind: "center", text: "SHORTAGE / ACCOUNTABILITY FORM", bold: true },
+      { kind: "blank" },
+      pair("Bill #:", input.billNumber !== null ? billDocumentNumber(input.billNumber) : "—"),
+      pair("Table:", input.tableNumber ?? "—"),
+      // The trading date this money belongs to. It does not move because
+      // the form was printed, or paid, on a later day.
+      pair("Original date:", formatDocumentDate(input.originalAt)),
+      pair("Original time:", formatDocumentTime(input.originalAt)),
+      pair("Waiter:", input.waiterName ?? "—"),
+      pair("Cashier:", input.cashierName ?? "—"),
+      { kind: "divider" },
+      pair("Expected:", money(input.expected)),
+      pair("Actually received:", money(input.actual)),
+      { kind: "pair", label: "SHORTAGE:", value: money(input.shortage), bold: true },
+      { kind: "blank" },
+      { kind: "pair", label: "Reason:", value: "" },
+      { kind: "note", text: input.reason },
+      { kind: "divider" },
+      { kind: "center", text: "RESPONSIBILITY", bold: true },
+      ...responsibleRows,
+      ...(input.unassigned > 0.005
+        ? [
+            { kind: "blank" } as PrintDocumentRow,
+            pair("Not yet assigned:", money(input.unassigned)),
+          ]
+        : []),
+      ...(recoveryRows.length > 0 ? [{ kind: "divider" } as PrintDocumentRow, ...recoveryRows] : []),
+      { kind: "pair", label: "STILL OUTSTANDING:", value: money(input.outstanding), bold: true },
+      { kind: "divider" },
+      pair("Reviewed by:", input.reviewedByName ?? "—"),
+      pair("Status:", input.status),
+      { kind: "blank" },
+      { kind: "center", text: "I accept responsibility for the amount", bold: false },
+      { kind: "center", text: "shown against my name above." },
+      { kind: "blank" },
+      ...signatureRows,
+      { kind: "divider" },
+      { kind: "signature", label: `Manager approval${input.postedByName ? ` — ${input.postedByName}` : ""}` },
+      { kind: "blank" },
+      pair("Form printed:", `${formatDocumentDate(input.printedAt)} ${formatDocumentTime(input.printedAt)}`),
+      { kind: "blank" },
+      { kind: "center", text: "Internal record — not a customer bill." },
+    ],
+  };
+}
+
 function wrapWords(text: string, first: number, rest: number): string[] {
   const lines: string[] = [];
   let current = "";
@@ -361,6 +488,14 @@ export function documentToTicketLines(doc: PrintDocumentDto, width = DOCUMENT_CO
         for (const text of wrapWords(row.text, width - 4, width - 6)) {
           lines.push({ text: `    ${text}` });
         }
+        break;
+      case "signature":
+        // A line long enough to actually sign on, with who signs it
+        // written underneath — the same shape on the printer, the PDF
+        // and the on-screen preview.
+        lines.push({ blank: true });
+        lines.push({ text: ".".repeat(Math.min(width, 34)) });
+        lines.push({ text: row.label });
         break;
       case "divider":
         lines.push({ text: "-".repeat(width) });

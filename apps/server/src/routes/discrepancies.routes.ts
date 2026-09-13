@@ -25,6 +25,7 @@ const canAcknowledge = requireRole(...ROLE_PERMISSIONS.ACKNOWLEDGE_ACCOUNTABILIT
 const canApprove = requireRole(...ROLE_PERMISSIONS.APPROVE_ACCOUNTABILITY);
 const canRecordRecovery = requireRole(...ROLE_PERMISSIONS.RECORD_RECOVERY);
 const canWriteOff = requireRole(...ROLE_PERMISSIONS.WRITE_OFF_ACCOUNTABILITY);
+const canPrintForm = requireRole(...ROLE_PERMISSIONS.PRINT_ACCOUNTABILITY);
 
 /**
  * A staff member's own accountability view. Must come before "/:id"-style
@@ -82,6 +83,7 @@ router.post(
   validateBody(recordRecoverySchema),
   asyncHandler(discrepancyController.recordRecoveryHandler)
 );
+router.post("/:id/print", requireAuth, canPrintForm, asyncHandler(discrepancyController.printFormHandler));
 router.post(
   "/:id/write-off",
   requireAuth,

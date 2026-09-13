@@ -7,6 +7,8 @@ import { railForDiscrepancy } from "../domain/paymentRails.js";
 import { netPaymentAmount, sumNetPayments } from "../domain/paymentMath.js";
 import { assertRecoveryFits, computeShortageBalance, stageAfterRecovery } from "../domain/shortageBalance.js";
 import * as paymentService from "./paymentService.js";
+import { getAccountabilityDocument } from "./documentService.js";
+import { printAccountabilityTicket } from "../printing/PrinterService.js";
 import {
   deriveAccountabilityBucket,
   originalWaiter,
@@ -1255,6 +1257,44 @@ export async function writeOff(
     userAgent: ctx.userAgent,
   });
   return toDto(updated);
+}
+
+/**
+ * Prints the SHORTAGE / ACCOUNTABILITY FORM — the cashier's job in this
+ * workflow, and the piece of paper the responsible person signs.
+ *
+ * Printing is recorded but changes nothing about the shortage: it can be
+ * printed at any stage and as many times as the meeting needs. The audit
+ * entry exists because "who printed the form the person signed" is a
+ * question that gets asked when a signature is later disputed.
+ *
+ * Honest failure, like every other print path here: a missing or
+ * unreachable printer reports that it failed rather than pretending.
+ */
+export async function printAccountabilityForm(
+  id: string,
+  actor: { id: string },
+  ctx: RequestContext
+): Promise<{ printed: boolean; failureReason: string | null }> {
+  const existing = await findWithLedger(id);
+  const document = await getAccountabilityDocument(id);
+  const result = await printAccountabilityTicket(document);
+
+  await recordAuditLog({
+    userId: actor.id,
+    action: "SHORTAGE_FORM_PRINTED",
+    entityType: "PaymentDiscrepancy",
+    entityId: id,
+    newValue: {
+      ...accountabilityAudit(existing),
+      printed: result.success,
+      failureReason: result.success ? null : (result.reason ?? null),
+    },
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
+
+  return { printed: result.success, failureReason: result.success ? null : (result.reason ?? null) };
 }
 
 /** Open discrepancies attached to a shift — used by the close gate. */

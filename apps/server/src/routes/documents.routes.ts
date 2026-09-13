@@ -24,6 +24,14 @@ router.get(
   requireRole("OWNER", "MANAGER", "CASHIER", "WAITER"),
   asyncHandler(documentController.getBillDocumentHandler)
 );
+// The shortage/accountability form: whoever can print it (the cashier
+// prints it, a manager reprints it for the meeting).
+router.get(
+  "/accountability/:discrepancyId",
+  requireAuth,
+  requireRole(...ROLE_PERMISSIONS.PRINT_ACCOUNTABILITY),
+  asyncHandler(documentController.getAccountabilityDocumentHandler)
+);
 // KOTs: whoever can send/reprint them (RETRY_KOT_PRINT).
 router.get(
   "/kots/:kitchenOrderId",

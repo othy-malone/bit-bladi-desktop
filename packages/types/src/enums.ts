@@ -263,6 +263,11 @@ export const ROLE_PERMISSIONS = {
   // back: writing off is management deciding the restaurant will not get
   // it, and is never something a till operator does.
   WRITE_OFF_ACCOUNTABILITY: ["OWNER", "MANAGER"],
+  // Printing the SHORTAGE / ACCOUNTABILITY FORM. The cashier prints it —
+  // that is their step in this workflow — and a manager may print it
+  // again for the meeting. Printing decides nothing, so this is the
+  // widest of the three accountability permissions bar acknowledging.
+  PRINT_ACCOUNTABILITY: ["OWNER", "MANAGER", "CASHIER"],
 } as const satisfies Record<string, readonly Role[]>;
 
 export type Permission = keyof typeof ROLE_PERMISSIONS;

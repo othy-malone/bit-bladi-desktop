@@ -10,6 +10,11 @@ export async function getBillDocumentHandler(req: Request, res: Response) {
   res.json({ data: await documentService.getBillDocumentForTable(req.params.tableId!) });
 }
 
+/** The signable shortage form — read-only, like every preview here. */
+export async function getAccountabilityDocumentHandler(req: Request, res: Response) {
+  res.json({ data: await documentService.getAccountabilityDocument(req.params.discrepancyId!) });
+}
+
 export async function getKotDocumentHandler(req: Request, res: Response) {
   res.json({ data: await documentService.getKotDocument(req.params.kitchenOrderId!) });
 }

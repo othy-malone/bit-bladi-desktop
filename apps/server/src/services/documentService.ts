@@ -3,6 +3,7 @@ import { prisma } from "../lib/prisma.js";
 import { AppError } from "../lib/AppError.js";
 import { netPaymentAmount, sumNetPayments } from "../domain/paymentMath.js";
 import {
+  buildAccountabilityDocument,
   buildBillDocument,
   buildKotDocument,
   buildReceiptDocument,
@@ -182,6 +183,102 @@ export async function getBillDocumentForTable(tableId: string): Promise<PrintDoc
 }
 
 /** KOT for one sent order — exactly the items that order sent to the kitchen. */
+/** Readable stage text for the printed form — the enum value is for code, not for a person holding paper. */
+const STAGE_LABELS: Record<string, string> = {
+  AWAITING_REVIEW: "AWAITING REVIEW",
+  AWAITING_RESPONSIBILITY: "AWAITING RESPONSIBILITY",
+  AWAITING_SIGNATURE: "AWAITING SIGNATURE",
+  AWAITING_APPROVAL: "AWAITING MANAGER APPROVAL",
+  POSTED: "POSTED — OUTSTANDING",
+  OUTSTANDING: "OUTSTANDING",
+  PARTIALLY_RECOVERED: "PARTIALLY RECOVERED",
+  RECOVERED: "RECOVERED",
+  WRITTEN_OFF: "WRITTEN OFF",
+};
+
+/**
+ * SHORTAGE / ACCOUNTABILITY FORM for one shortage — the paper a
+ * responsible person signs. Read-only like every other document here:
+ * printing it changes nothing about the shortage (the print is audited by
+ * discrepancyService, which is a record of the act, not of the document).
+ *
+ * The original trading date comes from the bill's earliest order, not from
+ * the shortage row and not from today — the whole point is that it does
+ * not move when the form is printed or paid days later.
+ */
+export async function getAccountabilityDocument(discrepancyId: string): Promise<PrintDocumentDto> {
+  const row = await prisma.paymentDiscrepancy.findUnique({
+    where: { id: discrepancyId },
+    include: {
+      bill: {
+        include: {
+          tableSession: { include: { table: true } },
+          orders: { include: { order: { select: { createdAt: true } } } },
+        },
+      },
+      waiter: true,
+      cashier: true,
+      reviewedBy: true,
+      postedBy: true,
+      assignments: { include: { user: true }, orderBy: { assignedAt: "asc" } },
+      recoveries: true,
+      writeOffs: true,
+    },
+  });
+  if (!row) {
+    throw AppError.notFound("Shortage not found");
+  }
+
+  const difference = Number(row.difference);
+  const shortage = difference < 0 ? Math.abs(difference) : 0;
+  const assignedTotal = row.assignments.reduce((sum, a) => sum + Number(a.amount), 0);
+  const staffRecovered = row.recoveries
+    .filter((r) => r.source === "RESPONSIBLE_PERSON")
+    .reduce((sum, r) => sum + Number(r.amount), 0);
+  const customerRecovered = row.recoveries
+    .filter((r) => r.source === "CUSTOMER")
+    .reduce((sum, r) => sum + Number(r.amount), 0);
+  const writtenOff = row.writeOffs.reduce((sum, w) => sum + Number(w.amount), 0);
+
+  // The trading date the money belongs to: when the food was ordered.
+  const orderedAt = row.bill?.orders
+    .map((bo) => bo.order.createdAt)
+    .sort((a, b) => a.getTime() - b.getTime())[0];
+
+  return buildAccountabilityDocument(
+    {
+      billNumber: row.bill?.billNumber ?? null,
+      tableNumber: row.bill?.tableSession.table.number ?? null,
+      originalAt: orderedAt ?? row.bill?.createdAt ?? row.createdAt,
+      printedAt: new Date(),
+      waiterName: row.waiter?.name ?? null,
+      cashierName: row.cashier?.name ?? null,
+      expected: Number(row.expectedAmount),
+      actual: Number(row.actualAmount),
+      shortage,
+      reason: row.reason,
+      reviewedByName: row.reviewedBy?.name ?? null,
+      postedByName: row.postedBy?.name ?? null,
+      responsible: row.assignments.map((a) => ({
+        name: a.user.name,
+        role: a.user.role,
+        amount: Number(a.amount),
+        signed: a.acknowledgedAt !== null,
+      })),
+      unassigned: Math.max(0, Math.round((shortage - assignedTotal) * 100) / 100),
+      staffRecovered,
+      customerRecovered,
+      writtenOff,
+      outstanding: Math.max(
+        0,
+        Math.round((shortage - staffRecovered - customerRecovered - writtenOff) * 100) / 100
+      ),
+      status: STAGE_LABELS[row.stage] ?? row.stage,
+    },
+    await loadBranding()
+  );
+}
+
 export async function getKotDocument(kitchenOrderId: string): Promise<PrintDocumentDto> {
   const kitchenOrder = await prisma.kitchenOrder.findUnique({
     where: { id: kitchenOrderId },

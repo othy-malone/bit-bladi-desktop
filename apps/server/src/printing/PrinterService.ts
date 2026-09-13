@@ -113,6 +113,20 @@ export function printBillTicket(document: PrintDocumentDto) {
 }
 
 /**
+ * The SHORTAGE / ACCOUNTABILITY FORM. Goes to the same printer as bills
+ * and receipts — it is office paper, not a kitchen ticket, and this
+ * restaurant has one printer anyway (see the Printer model comment).
+ */
+export function printAccountabilityTicket(document: PrintDocumentDto) {
+  return printDocument(
+    document,
+    ["RECEIPT", "ALL"],
+    "No printer is configured for bills/receipts",
+    "accountability form printer"
+  );
+}
+
+/**
  * A plain-text ticket with the logo printed above it (the shift report).
  */
 function withLogo(text: string): TicketLine[] {

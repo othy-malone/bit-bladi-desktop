@@ -3,7 +3,12 @@ import { ApiError } from "../lib/apiClient";
 import { usePrintDocumentQuery } from "../lib/queries";
 import { ThermalDocument } from "./ThermalDocument";
 
-const LABEL: Record<PrintDocumentKind, string> = { RECEIPT: "RECEIPT", BILL: "BILL", KOT: "KOT" };
+const LABEL: Record<PrintDocumentKind, string> = {
+  RECEIPT: "RECEIPT",
+  BILL: "BILL",
+  KOT: "KOT",
+  ACCOUNTABILITY: "SHORTAGE FORM",
+};
 
 /**
  * Full-screen preview of one printed document (same overlay pattern as

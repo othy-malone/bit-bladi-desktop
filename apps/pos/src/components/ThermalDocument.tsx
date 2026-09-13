@@ -67,6 +67,15 @@ function Row({ row }: { row: PrintDocumentRow }) {
       );
     case "note":
       return <p className="thermal-row pl-5 text-[11px]">{row.text}</p>;
+    case "signature":
+      // A real line to sign on, with whose signature it is underneath —
+      // the same shape the thermal printer produces.
+      return (
+        <div className="thermal-row pt-4">
+          <div className="border-b border-dotted border-black" style={{ maxWidth: "18rem" }} />
+          <p className="pt-0.5 text-[11px]">{row.label}</p>
+        </div>
+      );
     case "divider":
       return <div className="thermal-row my-1.5 border-t border-dashed border-black" />;
     case "blank":

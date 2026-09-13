@@ -151,6 +151,19 @@ beforeAll(async () => {
 }, 90_000);
 
 afterAll(async () => {
+  // Deactivate this file's own accounts before leaving.
+  //
+  // findUserByPin (pinAuth.ts) has no index to look up by — it is an O(n)
+  // bcrypt compare across every ACTIVE user, and test.db is shared and
+  // never reset between files. Every account a file leaves active makes
+  // every login in every file that runs afterwards slower, which is the
+  // documented cause of this suite's timeout flakiness (see the comment
+  // in vitest.config.ts). Standing them down costs nothing here and keeps
+  // this file from being the straw that breaks a later one.
+  await prisma.user.updateMany({
+    where: { email: { in: [OWNER.email, MANAGER.email, WAITER.email, CASHIER.email, OTHER_WAITER.email] } },
+    data: { isActive: false },
+  });
   await prisma.$disconnect();
 });
 

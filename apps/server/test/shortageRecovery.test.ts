@@ -157,6 +157,13 @@ beforeAll(async () => {
 }, 90_000);
 
 afterAll(async () => {
+  // See the same note in shortageAccountability.test.ts: an active account
+  // left behind slows every login in every later file, because
+  // findUserByPin bcrypt-compares against all of them.
+  await prisma.user.updateMany({
+    where: { email: { in: [MANAGER.email, WAITER.email, CASHIER.email] } },
+    data: { isActive: false },
+  });
   await prisma.$disconnect();
 });
 
@@ -498,6 +505,97 @@ describe("Writing off what will not be recovered", () => {
     expect(current.accountabilityOutstanding).toBe("2500");
     expect(current.writtenOff).toBe("0");
     expect(current.stage).toBe("POSTED");
+  });
+});
+
+describe("Printing the accountability form", () => {
+  it("the cashier can preview and print it, and the print is audited", async () => {
+    const shortage = await postedShortage([{ userId: waiterId, amount: 2500 }]);
+
+    const preview = await request(app)
+      .get(`/api/v1/documents/accountability/${shortage.id}`)
+      .set("Authorization", `Bearer ${cashierToken}`);
+    expect(preview.status).toBe(200);
+    expect(preview.body.data.kind).toBe("ACCOUNTABILITY");
+    const text = JSON.stringify(preview.body.data.rows);
+    expect(text).toContain("SHORTAGE / ACCOUNTABILITY FORM");
+    expect(text).toContain("Adeng");
+    expect(text).toContain("Internal record");
+    // A line to sign on, per person, plus the manager's.
+    expect(preview.body.data.rows.filter((r: { kind: string }) => r.kind === "signature")).toHaveLength(2);
+
+    const printed = await request(app)
+      .post(`/api/v1/discrepancies/${shortage.id}/print`)
+      .set("Authorization", `Bearer ${cashierToken}`)
+      .send({});
+    expect(printed.status).toBe(200);
+    // No printer is configured in the test environment, so it reports an
+    // honest failure rather than pretending — the same contract as every
+    // other print path here.
+    expect(printed.body.data).toHaveProperty("printed");
+    expect(typeof printed.body.data.printed).toBe("boolean");
+
+    const entry = await auditFor(shortage.id, "SHORTAGE_FORM_PRINTED");
+    expect(entry).not.toBeNull();
+    expect(entry!.userId).toBe(cashierId);
+    expect(entry!.parsed.billNumber).toBe(shortage.billNumber);
+  });
+
+  it("can be printed at any stage, and changes nothing about the shortage", async () => {
+    const bill = await unpaidBill();
+    const raised = await request(app)
+      .post("/api/v1/discrepancies")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ billId: bill.billId, accountability: "UNASSIGNED", reason: "Nobody named yet" });
+    const id = raised.body.data.id as string;
+
+    const preview = await request(app)
+      .get(`/api/v1/documents/accountability/${id}`)
+      .set("Authorization", `Bearer ${cashierToken}`);
+    expect(preview.status).toBe(200);
+    expect(JSON.stringify(preview.body.data.rows)).toContain("NOBODY HAS BEEN MADE RESPONSIBLE YET");
+
+    const before = await prisma.paymentDiscrepancy.findUniqueOrThrow({ where: { id } });
+    await request(app).post(`/api/v1/discrepancies/${id}/print`).set("Authorization", `Bearer ${cashierToken}`).send({});
+    const after = await prisma.paymentDiscrepancy.findUniqueOrThrow({ where: { id } });
+    expect(after.stage).toBe(before.stage);
+    expect(after.status).toBe(before.status);
+  });
+
+  it("is refused to a waiter, who never prints it", async () => {
+    const shortage = await postedShortage([{ userId: waiterId, amount: 2500 }]);
+    expect(
+      (
+        await request(app)
+          .get(`/api/v1/documents/accountability/${shortage.id}`)
+          .set("Authorization", `Bearer ${waiterToken}`)
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await request(app)
+          .post(`/api/v1/discrepancies/${shortage.id}/print`)
+          .set("Authorization", `Bearer ${waiterToken}`)
+          .send({})
+      ).status
+    ).toBe(403);
+  });
+
+  it("prints the original trading date, not the day it is printed", async () => {
+    const shortage = await postedShortage([{ userId: waiterId, amount: 2500 }]);
+    const preview = await request(app)
+      .get(`/api/v1/documents/accountability/${shortage.id}`)
+      .set("Authorization", `Bearer ${cashierToken}`);
+
+    const rows = preview.body.data.rows as { kind: string; label?: string; value?: string }[];
+    const originalDate = rows.find((r) => r.label === "Original date:")?.value;
+    const order = await prisma.order.findUniqueOrThrow({ where: { id: shortage.orderId } });
+    const expected = new Intl.DateTimeFormat("en-GB", {
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+    }).format(order.createdAt);
+    expect(originalDate).toBe(expected);
   });
 });
 

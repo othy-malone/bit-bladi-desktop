@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Button, StatusBadge } from "@bit-bladi/ui";
-import { DISCREPANCY_ACCOUNTABILITY, formatMoney } from "@bit-bladi/types";
+import { DISCREPANCY_ACCOUNTABILITY, formatMoney, hasPermission } from "@bit-bladi/types";
 import type {
   BillLedgerRow,
   DiscrepancyAccountability,
   PaymentDiscrepancyDto,
   RefundRequestDto,
+  ShortageStage,
 } from "@bit-bladi/types";
 import { PageContainer } from "../../components/PageContainer";
 import { DiscrepancyCard } from "../../components/DiscrepancyCard";
@@ -21,7 +22,15 @@ import {
   useUnconfirmedPaymentsQuery,
 } from "../../lib/queries";
 import {
+  useAcknowledgeShortageMutation,
+  useApproveShortageMutation,
   useAssignDiscrepancyMutation,
+  useAssignResponsibilityMutation,
+  usePrintShortageFormMutation,
+  useRecordRecoveryMutation,
+  useReviewShortageMutation,
+  useUsersQuery,
+  useWriteOffShortageMutation,
   useBillLedgerQuery,
   useDecideRefundMutation,
   useDiscrepanciesQuery,
@@ -127,6 +136,469 @@ function DiscrepancyActions({ d }: { d: PaymentDiscrepancyDto }) {
   );
 }
 
+
+/** The nine workflow stages, as a manager reads them, with the tone each deserves. */
+const STAGE_STYLE: Record<ShortageStage, { label: string; className: string }> = {
+  AWAITING_REVIEW: { label: "Awaiting review", className: "bg-amber-100 text-amber-900" },
+  AWAITING_RESPONSIBILITY: { label: "Awaiting responsibility", className: "bg-amber-100 text-amber-900" },
+  AWAITING_SIGNATURE: { label: "Awaiting signature", className: "bg-blue-100 text-blue-900" },
+  AWAITING_APPROVAL: { label: "Awaiting manager approval", className: "bg-blue-100 text-blue-900" },
+  POSTED: { label: "Posted — outstanding", className: "bg-red-100 text-red-800" },
+  OUTSTANDING: { label: "Outstanding", className: "bg-red-100 text-red-800" },
+  PARTIALLY_RECOVERED: { label: "Partially recovered", className: "bg-orange-100 text-orange-900" },
+  RECOVERED: { label: "Recovered", className: "bg-emerald-100 text-emerald-900" },
+  WRITTEN_OFF: { label: "Written off", className: "bg-neutral-200 text-neutral-700" },
+};
+
+function StageBadge({ stage }: { stage: ShortageStage }) {
+  const style = STAGE_STYLE[stage];
+  return (
+    <span className={`rounded-full px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide ${style.className}`}>
+      {style.label}
+    </span>
+  );
+}
+
+/**
+ * Naming who carries a shortage: any active member of staff, as a person
+ * and an amount, with more than one person allowed. The list comes from
+ * the real user table — nothing here is hard-coded to waiter or cashier,
+ * and the role is shown beside the name only so the manager knows who they
+ * are picking.
+ */
+function AssignResponsibility({ d, onDone }: { d: PaymentDiscrepancyDto; onDone: () => void }) {
+  const users = useUsersQuery();
+  const assign = useAssignResponsibilityMutation();
+  const [lines, setLines] = useState<{ userId: string; amount: string }[]>(
+    d.assignments.length > 0
+      ? d.assignments.map((a) => ({ userId: a.userId, amount: a.amount }))
+      : [{ userId: "", amount: d.shortageAmount }]
+  );
+
+  const active = (users.data ?? []).filter((u) => u.isActive);
+  const total = lines.reduce((sum, l) => sum + (Number(l.amount) || 0), 0);
+  const shortage = Number(d.shortageAmount);
+  const overAssigned = total > shortage + 0.005;
+  const duplicate = new Set(lines.map((l) => l.userId)).size !== lines.length;
+  const valid = lines.every((l) => l.userId && Number(l.amount) > 0) && !overAssigned && !duplicate;
+
+  return (
+    <div className="space-y-2 rounded-md border border-soft-sage bg-soft-sage/10 p-3 text-sm">
+      <p className="text-[11px] font-semibold uppercase tracking-wide text-neutral-500">Who carries this?</p>
+      {lines.map((line, index) => (
+        <div key={index} className="flex flex-wrap items-center gap-2">
+          <select
+            value={line.userId}
+            onChange={(e) =>
+              setLines((prev) => prev.map((l, i) => (i === index ? { ...l, userId: e.target.value } : l)))
+            }
+            className="min-h-9 min-w-0 flex-1 rounded border border-soft-sage bg-white px-2 text-sm"
+          >
+            <option value="">Choose a person...</option>
+            {active.map((u) => (
+              <option key={u.id} value={u.id}>
+                {u.name} — {u.role}
+              </option>
+            ))}
+          </select>
+          <input
+            type="number"
+            min="0"
+            step="any"
+            value={line.amount}
+            onChange={(e) =>
+              setLines((prev) => prev.map((l, i) => (i === index ? { ...l, amount: e.target.value } : l)))
+            }
+            aria-label="Amount this person carries"
+            className="min-h-9 w-28 rounded border border-soft-sage bg-white px-2 text-sm"
+          />
+          {lines.length > 1 && (
+            <button
+              className="px-1 text-neutral-400"
+              title="Remove this person"
+              onClick={() => setLines((prev) => prev.filter((_, i) => i !== index))}
+            >
+              ×
+            </button>
+          )}
+        </div>
+      ))}
+      <button
+        className="text-[11px] font-medium text-sage-green"
+        onClick={() => setLines((prev) => [...prev, { userId: "", amount: "" }])}
+      >
+        + Share with another person
+      </button>
+
+      <p className={overAssigned ? "text-xs font-semibold text-red-700" : "text-xs text-neutral-600"}>
+        Assigned {formatMoney(total)} of {formatMoney(shortage)}
+        {!overAssigned && shortage - total > 0.005 && (
+          // Never written off automatically — it stays somebody's problem.
+          <span className="text-amber-800"> · {formatMoney(shortage - total)} left unassigned</span>
+        )}
+        {overAssigned && " — more than the shortage itself"}
+      </p>
+      {duplicate && <p className="text-xs text-red-700">The same person is listed twice.</p>}
+
+      <ReasonAndSave
+        label="Save responsibility"
+        disabled={!valid}
+        pending={assign.isPending}
+        error={assign.error}
+        onSave={(reason) =>
+          assign.mutate(
+            {
+              id: d.id,
+              body: {
+                assignments: lines.map((l) => ({ userId: l.userId, amount: Number(l.amount) })),
+                reason,
+              },
+            },
+            { onSuccess: onDone }
+          )
+        }
+        onCancel={onDone}
+      />
+    </div>
+  );
+}
+
+/** The mandatory-reason box every decision in this workflow shares. */
+function ReasonAndSave({
+  label,
+  disabled,
+  pending,
+  error,
+  onSave,
+  onCancel,
+  placeholder = "Reason (required)",
+  optionalReason = false,
+}: {
+  label: string;
+  disabled?: boolean;
+  pending: boolean;
+  error: unknown;
+  onSave: (reason: string) => void;
+  onCancel: () => void;
+  placeholder?: string;
+  optionalReason?: boolean;
+}) {
+  const [reason, setReason] = useState("");
+  const ready = optionalReason || reason.trim().length >= 3;
+  return (
+    <div className="space-y-2">
+      <textarea
+        placeholder={placeholder}
+        value={reason}
+        onChange={(e) => setReason(e.target.value)}
+        className="min-h-14 w-full rounded-md border border-soft-sage px-2 py-1 text-sm"
+      />
+      <div className="flex items-center gap-3">
+        <Button onClick={() => onSave(reason.trim())} disabled={disabled || !ready || pending}>
+          {pending ? "Saving..." : label}
+        </Button>
+        <button className="text-sm text-neutral-500 underline" onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+      {error != null && (
+        <p className="text-sm text-red-700" role="alert">
+          {errorText(error, "Couldn't save that.")}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** Money coming back, or a loss being accepted. Only ever on a posted shortage. */
+function RecoverOrWriteOff({ d, onDone }: { d: PaymentDiscrepancyDto; onDone: () => void }) {
+  const recover = useRecordRecoveryMutation();
+  const writeOff = useWriteOffShortageMutation();
+  const [mode, setMode] = useState<"staff" | "customer" | "writeOff">("staff");
+  const [amount, setAmount] = useState(d.accountabilityOutstanding);
+  const [method, setMethod] = useState("CASH");
+  const [paidBy, setPaidBy] = useState(d.assignments[0]?.userId ?? "");
+
+  const outstanding = Number(d.accountabilityOutstanding);
+  const owing = d.assignments.filter((a) => Number(a.remaining) > 0);
+
+  return (
+    <div className="space-y-2 rounded-md border border-soft-sage bg-soft-sage/10 p-3 text-sm">
+      <div className="flex flex-wrap gap-2">
+        {(
+          [
+            ["staff", "Responsible person pays"],
+            ["customer", "Customer pays the bill"],
+            ["writeOff", "Write off"],
+          ] as const
+        ).map(([key, text]) => (
+          <button
+            key={key}
+            onClick={() => setMode(key)}
+            className={`rounded-full px-3 py-1 text-xs font-medium ${
+              mode === key ? "bg-burgundy text-white" : "bg-white text-neutral-600 border border-soft-sage"
+            }`}
+          >
+            {text}
+          </button>
+        ))}
+      </div>
+
+      {mode === "staff" && (
+        <p className="text-[11px] leading-tight text-neutral-600">
+          Money handed over by someone carrying this shortage. It is not a sale and never appears in the day&apos;s
+          takings — the customer&apos;s bill stays unpaid.
+        </p>
+      )}
+      {mode === "customer" && (
+        <p className="text-[11px] leading-tight text-neutral-600">
+          The customer settling their bill. This goes through the normal till, counts as today&apos;s takings, and the
+          bill keeps its original date.
+          {d.customerOutstanding !== null && <> Customer still owes {formatMoney(Number(d.customerOutstanding))}.</>}
+        </p>
+      )}
+      {mode === "writeOff" && (
+        <p className="text-[11px] leading-tight text-neutral-600">
+          Accepting {formatMoney(outstanding)} as a loss. The shortage is kept in full — this is recorded beside it.
+        </p>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          type="number"
+          min="0"
+          step="any"
+          value={amount}
+          onChange={(e) => setAmount(e.target.value)}
+          aria-label="Amount"
+          className="min-h-9 w-28 rounded border border-soft-sage bg-white px-2 text-sm"
+        />
+        {mode !== "writeOff" && (
+          <select
+            value={method}
+            onChange={(e) => setMethod(e.target.value)}
+            aria-label="Payment method"
+            className="min-h-9 rounded border border-soft-sage bg-white px-2 text-sm"
+          >
+            <option value="CASH">Cash</option>
+            <option value="MPESA">M-Pesa</option>
+            <option value="CARD">Card</option>
+          </select>
+        )}
+        {mode === "staff" && (
+          <select
+            value={paidBy}
+            onChange={(e) => setPaidBy(e.target.value)}
+            aria-label="Who is paying"
+            className="min-h-9 rounded border border-soft-sage bg-white px-2 text-sm"
+          >
+            <option value="">Who is paying?</option>
+            {owing.map((a) => (
+              <option key={a.userId} value={a.userId}>
+                {a.userName} — owes {formatMoney(Number(a.remaining))}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
+
+      {mode === "writeOff" ? (
+        <ReasonAndSave
+          label="Write off"
+          disabled={!(Number(amount) > 0)}
+          pending={writeOff.isPending}
+          error={writeOff.error}
+          onSave={(reason) =>
+            writeOff.mutate({ id: d.id, body: { amount: Number(amount), reason } }, { onSuccess: onDone })
+          }
+          onCancel={onDone}
+        />
+      ) : (
+        <div className="space-y-2">
+          <div className="flex items-center gap-3">
+            <Button
+              disabled={!(Number(amount) > 0) || (mode === "staff" && !paidBy) || recover.isPending}
+              onClick={() =>
+                recover.mutate(
+                  {
+                    id: d.id,
+                    body:
+                      mode === "staff"
+                        ? {
+                            source: "RESPONSIBLE_PERSON",
+                            amount: Number(amount),
+                            methodCode: method,
+                            paidByUserId: paidBy,
+                          }
+                        : { source: "CUSTOMER", amount: Number(amount), methodCode: method },
+                  },
+                  { onSuccess: onDone }
+                )
+              }
+            >
+              {recover.isPending ? "Recording..." : "Record"}
+            </Button>
+            <button className="text-sm text-neutral-500 underline" onClick={onDone}>
+              Cancel
+            </button>
+          </div>
+          {recover.error != null && (
+            <p className="text-sm text-red-700" role="alert">
+              {errorText(recover.error, "Couldn't record that.")}
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * The whole accountability workflow for one shortage, inside the existing
+ * card. Only the step that is actually next is offered, so a manager
+ * working through a queue is never presented with a decision that cannot
+ * be made yet.
+ */
+function ShortageWorkflow({ d }: { d: PaymentDiscrepancyDto }) {
+  const { user } = useAuth();
+  const review = useReviewShortageMutation();
+  const acknowledge = useAcknowledgeShortageMutation();
+  const approve = useApproveShortageMutation();
+  const print = usePrintShortageFormMutation();
+  const [panel, setPanel] = useState<"assign" | "money" | null>(null);
+
+  const canDecide = hasPermission(user?.role, "REVIEW_DISCREPANCY");
+  const canApprove = hasPermission(user?.role, "APPROVE_ACCOUNTABILITY");
+  const canTakeMoney = hasPermission(user?.role, "RECORD_RECOVERY");
+  const canPrint = hasPermission(user?.role, "PRINT_ACCOUNTABILITY");
+  const outstanding = Number(d.accountabilityOutstanding);
+  const unsigned = d.assignments.filter((a) => a.acknowledgedAt === null);
+
+  // An overage has nothing to hold anyone to.
+  if (Number(d.shortageAmount) <= 0) return null;
+
+  return (
+    <div className="space-y-3 border-t border-soft-sage/60 pt-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <StageBadge stage={d.stage} />
+        <span className="text-sm font-semibold text-red-700">
+          {formatMoney(outstanding)} outstanding
+        </span>
+        {Number(d.staffRecovered) > 0 && (
+          <span className="text-xs text-neutral-600">staff paid {formatMoney(Number(d.staffRecovered))}</span>
+        )}
+        {Number(d.customerRecovered) > 0 && (
+          <span className="text-xs text-neutral-600">customer paid {formatMoney(Number(d.customerRecovered))}</span>
+        )}
+        {Number(d.writtenOff) > 0 && (
+          <span className="text-xs text-neutral-600">written off {formatMoney(Number(d.writtenOff))}</span>
+        )}
+      </div>
+
+      {d.assignments.length > 0 && (
+        <ul className="space-y-1 text-sm">
+          {d.assignments.map((a) => (
+            <li key={a.id} className="flex flex-wrap items-center gap-x-2">
+              <span className="font-medium text-neutral-800">{a.userName}</span>
+              <span className="text-xs text-neutral-500">{a.userRole}</span>
+              <span className="text-neutral-700">{formatMoney(Number(a.amount))}</span>
+              {Number(a.remaining) > 0 ? (
+                <span className="text-xs text-red-700">owes {formatMoney(Number(a.remaining))}</span>
+              ) : (
+                <span className="text-xs text-emerald-700">settled</span>
+              )}
+              {a.acknowledgedAt ? (
+                <span className="text-xs text-emerald-700">✓ signed</span>
+              ) : (
+                <span className="text-xs text-amber-800">not signed</span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {Number(d.unassignedAmount) > 0 && d.assignments.length > 0 && (
+        <p className="text-xs text-amber-800">
+          {formatMoney(Number(d.unassignedAmount))} is not assigned to anyone.
+        </p>
+      )}
+
+      {panel === "assign" && <AssignResponsibility d={d} onDone={() => setPanel(null)} />}
+      {panel === "money" && <RecoverOrWriteOff d={d} onDone={() => setPanel(null)} />}
+
+      {panel === null && (
+        <div className="flex flex-wrap items-center gap-3 text-sm">
+          {canPrint && (
+            <button
+              className="font-medium text-neutral-600 underline"
+              onClick={() => print.mutate(d.id)}
+              disabled={print.isPending}
+            >
+              {print.isPending ? "Printing..." : "Print form"}
+            </button>
+          )}
+          {canDecide && d.stage === "AWAITING_REVIEW" && (
+            <button
+              className="font-medium text-sage-green underline"
+              onClick={() => review.mutate({ id: d.id })}
+              disabled={review.isPending}
+            >
+              Mark reviewed
+            </button>
+          )}
+          {canDecide && !d.postedAt && (
+            <button className="font-medium text-sage-green underline" onClick={() => setPanel("assign")}>
+              {d.assignments.length > 0 ? "Change responsibility" : "Assign responsibility"}
+            </button>
+          )}
+          {/* Anyone may sign for their own share; a manager records that a
+              signed paper form came back. */}
+          {unsigned.map((a) =>
+            a.userId === user?.id || canDecide ? (
+              <button
+                key={a.id}
+                className="font-medium text-blue-800 underline"
+                onClick={() => acknowledge.mutate({ id: d.id, body: { userId: a.userId } })}
+                disabled={acknowledge.isPending}
+              >
+                {a.userId === user?.id ? "Sign for my share" : `Record ${a.userName}'s signature`}
+              </button>
+            ) : null
+          )}
+          {canApprove && d.stage === "AWAITING_APPROVAL" && (
+            <button
+              className="font-semibold text-burgundy underline"
+              onClick={() => approve.mutate({ id: d.id })}
+              disabled={approve.isPending}
+            >
+              Approve &amp; post
+            </button>
+          )}
+          {canTakeMoney && d.postedAt && outstanding > 0 && (
+            <button className="font-medium text-sage-green underline" onClick={() => setPanel("money")}>
+              Record recovery / write off
+            </button>
+          )}
+        </div>
+      )}
+
+      {print.data && (
+        <p className={print.data.printed ? "text-xs text-emerald-700" : "text-xs text-red-700"} role="status">
+          {print.data.printed
+            ? "Accountability form sent to the printer."
+            : `Couldn't print: ${print.data.failureReason ?? "the printer didn't respond"}`}
+        </p>
+      )}
+      {[review.error, acknowledge.error, approve.error, print.error].map((error, i) =>
+        error != null ? (
+          <p key={i} className="text-sm text-red-700" role="alert">
+            {errorText(error, "Couldn't complete that step.")}
+          </p>
+        ) : null
+      )}
+    </div>
+  );
+}
+
 /** Groups open, attributed discrepancies under the person carrying them. */
 function byPerson(rows: PaymentDiscrepancyDto[]) {
   const groups = new Map<string, { title: string; rows: PaymentDiscrepancyDto[]; short: number }>();
@@ -156,7 +628,16 @@ function ReviewTab() {
         </h2>
         {review.length === 0 && <p className="text-sm text-neutral-500">Nothing waiting for review.</p>}
         {review.map((d) => (
-          <DiscrepancyCard key={d.id} d={d} actions={<DiscrepancyActions d={d} />} />
+          <DiscrepancyCard
+            key={d.id}
+            d={d}
+            actions={
+              <>
+                <ShortageWorkflow d={d} />
+                <DiscrepancyActions d={d} />
+              </>
+            }
+          />
         ))}
       </section>
 
@@ -172,7 +653,16 @@ function ReviewTab() {
               {group.short > 0 && <span className="text-red-700"> · {formatMoney(group.short)} short</span>}
             </p>
             {group.rows.map((d) => (
-              <DiscrepancyCard key={d.id} d={d} actions={<DiscrepancyActions d={d} />} />
+              <DiscrepancyCard
+            key={d.id}
+            d={d}
+            actions={
+              <>
+                <ShortageWorkflow d={d} />
+                <DiscrepancyActions d={d} />
+              </>
+            }
+          />
             ))}
           </div>
         ))}

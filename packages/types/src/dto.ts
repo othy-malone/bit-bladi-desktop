@@ -807,7 +807,7 @@ export interface RestaurantSettingsDto {
 
 // ── Printed documents (receipt / bill / KOT) ─────────────────────────
 
-export type PrintDocumentKind = "RECEIPT" | "BILL" | "KOT";
+export type PrintDocumentKind = "RECEIPT" | "BILL" | "KOT" | "ACCOUNTABILITY";
 
 /**
  * One row of a thermal document. The same rows drive the real printer
@@ -822,6 +822,13 @@ export type PrintDocumentRow =
   | { kind: "columns"; item: string; qty: string; last: string; header?: boolean; bold?: boolean }
   /** An indented line under the item above it (a KOT item's note). */
   | { kind: "note"; text: string }
+  /**
+   * A ruled line for a real pen, with its caption underneath. The
+   * accountability form is signed on paper — this POS has no electronic
+   * signature and deliberately does not pretend to — so the printed form
+   * has to leave room for one.
+   */
+  | { kind: "signature"; label: string }
   | { kind: "divider" }
   | { kind: "blank" };
 

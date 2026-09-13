@@ -454,6 +454,49 @@ export function useRaiseDiscrepancyMutation() {
   });
 }
 
+/**
+ * The shortage accountability workflow. One hook per step, all
+ * invalidating the same ["discrepancies"] key so every card on the page
+ * re-reads together — the amounts on one shortage are computed from its
+ * whole ledger, so a stale card would show a wrong balance.
+ */
+function useShortageStepMutation<TBody>(step: string) {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body?: TBody }) =>
+      request<PaymentDiscrepancyDto>(`/discrepancies/${id}/${step}`, { method: "POST", body: body ?? {} }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["discrepancies"] }),
+  });
+}
+
+export const useReviewShortageMutation = () => useShortageStepMutation<never>("review");
+export const useAssignResponsibilityMutation = () =>
+  useShortageStepMutation<{ assignments: { userId: string; amount: number }[]; reason: string }>("responsibility");
+export const useAcknowledgeShortageMutation = () => useShortageStepMutation<{ userId?: string }>("acknowledge");
+export const useApproveShortageMutation = () => useShortageStepMutation<{ reason?: string }>("approve");
+export const useRecordRecoveryMutation = () =>
+  useShortageStepMutation<{
+    source: "CUSTOMER" | "RESPONSIBLE_PERSON";
+    amount: number;
+    methodCode: string;
+    paidByUserId?: string;
+    reference?: string;
+  }>("recoveries");
+export const useWriteOffShortageMutation = () =>
+  useShortageStepMutation<{ amount: number; reason: string }>("write-off");
+
+/** Printing reports honest success/failure rather than returning the shortage. */
+export function usePrintShortageFormMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      request<{ printed: boolean; failureReason: string | null }>(`/discrepancies/${id}/print`, { method: "POST" }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["discrepancies"] }),
+  });
+}
+
 export function useAssignDiscrepancyMutation() {
   const request = useAuthedRequest();
   const invalidate = useAccountabilityInvalidation();
