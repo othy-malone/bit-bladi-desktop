@@ -347,7 +347,12 @@ export type DiscrepancyWithContext = PaymentDiscrepancy & {
   reviewedBy?: User | null;
   postedBy?: User | null;
   assignments?: ShortageAssignmentWithPeople[];
-  recoveries?: (ShortageRecovery & { paidByUser: User | null; receivedBy: User })[];
+  recoveries?: (ShortageRecovery & {
+    paidByUser: User | null;
+    receivedBy: User;
+    /** A voided customer payment is money that went back out — it stops counting. */
+    payment?: { voidedAt: Date | null } | null;
+  })[];
   writeOffs?: (ShortageWriteOff & { authorizedBy: User })[];
   /** Live customer-side balance, computed by the caller from the bill's own payments. */
   customerOutstanding?: number | null;
@@ -487,11 +492,16 @@ function shortageFields(row: DiscrepancyWithContext) {
   const shortage = shortageAmountOf(row);
   const assignedTotal = assignments.reduce((sum, a) => sum + Number(a.amount), 0);
 
-  const recoveryLines = (row.recoveries ?? []).map((r) => ({
-    amount: Number(r.amount),
-    source: r.source as ShortageRecoverySource,
-    paidByUserId: r.paidByUserId,
-  }));
+  // Recoveries whose payment was later voided are kept in the list below
+  // — the history of what happened stays — but are excluded from every
+  // figure, because that money is no longer in the restaurant's hands.
+  const recoveryLines = (row.recoveries ?? [])
+    .filter((r) => !r.payment?.voidedAt)
+    .map((r) => ({
+      amount: Number(r.amount),
+      source: r.source as ShortageRecoverySource,
+      paidByUserId: r.paidByUserId,
+    }));
   const writeOffLines = (row.writeOffs ?? []).map((w) => ({ amount: Number(w.amount) }));
   const assignmentLines = assignments.map((a) => ({ userId: a.userId, amount: Number(a.amount) }));
   const balance = computeShortageBalance(shortage, recoveryLines, writeOffLines);

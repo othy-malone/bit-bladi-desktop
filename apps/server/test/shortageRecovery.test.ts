@@ -427,6 +427,35 @@ describe("The customer comes back the next day and pays", () => {
   });
 });
 
+describe("A customer payment that is later voided", () => {
+  it("stops counting as recovered, because the money went back out again", async () => {
+    const shortage = await postedShortage([{ userId: waiterId, amount: 2500 }]);
+    await recover(shortage.id, { source: "CUSTOMER", amount: 2500, methodCode: "CASH" });
+    expect((await getOne(shortage.id)).stage).toBe("RECOVERED");
+
+    const payment = await prisma.payment.findFirstOrThrow({ where: { billId: shortage.billId } });
+    const voided = await request(app)
+      .post(`/api/v1/payments/${payment.id}/void`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ reason: "Recorded against the wrong bill" });
+    expect(voided.status).toBe(200);
+
+    // The customer owes it again...
+    const bill = await prisma.bill.findUniqueOrThrow({ where: { id: shortage.billId } });
+    expect(bill.status).toBe("OPEN");
+
+    // ...so the restaurant is out of pocket again, and the accountability
+    // must say so. Otherwise KES 2,500 of loss silently belongs to nobody:
+    // gone from the shortage, back on the customer, chased by no one.
+    const after = await getOne(shortage.id);
+    expect(after.customerRecovered).toBe("0");
+    expect(after.accountabilityOutstanding).toBe("2500");
+    expect(after.stage).toBe("POSTED");
+    expect(after.status).toBe("OPEN");
+    expect(after.assignments[0].remaining).toBe("2500");
+  });
+});
+
 describe("Writing off what will not be recovered", () => {
   it("clears the remainder with an amount, a reason and a named authoriser", async () => {
     const shortage = await postedShortage([{ userId: waiterId, amount: 2500 }]);
@@ -596,6 +625,101 @@ describe("Printing the accountability form", () => {
       year: "numeric",
     }).format(order.createdAt);
     expect(originalDate).toBe(expected);
+  });
+});
+
+describe("The figures the screens actually read", () => {
+  // Every other test here reads GET /:id. The manager's dashboard and the
+  // staff "my accountability" view are built on the LIST endpoints, which
+  // took a lighter database include and so computed their balances from an
+  // empty ledger — showing the full amount still outstanding after money
+  // had already come back. Asserting through the list is the only way to
+  // catch that.
+  it("the list endpoints show recoveries, not a stale full balance", async () => {
+    const shortage = await postedShortage([{ userId: waiterId, amount: 2500 }]);
+    await recover(shortage.id, {
+      source: "RESPONSIBLE_PERSON",
+      amount: 1000,
+      methodCode: "CASH",
+      paidByUserId: waiterId,
+    });
+
+    const list = await request(app)
+      .get("/api/v1/discrepancies?status=OPEN")
+      .set("Authorization", `Bearer ${managerToken}`);
+    const row = list.body.data.find((d: { id: string }) => d.id === shortage.id);
+    expect(row.staffRecovered).toBe("1000");
+    expect(row.accountabilityOutstanding).toBe("1500");
+    expect(row.stage).toBe("PARTIALLY_RECOVERED");
+    expect(row.assignments[0].remaining).toBe("1500");
+
+    // And the waiter's own view agrees with the manager's.
+    const mine = await request(app).get("/api/v1/discrepancies/mine").set("Authorization", `Bearer ${waiterToken}`);
+    const own = mine.body.data.find((d: { id: string }) => d.id === shortage.id);
+    expect(own.accountabilityOutstanding).toBe("1500");
+    expect(own.assignments[0].remaining).toBe("1500");
+  });
+
+  it("marking a shortage reviewed never erases who it was already raised against", async () => {
+    // A shift close raises a cash variance against the cashier who held
+    // the drawer. Reviewing it must not reset that to "nobody".
+    const bill = await unpaidBill();
+    const raised = await request(app)
+      .post("/api/v1/discrepancies")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ billId: bill.billId, accountability: "CASHIER", reason: "Short in the drawer" });
+    expect(raised.body.data.accountability).toBe("CASHIER");
+
+    const reviewed = await request(app)
+      .post(`/api/v1/discrepancies/${raised.body.data.id}/review`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({});
+    expect(reviewed.status).toBe(200);
+    expect(reviewed.body.data.accountability).toBe("CASHIER");
+  });
+
+  it("a manager's own resolution is never reopened by a later payment or a plain read", async () => {
+    const shortage = await postedShortage([{ userId: waiterId, amount: 2500 }]);
+    const resolved = await request(app)
+      .post(`/api/v1/discrepancies/${shortage.id}/resolve`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ resolutionReason: "Settled privately with Adeng" });
+    expect(resolved.status).toBe(200);
+    expect(resolved.body.data.status).toBe("RESOLVED");
+
+    // The customer then part-pays at the till, and somebody opens the card.
+    await request(app)
+      .post("/api/v1/payments")
+      .set("Authorization", `Bearer ${cashierToken}`)
+      .send({ billId: shortage.billId, methodCode: "CASH", amount: 1000 });
+    const after = await getOne(shortage.id);
+
+    // Still resolved, still with the manager's reason on it.
+    expect(after.status).toBe("RESOLVED");
+    expect(after.resolutionReason).toBe("Settled privately with Adeng");
+  });
+
+  it("lets the customer settle their whole bill even after staff repaid part of the shortage", async () => {
+    const shortage = await postedShortage([{ userId: waiterId, amount: 2500 }]);
+    await recover(shortage.id, {
+      source: "RESPONSIBLE_PERSON",
+      amount: 1000,
+      methodCode: "CASH",
+      paidByUserId: waiterId,
+    });
+
+    // The customer owes 2,500 on their bill. The accountability ledger
+    // says 1,500 — a different number about a different thing, and it must
+    // not stop the customer paying what they actually owe.
+    const res = await recover(shortage.id, { source: "CUSTOMER", amount: 2500, methodCode: "CASH" });
+    expect(res.status).toBe(201);
+
+    const bill = await prisma.bill.findUniqueOrThrow({ where: { id: shortage.billId } });
+    expect(bill.status).toBe("PAID");
+    expect(res.body.data.customerOutstanding).toBe("0");
+    // Only the part that covered the remaining loss counts as recovery.
+    expect(res.body.data.customerRecovered).toBe("1500");
+    expect(res.body.data.accountabilityOutstanding).toBe("0");
   });
 });
 

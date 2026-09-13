@@ -73,6 +73,21 @@ function drawRows(doc: PDFKit.PDFDocument, rows: PrintDocumentRow[]): number {
         doc.y = y + doc.currentLineHeight(true);
         break;
       }
+      case "signature": {
+        // A ruled line to sign on, with its caption underneath — the same
+        // shape the thermal ticket and the on-screen preview produce. The
+        // accountability form is the document this exists for, so dropping
+        // it here would silently remove the whole point of the page.
+        doc.font(FONT).fontSize(BASE_SIZE);
+        doc.y += BASE_SIZE;
+        const lineY = doc.y;
+        const width = Math.min(USABLE, 220);
+        doc.moveTo(MARGIN, lineY).lineTo(MARGIN + width, lineY).dash(1, { space: 2 }).stroke().undash();
+        doc.y = lineY + 3;
+        doc.text(row.label, MARGIN, doc.y, { width: USABLE });
+        doc.x = MARGIN;
+        break;
+      }
       case "blank":
         doc.y += BASE_SIZE;
         break;

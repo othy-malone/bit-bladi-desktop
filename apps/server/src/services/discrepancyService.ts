@@ -514,11 +514,26 @@ export async function resolve(
 const assignmentInclude = { user: true, assignedBy: true, acknowledgedBy: true } as const;
 
 /** discrepancyInclude plus the accountability rows. Used by every path below. */
+// The payment's voided flag travels with every recovery: a customer
+// settlement that was later voided is money that went back out again, and
+// must stop counting as recovered (see liveRecoveries).
+const recoveryInclude = { paidByUser: true, receivedBy: true, payment: { select: { voidedAt: true } } } as const;
+const writeOffInclude = { authorizedBy: true } as const;
+
+// Every read of a shortage carries its whole ledger. It used to carry only
+// the assignments, with recoveries and write-offs added on a separate
+// "full" include used by GET /:id — which meant the LIST endpoints, and so
+// the manager's screen and every staff member's own view, computed their
+// balances from an empty ledger and showed the full amount still
+// outstanding after money had already come back. The two includes are now
+// one; there is no cheaper variant to reach for by mistake.
 const accountabilityInclude = {
   ...discrepancyInclude,
   reviewedBy: true,
   postedBy: true,
   assignments: { include: assignmentInclude, orderBy: { assignedAt: "asc" } },
+  recoveries: { include: recoveryInclude, orderBy: { createdAt: "asc" } },
+  writeOffs: { include: writeOffInclude, orderBy: { createdAt: "asc" } },
 } as const;
 
 async function findForAccountability(id: string): Promise<DiscrepancyWithContext> {
@@ -580,7 +595,12 @@ async function syncDerivedFields(id: string): Promise<DiscrepancyWithContext> {
   const row = await findForAccountability(id);
   const assignments = row.assignments ?? [];
   const stage = stageFor(row);
-  const bucket = deriveAccountabilityBucket(assignments);
+  // Only derive the bucket once somebody has actually been named. With no
+  // assignments the derivation returns UNASSIGNED, which would silently
+  // erase an attribution the shortage was CREATED with — a cash variance
+  // raised against the cashier at shift close, say, reset to "nobody" the
+  // moment a manager pressed "Mark reviewed".
+  const bucket = assignments.length > 0 ? deriveAccountabilityBucket(assignments) : row.accountability;
   if (stage === row.stage && bucket === row.accountability) return row;
   return (await prisma.paymentDiscrepancy.update({
     where: { id },
@@ -886,14 +906,6 @@ export async function approve(
 // other payment and IS revenue, on the day the money arrived, while the
 // bill and its orders keep the business day they have always had.
 
-const recoveryInclude = { paidByUser: true, receivedBy: true } as const;
-const writeOffInclude = { authorizedBy: true } as const;
-
-const fullInclude = {
-  ...accountabilityInclude,
-  recoveries: { include: recoveryInclude, orderBy: { createdAt: "asc" } },
-  writeOffs: { include: writeOffInclude, orderBy: { createdAt: "asc" } },
-} as const;
 
 /**
  * What the CUSTOMER still owes on the bill — the existing billing
@@ -918,7 +930,7 @@ async function customerOutstandingFor(billId: string | null): Promise<number | n
 async function findWithLedger(id: string): Promise<DiscrepancyWithContext> {
   const row = (await prisma.paymentDiscrepancy.findUnique({
     where: { id },
-    include: fullInclude,
+    include: accountabilityInclude,
   })) as DiscrepancyWithContext | null;
   if (!row) {
     throw AppError.notFound("Shortage not found");
@@ -930,13 +942,29 @@ async function findWithLedger(id: string): Promise<DiscrepancyWithContext> {
 function balanceOf(row: DiscrepancyWithContext) {
   return computeShortageBalance(
     shortageAmountOf(row),
-    (row.recoveries ?? []).map((r) => ({
+    liveRecoveries(row.recoveries ?? []),
+    (row.writeOffs ?? []).map((w) => ({ amount: Number(w.amount) }))
+  );
+}
+
+/**
+ * A shortage's money is what is still actually back in the restaurant's
+ * hands. A customer payment that was later voided is not: the void puts
+ * the bill back to OPEN and the customer owes it again, so the loss is
+ * live once more and somebody is still accountable for it. Dropping those
+ * rows here — rather than deleting them — keeps the ledger's history of
+ * what happened while stopping it from counting.
+ */
+function liveRecoveries(
+  rows: NonNullable<DiscrepancyWithContext["recoveries"]>
+): { amount: number; source: ShortageRecoverySource; paidByUserId: string | null }[] {
+  return rows
+    .filter((r) => !r.payment?.voidedAt)
+    .map((r) => ({
       amount: Number(r.amount),
       source: r.source as ShortageRecoverySource,
       paidByUserId: r.paidByUserId,
-    })),
-    (row.writeOffs ?? []).map((w) => ({ amount: Number(w.amount) }))
-  );
+    }));
 }
 
 /**
@@ -955,8 +983,15 @@ async function syncAfterMoneyMoved(id: string): Promise<DiscrepancyWithContext> 
   const balance = balanceOf(row);
   const stage = stageAfterRecovery(balance);
   const settled = balance.outstanding <= 0;
-  const status = settled ? "RESOLVED" : "OPEN";
+  // A shortage a manager has deliberately resolved stays resolved. Their
+  // decision, with its reason, is a permanent record and is not something
+  // a later payment — or a plain read of this row — may quietly reopen.
+  const managerResolved = row.resolvedById !== null;
+  const status = managerResolved ? row.status : settled ? "RESOLVED" : "OPEN";
   if (stage === row.stage && status === row.status) return row;
+  // Note this runs in both directions: a void that un-recovers a shortage
+  // walks it back from RECOVERED/RESOLVED to POSTED/OPEN, so a reversed
+  // payment can never leave a loss quietly belonging to nobody.
 
   await prisma.paymentDiscrepancy.update({
     where: { id },
@@ -983,12 +1018,25 @@ async function syncAfterMoneyMoved(id: string): Promise<DiscrepancyWithContext> 
  */
 async function linkCustomerPayments(row: DiscrepancyWithContext, actorId: string): Promise<boolean> {
   if (!row.billId) return false;
-  const known = new Set((row.recoveries ?? []).map((r) => r.paymentId).filter(Boolean));
   const payments = await prisma.payment.findMany({
     where: { billId: row.billId, voidedAt: null, createdAt: { gte: row.createdAt } },
     include: { method: true },
     orderBy: { createdAt: "asc" },
   });
+  // Payments already counted against ANY shortage, not just this one.
+  // ShortageRecovery.paymentId is globally unique, and one bill can carry
+  // two shortages (a forced shift close raises one while a manager raises
+  // another) — scoping this to the current row's ledger would make the
+  // second one try to claim the same payment and fail with a raw
+  // constraint violation.
+  const known = new Set(
+    (
+      await prisma.shortageRecovery.findMany({
+        where: { paymentId: { in: payments.map((p) => p.id) } },
+        select: { paymentId: true },
+      })
+    ).map((r) => r.paymentId)
+  );
 
   let linked = false;
   let outstanding = balanceOf(row).outstanding;
@@ -1038,11 +1086,12 @@ async function linkCustomerPayments(row: DiscrepancyWithContext, actorId: string
  * first so the figures are never stale.
  */
 export async function getWithLedger(id: string, actorId: string): Promise<PaymentDiscrepancyDto> {
-  let row = await findWithLedger(id);
-  if (await linkCustomerPayments(row, actorId)) {
-    row = await syncAfterMoneyMoved(id);
-  }
-  return toDto(row);
+  const row = await findWithLedger(id);
+  await linkCustomerPayments(row, actorId);
+  // Always re-derived on read, not only when a payment was just linked: a
+  // payment voided elsewhere changes what is owed here without anything
+  // in this service being called, and the stored stage has to follow.
+  return toDto(await syncAfterMoneyMoved(id));
 }
 
 /**
@@ -1103,15 +1152,29 @@ export async function recordRecovery(
   }));
   const writeOffLines = (existing.writeOffs ?? []).map((w) => ({ amount: Number(w.amount) }));
 
-  const problem = assertRecoveryFits(
-    { amount: input.amount, source: input.source, paidByUserId: input.paidByUserId ?? null },
-    balance,
-    assignmentLines,
-    recoveryLines,
-    writeOffLines
-  );
-  if (problem) {
-    throw AppError.badRequest(problem);
+  // The ledger ceiling applies to money recovered FROM STAFF only.
+  //
+  // A customer settling their bill is bounded by what they owe on that
+  // bill, which recordPayment already enforces — not by what is left
+  // unaccounted for. Capping them at the accountability figure would be
+  // the exact conflation shortageBalance.ts exists to prevent: after the
+  // waiter repaid KES 1,000 of a KES 2,500 shortage, the customer coming
+  // back to settle their full KES 2,500 bill would be refused because
+  // "only KES 1,500 is outstanding" — on a different ledger entirely.
+  // Only the part of their payment that covers the remaining loss is
+  // recorded as a recovery (see linkCustomerPayments); the rest is simply
+  // their bill being paid.
+  if (input.source === "RESPONSIBLE_PERSON") {
+    const problem = assertRecoveryFits(
+      { amount: input.amount, source: input.source, paidByUserId: input.paidByUserId ?? null },
+      balance,
+      assignmentLines,
+      recoveryLines,
+      writeOffLines
+    );
+    if (problem) {
+      throw AppError.badRequest(problem);
+    }
   }
 
   if (input.source === "RESPONSIBLE_PERSON") {
