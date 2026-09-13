@@ -340,7 +340,7 @@ export function buildAccountabilityDocument(
       ? [{ kind: "center", text: "NOBODY HAS BEEN MADE RESPONSIBLE YET", bold: true }]
       : input.responsible.flatMap((person): PrintDocumentRow[] => [
           { kind: "pair", label: person.name, value: money(person.amount), bold: true },
-          { kind: "note", text: `${person.role}${person.signed ? " — signed" : " — not yet signed"}` },
+          { kind: "note", text: `${person.role}${person.signed ? " - signed" : " - not yet signed"}` },
         ]);
 
   // A ruled line per person, because each of them signs for their own
@@ -365,14 +365,14 @@ export function buildAccountabilityDocument(
       ...header(branding, [], true),
       { kind: "center", text: "SHORTAGE / ACCOUNTABILITY FORM", bold: true },
       { kind: "blank" },
-      pair("Bill #:", input.billNumber !== null ? billDocumentNumber(input.billNumber) : "—"),
-      pair("Table:", input.tableNumber ?? "—"),
+      pair("Bill #:", input.billNumber !== null ? billDocumentNumber(input.billNumber) : "n/a"),
+      pair("Table:", input.tableNumber ?? "n/a"),
       // The trading date this money belongs to. It does not move because
       // the form was printed, or paid, on a later day.
       pair("Original date:", formatDocumentDate(input.originalAt)),
       pair("Original time:", formatDocumentTime(input.originalAt)),
-      pair("Waiter:", input.waiterName ?? "—"),
-      pair("Cashier:", input.cashierName ?? "—"),
+      pair("Waiter:", input.waiterName ?? "n/a"),
+      pair("Cashier:", input.cashierName ?? "n/a"),
       { kind: "divider" },
       pair("Expected:", money(input.expected)),
       pair("Actually received:", money(input.actual)),
@@ -392,7 +392,7 @@ export function buildAccountabilityDocument(
       ...(recoveryRows.length > 0 ? [{ kind: "divider" } as PrintDocumentRow, ...recoveryRows] : []),
       { kind: "pair", label: "STILL OUTSTANDING:", value: money(input.outstanding), bold: true },
       { kind: "divider" },
-      pair("Reviewed by:", input.reviewedByName ?? "—"),
+      pair("Reviewed by:", input.reviewedByName ?? "not yet reviewed"),
       pair("Status:", input.status),
       { kind: "blank" },
       { kind: "center", text: "I accept responsibility for the amount", bold: false },
@@ -400,11 +400,11 @@ export function buildAccountabilityDocument(
       { kind: "blank" },
       ...signatureRows,
       { kind: "divider" },
-      { kind: "signature", label: `Manager approval${input.postedByName ? ` — ${input.postedByName}` : ""}` },
+      { kind: "signature", label: `Manager approval${input.postedByName ? ` - ${input.postedByName}` : ""}` },
       { kind: "blank" },
       pair("Form printed:", `${formatDocumentDate(input.printedAt)} ${formatDocumentTime(input.printedAt)}`),
       { kind: "blank" },
-      { kind: "center", text: "Internal record — not a customer bill." },
+      { kind: "center", text: "Internal record - not a customer bill." },
     ],
   };
 }

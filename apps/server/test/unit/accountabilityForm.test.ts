@@ -5,6 +5,7 @@ import {
   type AccountabilityDocumentInput,
   type DocumentBranding,
 } from "../../src/printing/documents.js";
+import { buildTicketPayload, toPrintableText } from "../../src/printing/escPosClient.js";
 
 const branding: DocumentBranding = {
   name: "Bit Bladi",
@@ -42,13 +43,70 @@ const render = (input: AccountabilityDocumentInput) =>
     .map((line) => line.text ?? "")
     .join("\n");
 
+describe("what actually reaches the printer", () => {
+  // The restaurant's XP-80 receives raw UTF-8 with no code-page command,
+  // so it reads each byte in whatever page it is set to. One em dash
+  // (E2 80 94) printed as three unrelated glyphs — a burst of what looked
+  // like Chinese in the middle of an English form. Every byte of a ticket
+  // must therefore be plain ASCII.
+  const nonAscii = (s: string) => [...s].filter((c) => c.charCodeAt(0) > 126);
+
+  it("emits no character the printer cannot render, in any state of the form", () => {
+    const states: AccountabilityDocumentInput[] = [
+      base,
+      // Nothing known yet: every optional field falls back to its placeholder.
+      { ...base, billNumber: null, tableNumber: null, waiterName: null, cashierName: null, reviewedByName: null },
+      // Named, signed, posted, part-recovered, part-written-off.
+      {
+        ...base,
+        responsible: [
+          { name: "Adeng", role: "WAITER", amount: 1500, signed: true },
+          { name: "Sarah", role: "CASHIER", amount: 1000, signed: false },
+        ],
+        unassigned: 0,
+        postedByName: "Akon Wol",
+        staffRecovered: 500,
+        customerRecovered: 250,
+        writtenOff: 100,
+        outstanding: 1650,
+        status: "PARTIALLY RECOVERED",
+      },
+    ];
+
+    for (const state of states) {
+      const text = documentToTicketLines(buildAccountabilityDocument(state, branding))
+        .map((l) => l.text ?? "")
+        .join("\n");
+      expect(nonAscii(text), `unprintable in: ${nonAscii(text).join(" ")}`).toEqual([]);
+    }
+  });
+
+  it("folds typographic punctuation down to ASCII wherever text becomes bytes", () => {
+    // Belt and braces: even if a manager types a reason with a curly
+    // apostrophe or an em dash, it must not garble the ticket.
+    expect(toPrintableText("Adeng’s bill — KES 2,500…")).toBe("Adeng's bill - KES 2,500...");
+    expect(toPrintableText("2 × ½ plate")).toBe("2 x 1/2 plate");
+    expect(toPrintableText("“walked out”")).toBe('"walked out"');
+
+    const payload = buildTicketPayload("total — KES 100");
+    expect(payload.includes(Buffer.from([0xe2, 0x80, 0x94]))).toBe(false);
+    expect(payload.toString("utf-8")).toContain("total - KES 100");
+  });
+
+  it("leaves the receipt's Arabic line alone — that is a separate, accepted limitation", () => {
+    // Stripping it would silently remove branding the restaurant chose.
+    const arabic = "بت بلدي";
+    expect(toPrintableText(arabic)).toBe(arabic);
+  });
+});
+
 describe("the shortage / accountability form", () => {
   it("is its own document kind, not a bill", () => {
     const doc = buildAccountabilityDocument(base, branding);
     expect(doc.kind).toBe("ACCOUNTABILITY");
     // Says plainly what it is not, so it can never be handed to a customer
     // by mistake.
-    expect(render(base)).toContain("Internal record — not a customer bill.");
+    expect(render(base)).toContain("Internal record - not a customer bill.");
   });
 
   it("carries everything the brief asks a signed form to show", () => {
@@ -114,8 +172,8 @@ describe("the shortage / accountability form", () => {
       status: "AWAITING SIGNATURE",
     });
     // Who has signed and who has not is on the paper itself.
-    expect(text).toContain("WAITER — not yet signed");
-    expect(text).toContain("CASHIER — signed");
+    expect(text).toContain("WAITER - not yet signed");
+    expect(text).toContain("CASHIER - signed");
   });
 
   it("says so plainly when nobody has been made responsible yet", () => {
@@ -165,6 +223,7 @@ describe("the shortage / accountability form", () => {
   it("copes with a shortage that has no bill behind it (a shift-wide variance)", () => {
     const text = render({ ...base, billNumber: null, tableNumber: null });
     expect(text).toContain("Bill #:");
-    expect(text).toContain("—");
+    // "n/a", not an em dash: the printer renders no character above ASCII.
+    expect(text).toContain("n/a");
   });
 });

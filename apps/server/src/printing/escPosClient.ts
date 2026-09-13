@@ -66,9 +66,51 @@ export function rasterImageCommand(widthBytes: number, height: number, bits: Buf
   return Buffer.concat(chunks);
 }
 
+/**
+ * Typographic punctuation the printer cannot render, mapped to the plain
+ * ASCII it stands for.
+ *
+ * Ticket text is sent as raw UTF-8 with no code-page command (see
+ * buildTicketPayload) — most ESC/POS printers then read each byte in
+ * whatever code page they happen to be set to, so one em dash
+ * (U+2014 = E2 80 94) prints as three unrelated glyphs. On a printer
+ * defaulting to a CJK page, as this restaurant's XP-80 does, that reads as
+ * a burst of Chinese characters in the middle of an English ticket.
+ *
+ * Deliberately only the Latin punctuation that HAS an exact ASCII
+ * equivalent. Everything else — notably the Arabic line in the receipt
+ * header — is left exactly as it is: rendering that properly needs a
+ * printer-specific code-page command this codebase has no way to choose,
+ * and it is a known, accepted limitation rather than something to silently
+ * strip.
+ */
+// Written as escapes rather than the characters themselves: the whole
+// point is that these are invisible or easily confused on screen, which
+// is how one of them got into a printed document in the first place.
+const ASCII_PUNCTUATION: [RegExp, string][] = [
+  [/[\u2010-\u2015]/g, "-"], // hyphen, non-breaking hyphen, figure/en/em dash, horizontal bar
+  [/[\u2018\u2019\u201A\u201B]/g, "'"], // curly single quotes
+  [/[\u201C\u201D\u201E\u201F]/g, '"'], // curly double quotes
+  [/\u2026/g, "..."], // ellipsis
+  [/[\u00A0\u2007\u202F]/g, " "], // non-breaking and narrow spaces
+  [/[\u2022\u00B7]/g, "*"], // bullet, middle dot
+  [/\u00D7/g, "x"], // multiplication sign
+  [/\u00BD/g, "1/2"],
+  [/\u00BC/g, "1/4"],
+  [/\u00BE/g, "3/4"],
+];
+
+/**
+ * Applied where text becomes bytes, so no document — and no manager typing
+ * a reason with a curly apostrophe — can reintroduce the problem.
+ */
+export function toPrintableText(text: string): string {
+  return ASCII_PUNCTUATION.reduce((out, [pattern, replacement]) => out.replace(pattern, replacement), text);
+}
+
 /** Flattens formatted lines to plain text — used for the human-readable diagnostic log line, and as the record of ticket content independent of how it's styled on paper. */
 export function ticketLinesToPlainText(lines: TicketLine[]): string {
-  return lines.map((line) => (line.blank ? "" : (line.text ?? ""))).join("\n");
+  return lines.map((line) => (line.blank ? "" : toPrintableText(line.text ?? ""))).join("\n");
 }
 
 /**
@@ -114,7 +156,7 @@ export function buildFormattedTicketPayload(lines: TicketLine[]): Buffer {
       chunks.push(size === "double" ? SIZE_DOUBLE : size === "tall" ? SIZE_TALL : SIZE_NORMAL);
       currentSize = size;
     }
-    chunks.push(Buffer.from(`${line.text ?? ""}\n`, "utf-8"));
+    chunks.push(Buffer.from(`${toPrintableText(line.text ?? "")}\n`, "utf-8"));
   }
 
   // Reset to defaults before feeding/cutting — some printers hold style
@@ -139,7 +181,13 @@ export function buildFormattedTicketPayload(lines: TicketLine[]): Buffer {
  * than something worth chasing per-printer here.
  */
 export function buildTicketPayload(text: string): Buffer {
-  return Buffer.concat([INIT, Buffer.from(text, "utf-8"), Buffer.from("\n"), FEED_3_LINES, PARTIAL_CUT]);
+  return Buffer.concat([
+    INIT,
+    Buffer.from(toPrintableText(text), "utf-8"),
+    Buffer.from("\n"),
+    FEED_3_LINES,
+    PARTIAL_CUT,
+  ]);
 }
 
 /**
