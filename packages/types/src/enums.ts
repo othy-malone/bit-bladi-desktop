@@ -139,8 +139,34 @@ export type AnyInventoryTxType = (typeof INVENTORY_TX_TYPES_ALL)[number];
 // both KOT and RECEIPT jobs. A second printer can later be added with a
 // specific type (e.g. RECEIPT) so it's the only one asked for that document,
 // without touching this list or any print/order code.
-export const PRINTER_TYPES = ["KOT", "RECEIPT", "ALL"] as const;
+/**
+ * What a physical printer is FOR — a station, never a person. A user
+ * signing in uses whichever printer is configured for the job they are
+ * doing; no printer belongs to a named waiter or cashier.
+ *
+ *   KOT     — kitchen order tickets
+ *   BILL    — the waiter's pre-payment bill, and (by fallback) KOTs, since
+ *             a waiter station with no separate kitchen printer prints both
+ *   RECEIPT — payment receipts, accountability forms and shift reports
+ *   ALL     — one printer doing everything; the fallback for every document
+ *
+ * BILL was added 2026-09-13 so a waiter station and a cashier station can
+ * have their own printers. Before it, bills and receipts shared RECEIPT and
+ * were impossible to separate. `type` is plain TEXT with no constraint, so
+ * adding a value needs no migration, and an existing ALL printer keeps
+ * taking everything because ALL is last in every chain (see
+ * PRINTER_CHAINS in printing/PrinterService.ts).
+ */
+export const PRINTER_TYPES = ["KOT", "BILL", "RECEIPT", "ALL"] as const;
 export type PrinterType = (typeof PRINTER_TYPES)[number];
+
+/** What each role means, in the manager's words — shown in the role selector. */
+export const PRINTER_TYPE_MEANING: Record<PrinterType, string> = {
+  KOT: "Kitchen order tickets",
+  BILL: "Waiter bills, and KOTs when there is no kitchen printer",
+  RECEIPT: "Payment receipts, accountability forms and shift reports",
+  ALL: "Everything — the fallback for all documents",
+};
 
 // NETWORK: a real Wi-Fi/Ethernet thermal printer, reached over raw TCP at
 // ip:port. WINDOWS: any printer Windows already has installed under its

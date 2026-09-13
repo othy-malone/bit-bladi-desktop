@@ -130,7 +130,11 @@ describe("POST /api/v1/kitchen/orders/:id/retry-print", () => {
     // Regression check: the actual reason must reach the client response,
     // not just the audit log — a generic "KOT PRINT FAILED" with no cause
     // is what made every failure look identical to whoever hit Retry.
-    expect(res.body.data.printFailReason).toBe("No printer is configured for KOT");
+    // The message names the roles that would fix it — updated 2026-09-13
+    // when BILL was added, so "configure a printer" stopped being a dead
+    // end for someone who does not know which role to pick.
+    expect(res.body.data.printFailReason).toContain("No printer is configured for kitchen tickets");
+    expect(res.body.data.printFailReason).toContain("KOT, BILL or ALL");
     expect(res.body.data.items).toEqual([{ name: "Test Chicken", quantity: 2, notes: null }]);
 
     // Retry failure is audited too — same action, one row per attempt.

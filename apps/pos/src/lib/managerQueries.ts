@@ -360,6 +360,25 @@ export function useUpdatePrinterMutation() {
   });
 }
 
+/** Removes a printer permanently — the screen confirms first. */
+export function useDeletePrinterMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => request<void>(`/printers/${id}`, { method: "DELETE" }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["printers"] }),
+  });
+}
+
+/** Sends a test ticket to one specific printer, bypassing the routing chains. */
+export function useTestPrinterMutation() {
+  const request = useAuthedRequest();
+  return useMutation({
+    mutationFn: (id: string) =>
+      request<{ printed: boolean; failureReason: string | null }>(`/printers/${id}/test`, { method: "POST" }),
+  });
+}
+
 // ── Table management (owner only — adding/removing tables) ──────────
 
 export function useTablesForManagementQuery() {

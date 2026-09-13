@@ -24,5 +24,11 @@ router.patch(
   validateBody(updatePrinterSchema),
   asyncHandler(printerController.updatePrinterHandler)
 );
+// Removing a printer outright. Deactivating (PATCH isEnabled: false) is
+// the gentler option and what the screen offers first — this is for one
+// that is genuinely gone.
+router.delete("/:id", requireAuth, canManagePrinters, asyncHandler(printerController.deletePrinterHandler));
+// Proves one specific printer is reachable, bypassing the routing chains.
+router.post("/:id/test", requireAuth, canManagePrinters, asyncHandler(printerController.testPrinterHandler));
 
 export default router;

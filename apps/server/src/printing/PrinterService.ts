@@ -1,4 +1,5 @@
 import { prisma } from "../lib/prisma.js";
+import type { PrinterType } from "@bit-bladi/types";
 import { logger } from "../lib/logger.js";
 import {
   buildFormattedTicketPayload,
@@ -65,15 +66,57 @@ async function dispatchToPrinter(
  * on the first enabled printer assigned to `types`. The rows are the same
  * ones the on-screen preview shows, so paper and preview always match.
  */
+/**
+ * Which printer takes which document, in order of preference. The FIRST
+ * role in the chain with an enabled printer wins; the rest are fallbacks.
+ *
+ * KOT falls through to BILL on purpose: a waiter station that prints the
+ * bill also prints the kitchen ticket when there is no separate kitchen
+ * printer, which is how this restaurant is set up. Put a printer on KOT
+ * later and it takes the kitchen tickets over with no other change.
+ *
+ * ALL is last everywhere, so a single ALL printer — the setup every
+ * existing install has — keeps taking every document exactly as before.
+ */
+export const PRINTER_CHAINS = {
+  KOT: ["KOT", "BILL", "ALL"],
+  BILL: ["BILL", "RECEIPT", "ALL"],
+  RECEIPT: ["RECEIPT", "ALL"],
+} as const satisfies Record<string, readonly PrinterType[]>;
+
+/**
+ * Picks the printer for one chain, deterministically.
+ *
+ * This used to be a single findFirst with an OR of the acceptable roles
+ * and no ordering at all — so with two printers configured, which one got
+ * the document was whatever SQLite happened to return first. Reading the
+ * enabled printers once and choosing in JavaScript makes the priority
+ * explicit and the result stable.
+ *
+ * Two printers sharing one role is a misconfiguration rather than a
+ * feature — nothing here sends a document to more than one printer — so
+ * the tie is broken by oldest first (createdAt, then id), which at least
+ * makes it the SAME printer every time rather than an arbitrary one.
+ */
+export async function selectPrinter(chain: readonly PrinterType[]) {
+  const candidates = await prisma.printer.findMany({
+    where: { isEnabled: true, type: { in: [...chain] } },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+  });
+  for (const role of chain) {
+    const match = candidates.find((p) => p.type === role);
+    if (match) return match;
+  }
+  return null;
+}
+
 async function printDocument(
   document: PrintDocumentDto,
-  types: ("KOT" | "RECEIPT" | "ALL")[],
+  chain: readonly PrinterType[],
   noPrinterReason: string,
   logLabel: string
 ): Promise<{ success: boolean; reason?: string }> {
-  const printer = await prisma.printer.findFirst({
-    where: { isEnabled: true, OR: types.map((type) => ({ type })) },
-  });
+  const printer = await selectPrinter(chain);
   if (!printer) {
     return { success: false, reason: noPrinterReason };
   }
@@ -95,12 +138,22 @@ async function printDocument(
  * ALL — see the Printer model comment in schema.prisma.
  */
 export function printKitchenTicket(document: PrintDocumentDto) {
-  return printDocument(document, ["KOT", "ALL"], "No printer is configured for KOT", "kitchen printer");
+  return printDocument(
+    document,
+    PRINTER_CHAINS.KOT,
+    "No printer is configured for kitchen tickets. Set one to KOT, BILL or ALL in Manager > Printer.",
+    "kitchen printer"
+  );
 }
 
 /** The customer receipt, after a payment or on reprint. */
 export function printReceiptTicket(document: PrintDocumentDto) {
-  return printDocument(document, ["RECEIPT", "ALL"], "No printer is configured for receipts", "receipt printer");
+  return printDocument(
+    document,
+    PRINTER_CHAINS.RECEIPT,
+    "No printer is configured for receipts. Set one to RECEIPT or ALL in Manager > Printer.",
+    "receipt printer"
+  );
 }
 
 /**
@@ -109,7 +162,12 @@ export function printReceiptTicket(document: PrintDocumentDto) {
  * once, it goes straight to the printer).
  */
 export function printBillTicket(document: PrintDocumentDto) {
-  return printDocument(document, ["RECEIPT", "ALL"], "No printer is configured for bills/receipts", "bill printer");
+  return printDocument(
+    document,
+    PRINTER_CHAINS.BILL,
+    "No printer is configured for bills. Set one to BILL, RECEIPT or ALL in Manager > Printer.",
+    "bill printer"
+  );
 }
 
 /**
@@ -118,11 +176,48 @@ export function printBillTicket(document: PrintDocumentDto) {
  * restaurant has one printer anyway (see the Printer model comment).
  */
 export function printAccountabilityTicket(document: PrintDocumentDto) {
+  // The cashier prints this, so it belongs with the receipts.
   return printDocument(
     document,
-    ["RECEIPT", "ALL"],
-    "No printer is configured for bills/receipts",
+    PRINTER_CHAINS.RECEIPT,
+    "No printer is configured for accountability forms. Set one to RECEIPT or ALL in Manager > Printer.",
     "accountability form printer"
+  );
+}
+
+/**
+ * A short ticket proving one specific printer works — used by the Test
+ * Print button in Manager > Printer. Deliberately addresses the printer
+ * directly rather than going through a routing chain: the manager is
+ * asking about THIS machine, not about which one would take a bill.
+ */
+export async function printTestTicket(printer: {
+  id: string;
+  name: string;
+  type: string;
+  connectionType: string;
+  ip: string | null;
+  port: number;
+  windowsPrinterName: string | null;
+}): Promise<{ success: boolean; reason?: string }> {
+  const now = new Date();
+  const lines: TicketLine[] = [
+    LOGO_TICKET_LINE,
+    { text: "PRINTER TEST", align: "center", bold: true },
+    { blank: true },
+    { text: `Printer: ${printer.name}` },
+    { text: `Role:    ${printer.type}` },
+    {
+      text: `Via:     ${
+        printer.connectionType === "WINDOWS" ? (printer.windowsPrinterName ?? "Windows") : `${printer.ip ?? "?"}:${printer.port}`
+      }`,
+    },
+    { text: `Time:    ${now.toLocaleString("en-GB")}` },
+    { blank: true },
+    { text: "If you can read this, this printer works.", align: "center" },
+  ];
+  return dispatchToPrinter(printer, ticketLinesToPlainText(lines), "test print", () =>
+    buildFormattedTicketPayload(lines)
   );
 }
 
@@ -180,11 +275,12 @@ export function buildShiftReportTicketLines(report: ShiftReportDto): TicketLine[
 export async function printShiftReportTicket(
   report: ShiftReportDto
 ): Promise<{ success: boolean; reason?: string }> {
-  const printer = await prisma.printer.findFirst({
-    where: { isEnabled: true, OR: [{ type: "RECEIPT" }, { type: "ALL" }] },
-  });
+  const printer = await selectPrinter(PRINTER_CHAINS.RECEIPT);
   if (!printer) {
-    return { success: false, reason: "No printer is configured for receipts" };
+    return {
+      success: false,
+      reason: "No printer is configured for shift reports. Set one to RECEIPT or ALL in Manager > Printer.",
+    };
   }
 
   const lines = buildShiftReportTicketLines(report);

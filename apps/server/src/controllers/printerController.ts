@@ -28,3 +28,14 @@ export async function updatePrinterHandler(req: Request, res: Response) {
   );
   res.json({ data: printer });
 }
+
+export async function deletePrinterHandler(req: Request, res: Response) {
+  await printerService.deletePrinter(req.params.id!, req.user!.id, requestContext(req));
+  res.status(204).send();
+}
+
+/** Reports honestly whether the ticket reached the printer — it never pretends. */
+export async function testPrinterHandler(req: Request, res: Response) {
+  const result = await printerService.testPrint(req.params.id!, req.user!.id, requestContext(req));
+  res.json({ data: result });
+}
