@@ -24,7 +24,12 @@ work.
 |---|---|
 | 0.1.0 | Everything up to the receipt/bill/KOT documents (installed 2026-09-11 21:21). Its installer is archived (section 3). |
 | 0.2.0 | Production hardening: PIN policy + forced change, first-run setup, verified daily backups with off-PC copy, logging, health, business-day warnings, payment verification list, idle sign-out, integrity guards, orphan-process safety. |
-| 0.3.0 | Menu ↔ stock linking: TRACKED/NOT_LINKED/BROKEN link status on each dish, a refusal to deactivate a stock item a recipe still uses, case-insensitive duplicate names, duplicate-stock merge (Stock page + `POST /inventory/items/:id/merge`), rename/change-unit on a stock item without converting the count, units shown beside every recipe amount, and `scripts/inventory-audit.mjs`. No change to the deduct-on-sale / restore-on-cancel engine itself. |
+| 0.3.0 | Menu ↔ stock linking: TRACKED/NOT_LINKED/BROKEN link status on each dish, a refusal to deactivate a stock item a recipe still uses, case-insensitive duplicate names, duplicate-stock merge (Stock page + `POST /inventory/items/:id/merge`), rename/change-unit on a stock item without converting the count, units shown beside every recipe amount, and `scripts/inventory-audit.mjs`. No change to the deduct-on-sale / restore-on-cancel engine itself. **Built and archived, never installed** — superseded by 0.4.0, which contains all of it. |
+| 0.4.0 | Everything in 0.3.0, plus the shortage accountability workflow: responsibility as a *person and an amount* rather than a role bucket (shared between several people), the signed SHORTAGE / ACCOUNTABILITY FORM as a printable document, manager review → assign → sign → approve → post, a recovery ledger that keeps staff repayments out of revenue while a customer settling their bill goes through the ordinary payment path, explicit partial write-off, and the workflow controls inside the existing Accountability screen. Also the fixes from two adversarial reviews: 7 accountability defects, 8 inventory defects (including manual stock movements silently losing each other under concurrency), and a repairable broken recipe line. |
+
+> **0.4.0 adds two database migrations** (`20260913090000_shortage_accountability`,
+> `20260913140000_shortage_recovery`). Unlike 0.3.0, rolling back from it needs a
+> database restore — see section 5, and take a backup immediately before installing.
 
 ## 2. Building a release
 
