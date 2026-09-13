@@ -274,7 +274,23 @@ export function PrinterSettingsPage() {
   // What each document will actually do, given what is configured right
   // now — so a manager can see the consequence of a role before something
   // silently fails to print mid-service.
-  const takenBy = (chain: PrinterType[]) => active.find((p) => chain.includes(p.type))?.name ?? null;
+  // Walks the CHAIN, not the printer list — the same priority the server
+  // applies in selectPrinter. Asking `printers.find(p => chain.includes(
+  // p.type))` instead returns whichever printer comes first in the list
+  // regardless of role, so an ALL printer configured before a RECEIPT one
+  // would have this panel claiming receipts go to the ALL printer while
+  // they actually go to the RECEIPT one. A preview that lies about where
+  // paper comes out is worse than no preview.
+  //
+  // `active` is already oldest-first (listPrinters orders by createdAt),
+  // which matches the server's tie-break when two printers share a role.
+  const takenBy = (chain: PrinterType[]) => {
+    for (const role of chain) {
+      const match = active.find((p) => p.type === role);
+      if (match) return match.name;
+    }
+    return null;
+  };
   const routing: [string, string | null][] = [
     ["Kitchen tickets", takenBy(["KOT", "BILL", "ALL"])],
     ["Waiter bills", takenBy(["BILL", "RECEIPT", "ALL"])],
