@@ -194,6 +194,168 @@ describe("Whether a dish actually tracks stock", () => {
   });
 });
 
+
+describe("Repairing a recipe that points at a deactivated stock item", () => {
+  /**
+   * The situation: a stock item a recipe uses gets deactivated (through a
+   * merge, or before the deactivation guard existed). The dish then looks
+   * linked while deducting nothing for that line, and the editor used to
+   * render it as an empty dropdown that failed to save with no explanation.
+   */
+  async function dishWithDeadLine(extraActiveLine = false) {
+    const dead = await createStockItem(unique("Retired Flour"), "kg", 30);
+    const live = extraActiveLine ? await createStockItem(unique("Live Sugar"), "kg", 50) : null;
+    const dish = await createDish(unique("Half Broken"), [
+      { inventoryItemId: dead, quantityPerSale: 1 },
+      ...(live ? [{ inventoryItemId: live, quantityPerSale: 2 }] : []),
+    ]);
+    // Deactivated straight through Prisma: the API refuses this now (the
+    // guard added in commit 1), which is exactly why the only dishes in
+    // this state are legacy ones — and they still have to be repairable.
+    await prisma.inventoryItem.update({ where: { id: dead }, data: { isActive: false } });
+    return { dish, dead, live };
+  }
+
+  it("a recipe whose stock items are all active reads TRACKED", async () => {
+    const stock = await createStockItem(unique("All Good"), "kg", 10);
+    const dish = await createDish(unique("Healthy"), [{ inventoryItemId: stock, quantityPerSale: 1 }]);
+    const managed = await managedDish(dish);
+    expect(managed.stockLinkStatus).toBe("TRACKED");
+    expect(managed.ingredients.every((i: { isTracking: boolean }) => i.isTracking)).toBe(true);
+  });
+
+  it("one deactivated line makes the whole recipe BROKEN, even when the rest still deducts", async () => {
+    const { dish, dead } = await dishWithDeadLine(true);
+    const managed = await managedDish(dish);
+
+    // The rule that matters: a dish must never read as fully tracked while
+    // any part of its recipe is dead — it is under-deducting every sale.
+    expect(managed.stockLinkStatus).toBe("BROKEN");
+    expect(managed.ingredients).toHaveLength(2);
+    const deadLine = managed.ingredients.find((i: { inventoryItemId: string }) => i.inventoryItemId === dead);
+    const liveLine = managed.ingredients.find((i: { inventoryItemId: string }) => i.inventoryItemId !== dead);
+    // The editor needs both the name and the flag to render the line at all.
+    expect(deadLine.isTracking).toBe(false);
+    expect(deadLine.inventoryItemName).toContain("Retired Flour");
+    expect(deadLine.unit).toBe("kg");
+    expect(liveLine.isTracking).toBe(true);
+  });
+
+  it("says which item is the problem instead of refusing the whole recipe anonymously", async () => {
+    const { dish, dead } = await dishWithDeadLine();
+    const res = await request(app)
+      .patch(`/api/v1/menu/items/${dish}/recipe`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ ingredients: [{ inventoryItemId: dead, quantityPerSale: 1 }] });
+
+    expect(res.status).toBe(400);
+    // Named. The old message said "One of those stock items doesn't exist
+    // or has been deactivated" and identified none of them.
+    expect(res.body.error.message).toContain("Retired Flour");
+    expect(res.body.error.message).toContain("deactivated");
+  });
+
+  it("the broken item can be REPLACED with an active one, and the dish goes back to TRACKED", async () => {
+    const { dish, dead } = await dishWithDeadLine();
+    const replacement = await createStockItem(unique("New Flour"), "kg", 40);
+
+    const res = await request(app)
+      .patch(`/api/v1/menu/items/${dish}/recipe`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ ingredients: [{ inventoryItemId: replacement, quantityPerSale: 1 }] });
+
+    expect(res.status).toBe(200);
+    const managed = await managedDish(dish);
+    expect(managed.stockLinkStatus).toBe("TRACKED");
+    expect(managed.ingredients).toHaveLength(1);
+    expect(managed.ingredients[0].inventoryItemId).toBe(replacement);
+
+    // The replacement really deducts now.
+    const before = await onHand(replacement);
+    const order = await sendOrder([{ menuItemId: dish, quantity: 2 }]);
+    expect(order.status).toBe(201);
+    expect(await onHand(replacement)).toBe(before - 2);
+
+    // And the deactivated item was NOT quietly brought back to life.
+    expect((await itemById(dead)).isActive).toBe(false);
+  });
+
+  it("the broken line can be REMOVED, leaving the rest of the recipe tracking", async () => {
+    const { dish, dead, live } = await dishWithDeadLine(true);
+
+    const res = await request(app)
+      .patch(`/api/v1/menu/items/${dish}/recipe`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ ingredients: [{ inventoryItemId: live!, quantityPerSale: 2 }] });
+
+    expect(res.status).toBe(200);
+    const managed = await managedDish(dish);
+    expect(managed.stockLinkStatus).toBe("TRACKED");
+    expect(managed.ingredients).toHaveLength(1);
+    expect(managed.ingredients[0].inventoryItemId).toBe(live);
+    expect((await itemById(dead)).isActive).toBe(false);
+  });
+
+  it("removing every line is allowed too — the dish just stops tracking stock", async () => {
+    const { dish, dead } = await dishWithDeadLine();
+    const res = await request(app)
+      .patch(`/api/v1/menu/items/${dish}/recipe`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ ingredients: [] });
+
+    expect(res.status).toBe(200);
+    expect((await managedDish(dish)).stockLinkStatus).toBe("NOT_LINKED");
+    expect((await itemById(dead)).isActive).toBe(false);
+  });
+
+  it("repairing a recipe changes no stock count, no movement history and no past sale", async () => {
+    const { dish, dead } = await dishWithDeadLine();
+    const replacement = await createStockItem(unique("Swap In"), "kg", 40);
+
+    // A real sale first, while the recipe was still broken.
+    const order = await sendOrder([{ menuItemId: dish, quantity: 1 }]);
+    expect(order.status).toBe(201);
+    const orderId = order.body.data.order.id as string;
+
+    const deadBefore = await itemById(dead);
+    const deadLedgerBefore = await prisma.inventoryTransaction.count({ where: { inventoryItemId: dead } });
+    const salesBefore = await prisma.inventoryTransaction.count({ where: { orderId } });
+    const orderBefore = await prisma.order.findUniqueOrThrow({ where: { id: orderId } });
+
+    await request(app)
+      .patch(`/api/v1/menu/items/${dish}/recipe`)
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ ingredients: [{ inventoryItemId: replacement, quantityPerSale: 1 }] });
+
+    // The deactivated item is untouched: same quantity, same history, still off.
+    const deadAfter = await itemById(dead);
+    expect(deadAfter.quantityOnHand).toBe(deadBefore.quantityOnHand);
+    expect(deadAfter.isActive).toBe(false);
+    expect(await prisma.inventoryTransaction.count({ where: { inventoryItemId: dead } })).toBe(deadLedgerBefore);
+
+    // The sale that already happened is history and stays exactly as it was.
+    const orderAfter = await prisma.order.findUniqueOrThrow({ where: { id: orderId } });
+    expect(orderAfter.total.toString()).toBe(orderBefore.total.toString());
+    expect(orderAfter.status).toBe(orderBefore.status);
+    expect(await prisma.inventoryTransaction.count({ where: { orderId } })).toBe(salesBefore);
+  });
+
+  it("a dish with a dead line is never reported as tracked by the availability rule either", async () => {
+    const { dish, dead } = await dishWithDeadLine(true);
+    const managed = await managedDish(dish);
+    // Availability still comes from the lines that DO track — the dish is
+    // sellable, which is the point: a stale link must never block a sale.
+    expect(managed.availableQuantity).not.toBeNull();
+    expect(managed.stockLinkStatus).toBe("BROKEN");
+
+    // Selling it deducts the live line only, and nothing for the dead one.
+    const deadBefore = Number((await itemById(dead)).quantityOnHand);
+    const order = await sendOrder([{ menuItemId: dish, quantity: 1 }]);
+    expect(order.status).toBe(201);
+    expect(Number((await itemById(dead)).quantityOnHand)).toBe(deadBefore);
+  });
+});
+
 describe("Deactivating a stock item a recipe still uses", () => {
   it("is refused, and names the dishes that would silently stop tracking", async () => {
     const stock = await createStockItem(unique("In Use Plate"), "plate", 5);
@@ -550,9 +712,11 @@ describe("The complete menu-to-inventory flow, end to end", () => {
     );
 
     // Everything here was linked on creation except the deliberate
-    // NOT_LINKED / BROKEN fixtures above, which are named for it.
+    // NOT_LINKED / BROKEN fixtures above, which are named for it — now
+    // including the repair-workflow dishes, whose whole purpose is to sit
+    // in a broken state until a test fixes them.
     for (const dish of untracked) {
-      expect(dish.name).toMatch(/Unlinked Dish|Broken Dish|Silent Dish|Briefly Using It/);
+      expect(dish.name).toMatch(/Unlinked Dish|Broken Dish|Silent Dish|Briefly Using It|Half Broken/);
     }
   });
 });

@@ -123,11 +123,16 @@ export function toManagedMenuItemDto(item: MenuItemWithRecipe, availability?: Ma
       isTracking: line.inventoryItem.isActive,
     })),
     availableQuantity: availability?.get(item.id) ?? null,
-    // A recipe made entirely of deactivated stock items deducts nothing —
-    // indistinguishable from an unlinked dish at sale time, but it looks
-    // linked on screen, so it gets its own status rather than "TRACKED".
+    // TRACKED means the whole recipe deducts — every line of it.
+    //
+    // ANY line on a deactivated stock item makes the dish BROKEN, not only
+    // a recipe made entirely of them (which is what this used to check). A
+    // dish with one live line and one dead one still badged as tracked
+    // while under-deducting that ingredient on every single sale, silently
+    // — the same invisible failure BROKEN exists to surface, hidden behind
+    // a reassuring label. isTracking on each line says which ones are dead.
     stockLinkStatus:
-      lines.length === 0 ? "NOT_LINKED" : lines.some((l) => l.inventoryItem.isActive) ? "TRACKED" : "BROKEN",
+      lines.length === 0 ? "NOT_LINKED" : lines.every((l) => l.inventoryItem.isActive) ? "TRACKED" : "BROKEN",
   };
 }
 

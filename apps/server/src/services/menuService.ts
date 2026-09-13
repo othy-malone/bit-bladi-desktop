@@ -44,11 +44,29 @@ export async function getMenuAvailability(): Promise<MenuAvailabilityRow[]> {
 async function assertLinkableStockItems(inventoryItemIds: string[]) {
   if (inventoryItemIds.length === 0) return;
   const found = await prisma.inventoryItem.findMany({
-    where: { id: { in: inventoryItemIds }, isActive: true },
-    select: { id: true },
+    where: { id: { in: inventoryItemIds } },
+    select: { id: true, name: true, isActive: true },
   });
-  if (found.length !== inventoryItemIds.length) {
-    throw AppError.badRequest("One of those stock items doesn't exist or has been deactivated");
+
+  // Named, not counted. This used to say "One of those stock items doesn't
+  // exist or has been deactivated" and identify none of them, which is
+  // useless in front of a five-line recipe — the manager could see the
+  // save had failed but not which line to change.
+  const byId = new Map(found.map((i) => [i.id, i]));
+  const missing = inventoryItemIds.filter((id) => !byId.has(id));
+  if (missing.length > 0) {
+    throw AppError.badRequest(`${missing.length === 1 ? "A stock item" : "Some stock items"} in that recipe no longer exist`);
+  }
+  const deactivated = inventoryItemIds.map((id) => byId.get(id)!).filter((i) => !i.isActive);
+  if (deactivated.length > 0) {
+    const names = deactivated.map((i) => i.name).join(", ");
+    throw AppError.badRequest(
+      `${names} ${deactivated.length === 1 ? "has" : "have"} been deactivated, so ${
+        deactivated.length === 1 ? "it" : "they"
+      } can't be used in a recipe. Choose another stock item for that line, or remove it — or reactivate ${
+        deactivated.length === 1 ? "it" : "them"
+      } on the Stock page first.`
+    );
   }
 }
 

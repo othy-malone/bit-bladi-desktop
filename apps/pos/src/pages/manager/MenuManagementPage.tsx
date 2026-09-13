@@ -193,8 +193,30 @@ function RecipeControl({ item }: { item: ManagedMenuItemDto }) {
   }
 
   const available = stockItems.data ?? [];
-  const canSave = lines.every((l) => l.inventoryItemId && Number(l.quantityPerSale) > 0);
+
+  // A deactivated stock item is not in `available`, so a recipe line
+  // pointing at one used to render as an empty <select> — no name, no
+  // explanation, and `canSave` happily true because the id was still set.
+  // Saving then failed on the server for a reason the manager couldn't
+  // see. The dead items already on THIS recipe are added to the options so
+  // the line says what it is, and can be re-pointed or removed.
+  const brokenOnThisRecipe = item.ingredients.filter((i) => !i.isTracking);
+  const options = [
+    ...available.map((s) => ({ id: s.id, label: `${s.name} (${s.unit})`, deactivated: false })),
+    ...brokenOnThisRecipe.map((i) => ({
+      id: i.inventoryItemId,
+      label: `${i.inventoryItemName} (${i.unit}) — DEACTIVATED`,
+      deactivated: true,
+    })),
+  ];
+  const brokenIds = new Set(brokenOnThisRecipe.map((i) => i.inventoryItemId));
+  const stillBroken = lines.filter((l) => brokenIds.has(l.inventoryItemId));
+
   const hasDuplicate = new Set(lines.map((l) => l.inventoryItemId)).size !== lines.length;
+  // Blocked here, with the reason on screen, rather than letting the save
+  // fail on the server — the manager fixes the line they can see.
+  const canSave =
+    lines.every((l) => l.inventoryItemId && Number(l.quantityPerSale) > 0) && stillBroken.length === 0;
 
   return (
     <div className="flex flex-col gap-1.5 rounded-md border border-soft-sage bg-soft-sage/10 p-2">
@@ -216,9 +238,9 @@ function RecipeControl({ item }: { item: ManagedMenuItemDto }) {
             className="min-h-8 min-w-0 flex-1 rounded border border-soft-sage bg-white px-1 text-[11px]"
           >
             <option value="">Choose stock item...</option>
-            {available.map((s) => (
+            {options.map((s) => (
               <option key={s.id} value={s.id}>
-                {s.name} ({s.unit})
+                {s.label}
               </option>
             ))}
           </select>
@@ -235,7 +257,9 @@ function RecipeControl({ item }: { item: ManagedMenuItemDto }) {
           />
           {/* The chosen item's own unit, so the number being typed is unambiguous. */}
           <span className="w-12 shrink-0 truncate text-[10px] text-neutral-500">
-            {available.find((s) => s.id === line.inventoryItemId)?.unit ?? ""}
+            {available.find((s) => s.id === line.inventoryItemId)?.unit ??
+              brokenOnThisRecipe.find((i) => i.inventoryItemId === line.inventoryItemId)?.unit ??
+              ""}
           </span>
           <button
             className="px-1 text-[13px] leading-none text-neutral-400"
@@ -254,6 +278,17 @@ function RecipeControl({ item }: { item: ManagedMenuItemDto }) {
       </button>
       {hasDuplicate && (
         <p className="text-[11px] text-red-600">The same stock item is listed twice — combine those lines.</p>
+      )}
+      {stillBroken.length > 0 && (
+        <p className="text-[11px] leading-tight text-red-600">
+          {stillBroken
+            .map((l) => brokenOnThisRecipe.find((i) => i.inventoryItemId === l.inventoryItemId)?.inventoryItemName)
+            .filter(Boolean)
+            .join(", ")}{" "}
+          {stillBroken.length === 1 ? "has" : "have"} been deactivated, so {stillBroken.length === 1 ? "it" : "they"}{" "}
+          can&apos;t be used in a recipe and nothing is deducted for{" "}
+          {stillBroken.length === 1 ? "it" : "them"}. Pick another stock item for that line, or remove it with ×.
+        </p>
       )}
       <div className="flex gap-2 border-t border-soft-sage/60 pt-1.5">
         <button
@@ -318,31 +353,33 @@ function MenuItemCard({ item, categoryName }: { item: ManagedMenuItemDto; catego
           but every stock item in it has been deactivated, so it looks linked
           on this very card while deducting nothing.
         */}
-        {item.stockLinkStatus === "BROKEN" && (
-          <span className="rounded-md bg-red-50 px-2 py-1 text-[11px] font-semibold text-red-700">
-            Not tracking — {item.ingredients.map((i) => i.inventoryItemName).join(", ")}{" "}
-            {item.ingredients.length === 1 ? "is" : "are"} deactivated. Reactivate on the Stock page, or pick another
-            stock item below.
-          </span>
-        )}
+        {/*
+          BROKEN covers two different situations, and a manager needs to
+          know which: a recipe where nothing deducts at all, and one where
+          part of it still does while the rest is quietly skipped on every
+          sale. The second is the more dangerous, because the dish looks
+          like it is being tracked.
+        */}
+        {item.stockLinkStatus === "BROKEN" &&
+          (() => {
+            const dead = item.ingredients.filter((i) => !i.isTracking);
+            const anyLive = item.ingredients.some((i) => i.isTracking);
+            const names = dead.map((i) => i.inventoryItemName).join(", ");
+            return (
+              <span className="rounded-md bg-red-50 px-2 py-1 text-[11px] font-semibold leading-tight text-red-700">
+                {anyLive
+                  ? `Under-deducting — ${names} ${dead.length === 1 ? "is" : "are"} deactivated, so that part of the recipe is never taken off stock.`
+                  : `Not tracking — ${names} ${dead.length === 1 ? "is" : "are"} deactivated, so selling this moves no stock at all.`}{" "}
+                Fix the line below, or reactivate it on the Stock page (tick “Show deactivated” there).
+              </span>
+            );
+          })()}
         {item.stockLinkStatus === "NOT_LINKED" && (
           <span className="rounded-md bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-800">
             Not linked to stock — sales won't change any count
           </span>
         )}
-        {/*
-          A recipe where only SOME lines are dead still reads TRACKED,
-          because at least one line does deduct — but the dish is
-          under-deducting every sale, silently, which is the same invisible
-          failure BROKEN exists for. The status can't say it, so the card does.
-        */}
-        {item.stockLinkStatus === "TRACKED" && item.ingredients.some((i) => !i.isTracking) && (
-          <span className="rounded-md bg-red-50 px-2 py-1 text-[11px] font-semibold text-red-700">
-            Under-deducting — {item.ingredients.filter((i) => !i.isTracking).map((i) => i.inventoryItemName).join(", ")}{" "}
-            {item.ingredients.filter((i) => !i.isTracking).length === 1 ? "is" : "are"} deactivated, so that part of the
-            recipe is not deducted.
-          </span>
-        )}
+
 
         <div className="mt-auto flex items-center justify-between gap-2">
           {editing ? (

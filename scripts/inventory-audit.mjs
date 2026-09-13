@@ -56,14 +56,15 @@ for (const line of lines) {
 function statusOf(dishId) {
   const recipe = byDish.get(dishId) ?? [];
   if (recipe.length === 0) return "NOT_LINKED";
-  return recipe.some((l) => l.stockActive) ? "TRACKED" : "BROKEN";
+  // Mirrors the server: ANY dead line makes it BROKEN, not only an
+  // entirely dead recipe.
+  return recipe.every((l) => l.stockActive) ? "TRACKED" : "BROKEN";
 }
 
 /**
- * A recipe where only SOME lines are dead still counts as TRACKED — one
- * line really does deduct — but the dish under-deducts every single sale,
- * silently. That is the same invisible failure BROKEN exists for, so it
- * gets its own list rather than hiding inside the tracked ones.
+ * Both kinds of BROKEN, which need different action from a manager:
+ * a recipe where SOME lines still deduct is quietly under-deducting the
+ * dead ones on every sale, while one where NONE do moves no stock at all.
  */
 function partiallyTracked(dishId) {
   const recipe = byDish.get(dishId) ?? [];
@@ -102,15 +103,18 @@ for (const d of buckets.TRACKED) {
   console.log(`  ${d.category} / ${d.name}: ${describe(d.id)}  → ${left} sellable${flags ? ` (${flags})` : ""}`);
 }
 
-const partial = buckets.TRACKED.filter((d) => partiallyTracked(d.id));
-if (partial.length > 0) {
+const underDeducting = buckets.BROKEN.filter((d) => partiallyTracked(d.id));
+const deductingNothing = buckets.BROKEN.filter((d) => !partiallyTracked(d.id));
+
+if (underDeducting.length > 0) {
   console.log("\nUNDER-DEDUCTING — part of the recipe points at a deactivated stock item");
-  for (const d of partial) console.log(`  ${d.category} / ${d.name}: ${describe(d.id)}`);
+  console.log("  (the rest still deducts, so this is invisible without looking)");
+  for (const d of underDeducting) console.log(`  ${d.category} / ${d.name}: ${describe(d.id)}`);
 }
 
-if (buckets.BROKEN.length > 0) {
+if (deductingNothing.length > 0) {
   console.log("\nBROKEN — looks linked, deducts nothing (reactivate or merge the stock item)");
-  for (const d of buckets.BROKEN) console.log(`  ${d.category} / ${d.name}: ${describe(d.id)}`);
+  for (const d of deductingNothing) console.log(`  ${d.category} / ${d.name}: ${describe(d.id)}`);
 }
 
 if (buckets.NOT_LINKED.length > 0) {
