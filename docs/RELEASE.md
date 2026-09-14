@@ -31,6 +31,8 @@ work.
 
 | 0.4.2 | Printers become stations. Adds a BILL role beside KOT/RECEIPT/ALL so a waiter station and a cashier station can each have their own printer, and replaces the old undefined printer lookup with deterministic chains — KOT: KOT>BILL>ALL, bill: BILL>RECEIPT>ALL, receipt/accountability/shift report: RECEIPT>ALL — ties broken oldest-first. Printer Settings becomes a list: add, edit, deactivate, remove, test print, role selector, and a live panel showing where each document would actually go. No schema change: Printer.type is plain TEXT, so a single ALL printer keeps behaving exactly as before. |
 
+| 0.4.3 | Every launch of the POS shortcut opens another POS window (launch four times, four POS screens) instead of only focusing the one already open. All windows run in the one app process and share its single embedded server and database — no second server, no separate database. Closing a window closes just that one; closing the last one stops the server as before. Each window now keeps its own sign-in (the desktop app stores the session per window), so different staff can be signed in to different windows without taking over each other's session; after installing, staff sign in once more. No schema change. |
+
 > **0.4.0 adds two database migrations** (`20260913090000_shortage_accountability`,
 > `20260913140000_shortage_recovery`). Unlike 0.3.0, rolling back from it needs a
 > database restore — see section 5, and take a backup immediately before installing.
