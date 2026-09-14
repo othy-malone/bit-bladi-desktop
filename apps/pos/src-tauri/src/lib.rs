@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use tauri::Manager;
 use tauri_plugin_shell::process::CommandChild;
@@ -553,6 +554,33 @@ async fn proxy_api_upload(req: ProxyUploadRequest) -> Result<ProxyResponse, Stri
     Ok(ProxyResponse { status, body })
 }
 
+/// Opens one more POS window in this already-running app — what every
+/// launch of the shortcut after the first one does. All windows share this
+/// process's single embedded server (and so the one database): a second
+/// app.exe would instead try to start its own server on the same port, and
+/// its orphan check would stop the first window's live one.
+fn open_pos_window(app: &tauri::AppHandle) {
+    static NEXT_WINDOW: AtomicUsize = AtomicUsize::new(2);
+    let Some(mut config) = app.config().app.windows.first().cloned() else {
+        log::error!("no window config found, could not open another POS window");
+        return;
+    };
+    // "pos-*" is granted the same capabilities as "main" (capabilities/default.json).
+    config.label = format!("pos-{}", NEXT_WINDOW.fetch_add(1, Ordering::Relaxed));
+    let app = app.clone();
+    // Built off the calling thread: the single-instance callback runs inside
+    // a Windows message handler, and building a webview there can deadlock.
+    tauri::async_runtime::spawn(async move {
+        match tauri::WebviewWindowBuilder::from_config(&app, &config).and_then(|builder| builder.build()) {
+            Ok(window) => {
+                log::info!("opened POS window {}", config.label);
+                let _ = window.set_focus();
+            }
+            Err(err) => log::error!("failed to open another POS window: {err}"),
+        }
+    });
+}
+
 fn kill_embedded_server(app_handle: &tauri::AppHandle) {
     if let Some(state) = app_handle.try_state::<ServerProcess>() {
         if let Some(child) = state.0.lock().unwrap().take() {
@@ -565,19 +593,14 @@ fn kill_embedded_server(app_handle: &tauri::AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        // Must be registered before any other plugin/setup: if another copy
-        // is already running, this hands off to it (focuses its window) and
-        // the whole rest of `run()` — including spawn_embedded_server, which
-        // would otherwise try to bind the same port a second time — never
-        // executes for this process. Matters once autostart is in the
-        // picture: without this, a user double-clicking the desktop icon
-        // after Windows already auto-launched the app at boot would spawn a
-        // second sidecar fighting the first for port 4317.
+        // Must be registered before any other plugin/setup. Launching the
+        // shortcut again while the app is running does not limit staff to
+        // one POS: the new launch hands off to the running app, which opens
+        // another POS window (open_pos_window), and then exits before the
+        // rest of `run()` — including spawn_embedded_server, which would
+        // otherwise start a second server fighting the first for port 4317.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
+            open_pos_window(app);
         }))
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -599,6 +622,14 @@ pub fn run() {
             // explicitly request exit right here, synchronously.
             if let tauri::WindowEvent::CloseRequested { .. } = event {
                 let app_handle = window.app_handle();
+                // Other POS windows still open: close just this one. They
+                // share the embedded server, so it must keep running.
+                // Destroyed from here because windows are not allowed to
+                // destroy themselves from JS (not in core:default).
+                if app_handle.webview_windows().keys().any(|label| label != window.label()) {
+                    let _ = window.destroy();
+                    return;
+                }
                 kill_embedded_server(app_handle);
                 app_handle.exit(0);
             }

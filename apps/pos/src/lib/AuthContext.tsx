@@ -1,20 +1,32 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import type { LoginResponseBody, PublicUser } from "@bit-bladi/types";
+import { isTauri } from "@tauri-apps/api/core";
 import { ApiError, apiRequest } from "./apiClient";
 
 const REFRESH_TOKEN_KEY = "bitbladi.refreshToken";
 const LAST_USER_ID_KEY = "bitbladi.lastUserId";
 
-// Whoever's session most recently ended involuntarily on this terminal (see
+// Where the session is kept. The desktop app can have several POS windows
+// open at once (each launch of the shortcut opens another), each signed in
+// as a different person — so the session lives per window (sessionStorage:
+// kept across a reload, gone when that window closes). One shared
+// localStorage key would let a login in one window replace every other
+// window's session at its next token refresh, and would sign a newly opened
+// window straight in as someone else. The browser build keeps localStorage.
+function sessionStore(): Storage {
+  return isTauri() ? sessionStorage : localStorage;
+}
+
+// Whoever's session most recently ended involuntarily in this window (see
 // clearSession below) -- LoginPage uses this to decide whether a stashed
 // `state.from` page (RequireAuth's redirect) belongs to the person now
 // logging in, or to someone else entirely. Deliberately a plain exported
-// function reading localStorage directly, not part of AuthContextValue --
+// function reading the session store directly, not part of AuthContextValue --
 // LoginPage needs this *before* the new session exists, so it can't come
 // from the context's own (about-to-change) user.
 export function getLastSessionUserId(): string | null {
-  return localStorage.getItem(LAST_USER_ID_KEY);
+  return sessionStore().getItem(LAST_USER_ID_KEY);
 }
 
 interface AuthContextValue {
@@ -62,18 +74,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const applySession = useCallback((data: LoginResponseBody & { refreshToken: string }) => {
     setUser(data.user);
     setAccessToken(data.accessToken);
-    localStorage.setItem(REFRESH_TOKEN_KEY, data.refreshToken);
+    sessionStore().setItem(REFRESH_TOKEN_KEY, data.refreshToken);
   }, []);
 
   const clearSession = useCallback(() => {
     // Record who this was *before* nulling it out -- see
     // getLastSessionUserId's doc comment for why LoginPage needs this.
     if (userRef.current) {
-      localStorage.setItem(LAST_USER_ID_KEY, userRef.current.id);
+      sessionStore().setItem(LAST_USER_ID_KEY, userRef.current.id);
     }
     setUser(null);
     setAccessToken(null);
-    localStorage.removeItem(REFRESH_TOKEN_KEY);
+    sessionStore().removeItem(REFRESH_TOKEN_KEY);
   }, []);
 
   // Restore a session on page load using the stored refresh token, so a
@@ -92,7 +104,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     hasAttemptedRestore.current = true;
 
-    const storedRefreshToken = localStorage.getItem(REFRESH_TOKEN_KEY);
+    const storedRefreshToken = sessionStore().getItem(REFRESH_TOKEN_KEY);
     if (!storedRefreshToken) {
       setIsLoading(false);
       return;
@@ -136,7 +148,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (refreshPromiseRef.current) {
       return refreshPromiseRef.current;
     }
-    const storedRefreshToken = localStorage.getItem(REFRESH_TOKEN_KEY);
+    const storedRefreshToken = sessionStore().getItem(REFRESH_TOKEN_KEY);
     if (!storedRefreshToken) {
       clearSession();
       return Promise.reject(new Error("No session to refresh"));
@@ -195,7 +207,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const logout = useCallback(async () => {
-    const storedRefreshToken = localStorage.getItem(REFRESH_TOKEN_KEY);
+    const storedRefreshToken = sessionStore().getItem(REFRESH_TOKEN_KEY);
     clearSession();
     if (storedRefreshToken) {
       await apiRequest("/auth/logout", { method: "POST", body: { refreshToken: storedRefreshToken } }).catch(
@@ -224,8 +236,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // No event.preventDefault() — the window closes immediately right
         // after this returns; it never waits on the revoke request below.
         .onCloseRequested(() => {
-          const storedRefreshToken = localStorage.getItem(REFRESH_TOKEN_KEY);
-          localStorage.removeItem(REFRESH_TOKEN_KEY);
+          const storedRefreshToken = sessionStore().getItem(REFRESH_TOKEN_KEY);
+          sessionStore().removeItem(REFRESH_TOKEN_KEY);
           if (storedRefreshToken) {
             // Best-effort — keepalive so the revoke isn't aborted mid-flight
             // by the window actually closing right after this fires.
