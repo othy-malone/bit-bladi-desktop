@@ -31,7 +31,9 @@ work.
 
 | 0.4.2 | Printers become stations. Adds a BILL role beside KOT/RECEIPT/ALL so a waiter station and a cashier station can each have their own printer, and replaces the old undefined printer lookup with deterministic chains — KOT: KOT>BILL>ALL, bill: BILL>RECEIPT>ALL, receipt/accountability/shift report: RECEIPT>ALL — ties broken oldest-first. Printer Settings becomes a list: add, edit, deactivate, remove, test print, role selector, and a live panel showing where each document would actually go. No schema change: Printer.type is plain TEXT, so a single ALL printer keeps behaving exactly as before. |
 
-| 0.4.3 | Every launch of the POS shortcut opens another POS window (launch four times, four POS screens) instead of only focusing the one already open. All windows run in the one app process and share its single embedded server and database — no second server, no separate database. Closing a window closes just that one; closing the last one stops the server as before. Each window now keeps its own sign-in (the desktop app stores the session per window), so different staff can be signed in to different windows without taking over each other's session; after installing, staff sign in once more. No schema change. |
+| 0.4.3 | Every launch of the POS shortcut opens another POS window (launch four times, four POS screens) instead of only focusing the one already open. All windows run in the one app process and share its single embedded server and database — no second server, no separate database. Closing a window closes just that one; closing the last one stops the server as before. Each window now keeps its own sign-in (the desktop app stores the session per window), so different staff can be signed in to different windows without taking over each other's session; after installing, staff sign in once more. No schema change. **Built and archived, never installed** — superseded by 0.4.4, which contains all of it. |
+
+| 0.4.4 | Everything in 0.4.3, plus: the sign-in screen waits for the POS service instead of failing. The login screen appears about a second after launch, but the embedded server needs 5–30 s to start (55 s measured on a cold start while Windows scanned new files), and a PIN typed into that gap got "Can't reach the POS service". Now a "Starting the POS..." card replaces the PIN pad until the service answers, sign-in opens by itself, and a sign-in that cannot reach the service returns to that card instead of the error. The Owner-setup check on a brand-new install also waits (asked too early, it showed the PIN pad instead of setup). The desktop app also revokes any sign-in token an older version left in the WebView's localStorage. No server or schema change. |
 
 > **0.4.0 adds two database migrations** (`20260913090000_shortage_accountability`,
 > `20260913140000_shortage_recovery`). Unlike 0.3.0, rolling back from it needs a
@@ -96,6 +98,13 @@ Never delete an archived installer that is, or was recently, installed.
    target folder, confirm nothing current references the extra files, and
    delete them with the POS closed. (Harmless when unreferenced, but they
    should not ship.)
+8. **Shortcuts:** the taskbar pin, Start menu and Desktop shortcuts must all
+   open `%LOCALAPPDATA%\Bit Bladi POS\app.exe`. Never pin or launch the
+   `app.exe` in the cargo target folder: it uses the same live database, so
+   nothing looks wrong, but staff then trade on whatever was built last —
+   untested and uninstalled — and it locks the next build. (Until 2026-09-15
+   the taskbar pin pointed at the build folder, which is how an uninstalled
+   0.4.3 build ran at the restaurant.)
 
 ## 5. Rolling back
 
