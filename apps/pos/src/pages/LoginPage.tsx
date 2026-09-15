@@ -50,6 +50,86 @@ function canReturnToPath(loggedInUser: PublicUser, path: string): boolean {
   return true;
 }
 
+// The POS service (in the desktop app, the server the app starts alongside
+// itself) needs a few seconds to start — up to a minute on a cold start,
+// e.g. right after the computer is switched on or the POS is updated, while
+// Windows scans its files — but this screen appears almost at once. Staff
+// typing a PIN into that gap only ever got "Can't reach the POS service".
+// So the PIN pad waits until the service answers, and shows that it is
+// starting meanwhile. Any HTTP answer counts: only "no connection at all"
+// means not ready.
+const SLOW_START_MS = 90_000;
+// Once reached in this window, a later visit to the login screen (after a
+// Log out) starts straight at the PIN pad instead of flashing the card.
+let serviceSeenReachable = false;
+
+function useServiceReachable() {
+  const [reachable, setReachable] = useState(serviceSeenReachable);
+  const [waitingSince, setWaitingSince] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (reachable) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = async () => {
+      try {
+        await apiRequest("/health");
+      } catch (err) {
+        if (err instanceof NetworkError) {
+          if (!cancelled) timer = setTimeout(check, 1000);
+          return;
+        }
+      }
+      serviceSeenReachable = true;
+      if (!cancelled) setReachable(true);
+    };
+    check();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [reachable]);
+
+  const markUnreachable = useCallback(() => {
+    serviceSeenReachable = false;
+    setWaitingSince(Date.now());
+    setReachable(false);
+  }, []);
+
+  return { reachable, waitingSince, markUnreachable };
+}
+
+function ServiceStartingCard() {
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setSlow(true), SLOW_START_MS);
+    return () => clearTimeout(timer);
+  }, []);
+
+  return (
+    <div
+      className="w-full max-w-lg animate-[fadeIn_0.3s_ease-out] rounded-2xl border border-white/30 bg-white/90 p-8 text-center shadow-2xl backdrop-blur-md"
+      role="status"
+      aria-live="polite"
+    >
+      <Brand />
+      <div className="mx-auto mb-4 h-8 w-8 animate-spin rounded-full border-4 border-soft-sage border-t-sage-green" />
+      <p className="text-lg font-semibold text-neutral-800">Starting the POS...</p>
+      {slow ? (
+        <p className="mt-2 text-sm text-neutral-600">
+          This is taking longer than usual. If this screen is still here in a few minutes, close the POS and
+          open it again.
+        </p>
+      ) : (
+        <p className="mt-2 text-sm text-neutral-600">
+          This takes a few seconds, or up to a minute just after the computer is switched on. Sign-in opens by
+          itself.
+        </p>
+      )}
+    </div>
+  );
+}
+
 function formatCountdown(seconds: number) {
   const m = Math.floor(seconds / 60);
   const s = seconds % 60;
@@ -84,7 +164,7 @@ function Brand() {
  * pad no longer signs in by itself after the 4th digit — staff press
  * "Sign in" (or Enter on a keyboard) when they've typed their PIN.
  */
-function PinSignIn() {
+function PinSignIn({ onServiceUnreachable }: { onServiceUnreachable: () => void }) {
   const { login } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
@@ -102,6 +182,12 @@ function PinSignIn() {
     },
     onError: (error) => {
       setPin("");
+      // The service went away (or was never up): wait for it again rather
+      // than leave staff retrying a PIN that cannot get through.
+      if (error instanceof NetworkError) {
+        onServiceUnreachable();
+        return;
+      }
       // Too many wrong PINs: the server says how long sign-in is paused.
       if (error instanceof ApiError && error.code === "RATE_LIMITED") {
         const seconds = Number(error.details?.retryAfterSeconds ?? 900);
@@ -338,9 +424,13 @@ function SetupOwnerCard() {
 
 export function LoginPage() {
   const { user } = useAuth();
+  const service = useServiceReachable();
   const setupStatus = useQuery({
     queryKey: ["auth", "setup-status"],
     queryFn: () => apiRequest<SetupStatusDto>("/auth/setup-status"),
+    // Asked only once the service answers — asked earlier, it failed during
+    // startup and a brand-new install showed the PIN pad instead of setup.
+    enabled: service.reachable,
     retry: 2,
     staleTime: Infinity,
   });
@@ -349,5 +439,21 @@ export function LoginPage() {
     return <Navigate to="/" replace />;
   }
 
-  return <LoginBackground>{setupStatus.data?.needsSetup ? <SetupOwnerCard /> : <PinSignIn />}</LoginBackground>;
+  if (!service.reachable) {
+    return (
+      <LoginBackground>
+        <ServiceStartingCard key={service.waitingSince} />
+      </LoginBackground>
+    );
+  }
+
+  return (
+    <LoginBackground>
+      {setupStatus.data?.needsSetup ? (
+        <SetupOwnerCard />
+      ) : (
+        <PinSignIn onServiceUnreachable={service.markUnreachable} />
+      )}
+    </LoginBackground>
+  );
 }

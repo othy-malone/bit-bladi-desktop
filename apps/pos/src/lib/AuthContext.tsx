@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import type { ReactNode } from "react";
 import type { LoginResponseBody, PublicUser } from "@bit-bladi/types";
 import { isTauri } from "@tauri-apps/api/core";
-import { ApiError, apiRequest } from "./apiClient";
+import { ApiError, NetworkError, apiRequest } from "./apiClient";
 
 const REFRESH_TOKEN_KEY = "bitbladi.refreshToken";
 const LAST_USER_ID_KEY = "bitbladi.lastUserId";
@@ -103,6 +103,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return;
     }
     hasAttemptedRestore.current = true;
+
+    // Before the session moved to per-window storage, the desktop app kept
+    // it in localStorage; a window that was force-closed or crashed left a
+    // still-valid refresh token there, which nothing reads any more. Revoke
+    // it and drop it — kept for the next launch only if the service can't
+    // be reached yet (it may still be starting).
+    if (isTauri()) {
+      const legacyRefreshToken = localStorage.getItem(REFRESH_TOKEN_KEY);
+      localStorage.removeItem(LAST_USER_ID_KEY);
+      if (legacyRefreshToken) {
+        apiRequest("/auth/logout", { method: "POST", body: { refreshToken: legacyRefreshToken } })
+          .then(() => localStorage.removeItem(REFRESH_TOKEN_KEY))
+          .catch((err) => {
+            if (!(err instanceof NetworkError)) localStorage.removeItem(REFRESH_TOKEN_KEY);
+          });
+      }
+    }
 
     const storedRefreshToken = sessionStore().getItem(REFRESH_TOKEN_KEY);
     if (!storedRefreshToken) {
