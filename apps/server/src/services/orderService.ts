@@ -7,6 +7,7 @@ import { recordAuditLog } from "./auditService.js";
 import { applySaleDeduction, assertStockForOrder, notifyStockChanged } from "./inventoryService.js";
 import { emitBroadcast, emitToRoles } from "../websocket/realtime.js";
 import { toKitchenOrderDto, toOrderDto, toTableDto } from "./mappers.js";
+import { ONLINE_TABLE_NUMBER, type OrderType } from "@bit-bladi/types";
 import { updatePrintStatus } from "../repositories/kitchenOrderRepository.js";
 import { getKotDocument } from "./documentService.js";
 import { printKitchenTicket } from "../printing/PrinterService.js";
@@ -20,18 +21,101 @@ async function nextCounterValue(tx: Prisma.TransactionClient, key: string): Prom
 }
 
 const ORDER_FOR_DTO_INCLUDE = { items: true, waiter: true, kitchenOrder: true } as const;
-const TABLE_WITH_ACTIVE_SESSION_INCLUDE = {
-  sessions: {
-    where: { closedAt: null },
-    include: {
-      billPrintedBy: true,
-      orders: {
-        include: { items: true, waiter: true, kitchenOrder: true },
-        orderBy: { createdAt: "asc" as const },
+
+/**
+ * The table plus exactly the one session this request is about.
+ *
+ * A dine-in table has at most one open session, so scoping by session id is
+ * the same set it always was. The ONLINE pseudo-table holds many open
+ * sessions at once (one per online order) — there, filtering to "all open
+ * sessions" and taking the first, as this used to, would hand the caller
+ * somebody else's order. Passing the session id makes the answer exact for
+ * both.
+ */
+function tableWithSessionInclude(sessionId: string) {
+  return {
+    sessions: {
+      where: { id: sessionId },
+      include: {
+        billPrintedBy: true,
+        orders: {
+          include: { items: true, waiter: true, kitchenOrder: true },
+          orderBy: { createdAt: "asc" as const },
+        },
       },
     },
-  },
-} as const;
+  } as const;
+}
+
+/**
+ * Finds — or opens — the session this order belongs to, and the table it
+ * hangs off. See createAndSendOrder's doc comment for the three ways a
+ * request names its target.
+ *
+ * Runs inside the caller's transaction on purpose: opening an online order's
+ * session and creating its first order have to be one atomic act, exactly as
+ * opening a dine-in table's session and its first order always were.
+ */
+async function resolveTarget(
+  tx: Prisma.TransactionClient,
+  input: CreateOrderInput,
+  waiterId: string
+) {
+  if (input.tableSessionId) {
+    const session = await tx.tableSession.findUnique({
+      where: { id: input.tableSessionId },
+      include: { table: true },
+    });
+    if (!session) {
+      throw AppError.notFound("Online order not found");
+    }
+    if (session.closedAt !== null) {
+      throw AppError.conflict("This online order has already been settled and closed");
+    }
+    return { table: session.table, session };
+  }
+
+  if (input.orderType === "ONLINE") {
+    // Upsert rather than a plain read so a database built with `prisma db
+    // push` behaves like one built from migrations, which insert this row —
+    // same reasoning as bootstrap/onlineOrders.ts.
+    const table = await tx.restaurantTable.upsert({
+      where: { number: ONLINE_TABLE_NUMBER },
+      update: {},
+      create: { number: ONLINE_TABLE_NUMBER, capacity: 0, kind: "ONLINE" },
+    });
+    // Always a NEW session: one session per online order, never a shared one.
+    const session = await tx.tableSession.create({
+      data: {
+        tableId: table.id,
+        openedById: waiterId,
+        customerName: input.onlineDetails?.customerName,
+        customerPhone: input.onlineDetails?.customerPhone,
+        deliveryAddress: input.onlineDetails?.deliveryAddress,
+        riderInfo: input.onlineDetails?.riderInfo,
+        deliveryNotes: input.onlineDetails?.deliveryNotes,
+      },
+    });
+    return { table, session };
+  }
+
+  const table = await tx.restaurantTable.findUnique({ where: { id: input.tableId! } });
+  if (!table) {
+    throw AppError.notFound("Table not found");
+  }
+  // The pseudo-table is reachable by id, but ordering "at" it as though it
+  // were a table would open a shared session that every online order then
+  // piled onto — the one thing this feature exists to prevent.
+  if (table.kind !== "DINE_IN") {
+    throw AppError.badRequest(
+      `${table.number} orders need orderType or an existing tableSessionId, not tableId`
+    );
+  }
+
+  let session = await tx.tableSession.findFirst({ where: { tableId: table.id, closedAt: null } });
+  session ??= await tx.tableSession.create({ data: { tableId: table.id, openedById: waiterId } });
+  return { table, session };
+}
 
 /**
  * Builds the cart into a real order and immediately sends it to the
@@ -58,6 +142,21 @@ const TABLE_WITH_ACTIVE_SESSION_INCLUDE = {
  * — replaying the same key returns the original order/table state instead
  * of charging the kitchen with a duplicate ticket (§ Order idempotency
  * gap-rectification pass, 2026-09-07).
+ *
+ * The request names its target exactly one of three ways (§ Online ordering,
+ * 2026-09-18 — see createOrderSchema, which enforces the "exactly one" part):
+ *
+ *   tableId        a dine-in table: reuse its one open session or open it.
+ *                  Unchanged from before this feature existed.
+ *   orderType      ONLINE: ALWAYS open a brand-new session, with its own
+ *                  order number and its own bill. Never reuse an open one —
+ *                  that is precisely what stops two simultaneous online
+ *                  orders merging onto one bill.
+ *   tableSessionId an existing online order: add another round to it, the
+ *                  way a second round on a dine-in table reuses its session.
+ *
+ * A takeaway is none of these: it is a dine-in-style sale of "Take Away"
+ * menu items, so it arrives here as an ordinary tableId order.
  */
 export async function createAndSendOrder(
   input: CreateOrderInput,
@@ -73,15 +172,18 @@ export async function createAndSendOrder(
       if (existing) {
         const fullTable = await tx.restaurantTable.findUniqueOrThrow({
           where: { id: existing.tableSession.table.id },
-          include: TABLE_WITH_ACTIVE_SESSION_INCLUDE,
+          include: tableWithSessionInclude(existing.tableSessionId),
         });
-        return { order: existing, kitchenOrder: existing.kitchenOrder, table: fullTable, tableWasAvailable: false, replayed: true as const };
+        return {
+          order: existing,
+          kitchenOrder: existing.kitchenOrder,
+          table: fullTable,
+          tableSessionId: existing.tableSessionId,
+          kind: existing.tableSession.table.kind as OrderType,
+          tableWasAvailable: false,
+          replayed: true as const,
+        };
       }
-    }
-
-    const table = await tx.restaurantTable.findUnique({ where: { id: input.tableId } });
-    if (!table) {
-      throw AppError.notFound("Table not found");
     }
 
     const businessDay = await tx.businessDay.findFirst({ where: { isClosed: false } });
@@ -89,8 +191,9 @@ export async function createAndSendOrder(
       throw AppError.conflict("No business day is open — ask a manager to open one before taking orders");
     }
 
-    let session = await tx.tableSession.findFirst({ where: { tableId: table.id, closedAt: null } });
-    session ??= await tx.tableSession.create({ data: { tableId: table.id, openedById: waiterId } });
+    const resolved = await resolveTarget(tx, input, waiterId);
+    const table = resolved.table;
+    const session = resolved.session;
 
     // The bill lock (§ product decision 2026-09-08): once the waiter's
     // pre-payment bill has been printed for this table's session
@@ -186,24 +289,29 @@ export async function createAndSendOrder(
     // Dishes with no linked stock item write nothing at all.
     const movedInventoryItemIds = await applySaleDeduction(tx, order, waiterId);
 
-    let updatedTable = table;
-    if (table.status === "AVAILABLE") {
-      updatedTable = await tx.restaurantTable.update({
-        where: { id: table.id },
-        data: { status: "OCCUPIED" },
-      });
+    // Only a real table has a floor status to flip. The ONLINE pseudo-table
+    // is an order-type launcher, not a place anyone sits: it must never read
+    // as OCCUPIED, or the floor grid, the cashier's table picker and the
+    // dashboard's "tables occupied" figure would all start counting delivery
+    // traffic as a busy dining room.
+    const isDineIn = table.kind === "DINE_IN";
+    const tableWasAvailable = isDineIn && table.status === "AVAILABLE";
+    if (tableWasAvailable) {
+      await tx.restaurantTable.update({ where: { id: table.id }, data: { status: "OCCUPIED" } });
     }
 
     const fullTable = await tx.restaurantTable.findUniqueOrThrow({
-      where: { id: updatedTable.id },
-      include: TABLE_WITH_ACTIVE_SESSION_INCLUDE,
+      where: { id: table.id },
+      include: tableWithSessionInclude(session.id),
     });
 
     return {
       order,
       kitchenOrder,
       table: fullTable,
-      tableWasAvailable: table.status === "AVAILABLE",
+      tableSessionId: session.id,
+      kind: table.kind as OrderType,
+      tableWasAvailable,
       movedInventoryItemIds,
       replayed: false as const,
     };
@@ -214,7 +322,12 @@ export async function createAndSendOrder(
     // exists and was already printed, audit-logged, and broadcast the first
     // time. Returning it again (instead of re-doing any of that) is exactly
     // what makes this safe to retry.
-    return { order: toOrderDto(committed.order), table: toTableDto(committed.table) };
+    return {
+      order: toOrderDto(committed.order),
+      table: toTableDto(committed.table),
+      tableSessionId: committed.tableSessionId,
+      kind: committed.kind,
+    };
   }
 
   await recordAuditLog({
@@ -271,7 +384,12 @@ export async function createAndSendOrder(
     notifyStockChanged(committed.movedInventoryItemIds);
   }
 
-  return { order: orderDto, table: tableDto };
+  return {
+    order: orderDto,
+    table: tableDto,
+    tableSessionId: committed.tableSessionId,
+    kind: committed.kind,
+  };
 }
 
 export async function getOrder(id: string) {
@@ -308,5 +426,11 @@ export async function findOrderByNumber(orderNumber: number) {
     order: toOrderDto(order),
     tableId: order.tableSession.table.id,
     tableNumber: order.tableSession.table.number,
+    // The exact session, not just the table. The ONLINE pseudo-table holds
+    // many open sessions at once, so the table id alone can no longer say
+    // which bill the cashier just searched for — this is what lets them open
+    // that one online order and nobody else's.
+    tableSessionId: order.tableSessionId,
+    kind: order.tableSession.table.kind as OrderType,
   };
 }

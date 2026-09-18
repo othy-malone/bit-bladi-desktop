@@ -48,8 +48,17 @@ describe("first run of a fresh install", () => {
   it("prepares tables and menu, but creates no account and writes no PIN anywhere", async () => {
     await runFirstRunSeedIfNeeded(db);
     expect(await db.user.count()).toBe(0);
-    expect(await db.restaurantTable.count()).toBe(8);
+    // Eight real dining tables to start with — counted by kind, because the
+    // seed also creates the ONLINE pseudo-table (§ Online ordering,
+    // 2026-09-18), which is an order-type launcher and not part of the floor
+    // plan. Asserting both separately is what keeps this test honest about
+    // which is which.
+    expect(await db.restaurantTable.count({ where: { kind: "DINE_IN" } })).toBe(8);
+    expect(await db.restaurantTable.count({ where: { kind: "ONLINE" } })).toBe(1);
     expect(await db.menuItem.count()).toBeGreaterThan(0);
+    // The "Paid Online" method comes with it; the three drawer methods are
+    // seeded as they always were.
+    expect(await db.paymentMethod.count()).toBe(4);
     expect(fs.readdirSync(dir).filter((f) => /pin/i.test(f))).toEqual([]);
   });
 

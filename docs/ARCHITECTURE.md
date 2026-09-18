@@ -344,6 +344,41 @@ Real-time events (Socket.IO, room-scoped by role/table so clients don't receive 
 
 Every POS screen falls back to polling (e.g. every 10s) if the socket disconnects, and shows a "Connection lost — reconnecting..." banner rather than silently going stale (§11, §33).
 
+### 7a. Online orders (2026-09-18)
+
+The same state machine, reached a different way. `RestaurantTable.kind` is
+`DINE_IN | ONLINE`, and one controlled pseudo-table (numbered `ONLINE`)
+carries online orders:
+
+```
+ONLINE tile ──(new order, add items, SEND ORDER)──> a NEW TableSession
+  ...then identical to dine-in: KOT ──> bill ──> cashier ──> payment
+
+The ONLINE pseudo-table holds MANY open sessions at once (one per order);
+a dine-in table still holds exactly one. Enforced in orderService AND
+by the TableSession_one_open_* triggers, which apply to DINE_IN only.
+
+It never enters OCCUPIED — it is a launcher, not a place.
+```
+
+There is deliberately no TAKEAWAY kind. A takeaway is sold as ordinary menu
+items ("Take Away Chicken", "Take Away Packaging") priced in Menu
+Management, so it is a normal order on a normal table and needs no order
+type, session rule or report category of its own.
+
+Because an online order is an ordinary `TableSession` on an ordinary
+`RestaurantTable`, `tableNumber` stayed non-null throughout and the KOT,
+bill and receipt print through exactly the same document builder. Nothing in
+printing, stock deduction, the bill lock, shifts, discrepancies or shortage
+accountability distinguishes an online order from a table.
+
+Online settlement uses a fourth `PaymentMethod` (`ONLINE`, "Paid Online")
+for money the delivery platform already collected. It is revenue — business
+day, daily summary, every sales report — but deliberately not one of the
+five reconciliation rails in `domain/paymentRails.ts`, because none of it
+ever reaches the drawer. `DRAWER_PAYMENT_METHOD_CODES` is the narrower set
+that expenses, withdrawals and shortage recoveries use.
+
 ---
 
 ## 8. Website Architecture

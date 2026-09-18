@@ -7,8 +7,10 @@ import type {
   CancellationStatus,
   DiscountType,
   ExpensePaymentMethod,
+  DrawerPaymentMethodCode,
   KitchenStatus,
   OrderStatus,
+  OrderType,
   PaymentMethodCode,
   PrinterConnectionType,
   PrinterType,
@@ -145,7 +147,7 @@ export interface ManagedCategoryDto {
 // ── Tables & Orders ──────────────────────────────────────────────────
 
 /** This build's version — shown by /health and in the release notes (docs/RELEASE.md). */
-export const APP_VERSION = "0.4.4";
+export const APP_VERSION = "0.5.0";
 
 /**
  * The most of one dish a single order line can ask for (production hardening
@@ -182,6 +184,29 @@ export interface OrderDto {
   kotPrintFailReason: string | null;
 }
 
+/**
+ * The live state of one session — a dine-in table's, or one online order's.
+ * Split out of TableDto so an online order, which has no physical table of
+ * its own, can carry exactly the same shape and drive the same order screen.
+ */
+export interface ActiveSessionDto {
+  id: string;
+  openedAt: string;
+  orders: OrderDto[];
+  billPrintedAt: string | null;
+  billPrintedByName: string | null;
+  billReprintCount: number;
+  billPrintFailedAt: string | null;
+  /** Why the most recent bill print attempt failed; null once it succeeds, or if it never failed. */
+  billPrintFailReason: string | null;
+  /** Optional online-order customer details — always null for dine-in. */
+  customerName: string | null;
+  customerPhone: string | null;
+  deliveryAddress: string | null;
+  riderInfo: string | null;
+  deliveryNotes: string | null;
+}
+
 export interface TableDto {
   id: string;
   number: string;
@@ -189,17 +214,41 @@ export interface TableDto {
   status: TableStatus;
   isActive: boolean;
   notes: string | null;
-  activeSession: {
-    id: string;
-    openedAt: string;
-    orders: OrderDto[];
-    billPrintedAt: string | null;
-    billPrintedByName: string | null;
-    billReprintCount: number;
-    billPrintFailedAt: string | null;
-    /** Why the most recent bill print attempt failed; null once it succeeds, or if it never failed. */
-    billPrintFailReason: string | null;
-  } | null;
+  /**
+   * DINE_IN for every real table. ONLINE marks the one controlled
+   * pseudo-table that carries online orders — hidden from the floor grid,
+   * and never OCCUPIED.
+   */
+  kind: OrderType;
+  activeSession: ActiveSessionDto | null;
+}
+
+/**
+ * One online order: its own session, its own bill, settled independently of
+ * every other online order. `tableId` is the shared ONLINE pseudo-table it
+ * hangs off, kept so it can reuse the table-shaped order screen and the
+ * printing path unchanged.
+ */
+export interface OnlineOrderDto {
+  sessionId: string;
+  tableId: string;
+  /** What prints as "Table:" — always "ONLINE". */
+  tableNumber: string;
+  session: ActiveSessionDto;
+}
+
+/** A row in the open-orders list behind the ONLINE tile. */
+export interface OnlineOrderSummaryDto {
+  sessionId: string;
+  orderNumbers: number[];
+  total: string;
+  customerName: string | null;
+  customerPhone: string | null;
+  deliveryAddress: string | null;
+  billPrintedAt: string | null;
+  billNumber: number | null;
+  waiterName: string | null;
+  openedAt: string;
 }
 
 export interface PrintBillResponseBody {
@@ -211,12 +260,26 @@ export interface PrintBillResponseBody {
 export interface CreateOrderResponseBody {
   order: OrderDto;
   table: TableDto;
+  /**
+   * The session the order landed on. Dine-in clients already knew it from
+   * `table.activeSession`; a brand-new online order does not — this is what
+   * the client navigates to once the first round is sent.
+   */
+  tableSessionId: string;
+  kind: OrderType;
 }
 
 export interface FindOrderByNumberResponseBody {
   order: OrderDto;
   tableId: string;
   tableNumber: string;
+  /**
+   * The exact session the order belongs to. The ONLINE pseudo-table holds
+   * many open sessions at once, so the table id alone can no longer identify
+   * which bill the cashier asked for.
+   */
+  tableSessionId: string;
+  kind: OrderType;
 }
 
 // ── Kitchen ──────────────────────────────────────────────────────────
@@ -312,6 +375,13 @@ export interface BillDto {
   billNumber: number;
   tableSessionId: string;
   tableNumber: string;
+  /**
+   * How this order reached the restaurant. The cashier screen uses it for
+   * one thing only: offering "Paid Online" on an online order and nowhere
+   * else, so that settlement can never be picked by accident on a bill whose
+   * money really is due at the counter.
+   */
+  kind: OrderType;
   /** The original waiter — the one who sent the table's first order. Never changes. */
   waiterId: string | null;
   waiterName: string | null;
@@ -363,6 +433,8 @@ export interface RefundRequestDto {
 export interface PendingPrintedBillRow {
   tableId: string;
   tableNumber: string;
+  /** Which bill route opens this row — a table's, or one online order's session. */
+  kind: OrderType;
   tableSessionId: string;
   billId: string | null;
   billNumber: number | null;
@@ -521,6 +593,13 @@ export interface BusinessDayDto {
   cashTotal: string | null;
   mpesaTotal: string | null;
   cardTotal: string | null;
+  /**
+   * Online orders the customer had already paid for on the platform. Part
+   * of grandTotal (it is real revenue) but never part of expectedCash —
+   * none of it arrives at the counter. Null on every day closed before
+   * Online ordering existed, which reads correctly as "no online sales".
+   */
+  onlineTotal: string | null;
   grandTotal: string | null;
   openingCash: string;
   expectedCash: string | null;
@@ -574,6 +653,14 @@ export interface PaymentReportRow {
   count: number;
 }
 
+/** Sales split by how the order reached the restaurant (§ Sales by Order Type). */
+export interface SalesByOrderTypeRow {
+  kind: OrderType;
+  label: string;
+  orderCount: number;
+  total: string;
+}
+
 export interface CancellationReportRow {
   orderNumber: number;
   tableNumber: string;
@@ -612,7 +699,7 @@ export interface CashWithdrawalDto {
   id: string;
   amount: string;
   /** Which of the 3 payment balances this was taken from — see PaymentBalancesDto. */
-  paymentMethod: PaymentMethodCode;
+  paymentMethod: DrawerPaymentMethodCode;
   reason: string;
   note: string | null;
   recordedByName: string;
@@ -1138,6 +1225,13 @@ export interface ShiftReportDto {
   mpesaSendMoney: string;
   mpesaPochi: string;
   cardSales: string;
+  /**
+   * Online orders settled on this shift that were already paid on the
+   * platform. Included in totalSales because the cashier really did ring
+   * them up, but excluded from every reconciliation rail — none of that
+   * money was ever in the drawer to count.
+   */
+  onlineSales: string;
   totalSales: string;
   paidOrders: number;
   cancelledOrders: number;

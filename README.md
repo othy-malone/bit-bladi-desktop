@@ -128,6 +128,61 @@ Based on real usage feedback after Phase 7:
 **Note on website imagery**: moot — see "Public website — not required"
 directly below.
 
+## Online ordering (2026-09-18)
+
+One new order type beside dine-in, added as an extension of the existing
+order/session/bill/payment machinery rather than a second one.
+
+**Take away is deliberately NOT an order type.** The restaurant sells
+takeaway food as ordinary menu items — "Take Away Chicken", "Take Away
+Packaging" — added and priced through Menu Management like any other dish.
+They already flow through the KOT, bill, receipt, stock deduction, payment
+and reports exactly like every other item, so they need no order type, no
+session rules and no report category of their own.
+
+**The model.** `RestaurantTable.kind` is `DINE_IN | ONLINE`, and one
+controlled pseudo-table — numbered `ONLINE` — carries the online orders. It
+is hidden from the floor grid and from table management, it never becomes
+`OCCUPIED`, and the dashboard's "tables occupied" figure ignores it. Because
+it is an ordinary `RestaurantTable` row, `tableNumber` stayed non-null
+everywhere: the KOT, bill and receipt print `Table: ONLINE` through exactly
+the same document builder, and no printing code changed at all.
+
+**One session per online order.** The one genuine rule change: the ONLINE
+pseudo-table holds *many* open `TableSession` rows at once, one per order,
+where a real table still holds one. That is what keeps two simultaneous
+online orders separate orders with separate bills. The database enforces it
+too — `20260918090000_add_online_orders` replaces the
+`TableSession_one_open_*` guards with versions that apply to `DINE_IN` only.
+
+**Routes.** `/online` lists the open online orders behind the tile,
+`/online/new` starts one, `/online/:sessionId` is that order's screen (the
+same component as a table's — see `useOrderTarget`), and
+`/bills/session/:sessionId` is its bill. An online order is created by
+sending its first order, exactly as a dine-in session is, so an abandoned
+cart leaves no empty session behind. "Find by order #" now returns the
+session id, so a cashier lands on the exact order, not the order type.
+
+Customer name, phone, delivery address, rider and notes are all optional and
+live on the session — a note on one order, not a customer system.
+
+**Online money.** A new `ONLINE` payment method ("Paid Online") records a
+sale the customer already paid for on a delivery platform. It is revenue —
+it counts in the business day (`BusinessDay.onlineTotal`), the daily summary
+and every sales report — but it is deliberately **not** one of the five
+reconciliation rails in `domain/paymentRails.ts`. No cash reaches the
+drawer, no M-Pesa message arrives, no card is swiped, so counting it would
+report the cashier short by exactly the online total at shift close. The
+cashier screen offers it on online orders only, and hides the counter rails
+there. Expenses and withdrawals stay on the three drawer methods
+(`DRAWER_PAYMENT_METHOD_CODES`).
+
+Everything else is untouched and shared: KOT printing and routing, the bill
+lock and manager-only reprint, stock deduction, shifts, discrepancies,
+shortage accountability and refunds all treat an online order as the
+ordinary sale it is. Manager → Reports gains a **Sales by Order Type** table
+with exactly two rows, Dine-In and Online.
+
 ## Menu ↔ stock linking (2026-09-12)
 
 Selling a dish has deducted stock since 2026-09-10 and cancelling has put

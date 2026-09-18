@@ -1,7 +1,7 @@
 import { z } from "zod";
 import {
   DISCREPANCY_ACCOUNTABILITY,
-  PAYMENT_METHOD_CODES,
+  DRAWER_PAYMENT_METHOD_CODES,
   SHORTAGE_RECOVERY_SOURCES,
 } from "@bit-bladi/types";
 
@@ -90,7 +90,9 @@ export const recordRecoverySchema = z
   .object({
     source: z.enum(SHORTAGE_RECOVERY_SOURCES),
     amount: z.number().positive(),
-    methodCode: z.enum(PAYMENT_METHOD_CODES),
+    // Money physically coming back in, so it is always on a drawer rail —
+    // never ONLINE, which nobody can hand over at the counter.
+    methodCode: z.enum(DRAWER_PAYMENT_METHOD_CODES),
     /** Required for RESPONSIBLE_PERSON, refused for CUSTOMER — see the refine below. */
     paidByUserId: z.string().uuid().optional(),
     channel: z.string().trim().max(60).optional(),

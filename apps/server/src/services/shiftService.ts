@@ -199,7 +199,16 @@ async function computeTotals(shift: { cashierId: string; openedAt: Date; closedA
   const mpesaPayments = payments.filter((p) => p.method.code === "MPESA");
   const mpesaTotal = mpesaPayments.reduce((sum, p) => sum + kept(p), 0);
 
-  const totalSales = cashSales + mpesaTotal + cardSales;
+  // Online orders the customer had already paid for on the platform. The
+  // loop above skipped them (railForPayment returns null for ONLINE) —
+  // deliberately, so they can never move expectedCash or make any rail
+  // look short. They are still sales this cashier rang up, so they are
+  // counted here and shown on the report as their own line.
+  const onlineSales = payments
+    .filter((p) => p.method.code === "ONLINE")
+    .reduce((sum, p) => sum + kept(p), 0);
+
+  const totalSales = cashSales + mpesaTotal + cardSales + onlineSales;
   const refundsTotal = completedRefunds.reduce((sum, r) => sum + Number(r.amount), 0);
   const expectedCash = Number(shift.openingCash) + cashSales - rails.get("CASH")!.refunds;
 
@@ -264,6 +273,7 @@ async function computeTotals(shift: { cashierId: string; openedAt: Date; closedA
     mpesaPochi,
     mpesaTotal,
     cardSales,
+    onlineSales,
     totalSales,
     refundsTotal,
     rails,
@@ -651,6 +661,7 @@ export async function getReport(shiftId: string, actor: ShiftActor): Promise<Shi
     mpesaSendMoney: totals.mpesaSendMoney.toFixed(2),
     mpesaPochi: totals.mpesaPochi.toFixed(2),
     cardSales: totals.cardSales.toFixed(2),
+    onlineSales: totals.onlineSales.toFixed(2),
     totalSales: totals.totalSales.toFixed(2),
     paidOrders: totals.paidOrders,
     cancelledOrders: totals.cancelledOrders,

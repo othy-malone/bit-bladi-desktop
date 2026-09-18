@@ -35,6 +35,17 @@ work.
 
 | 0.4.4 | Everything in 0.4.3, plus: the sign-in screen waits for the POS service instead of failing. The login screen appears about a second after launch, but the embedded server needs 5–30 s to start (55 s measured on a cold start while Windows scanned new files), and a PIN typed into that gap got "Can't reach the POS service". Now a "Starting the POS..." card replaces the PIN pad until the service answers, sign-in opens by itself, and a sign-in that cannot reach the service returns to that card instead of the error. The Owner-setup check on a brand-new install also waits (asked too early, it showed the PIN pad instead of setup). The desktop app also revokes any sign-in token an older version left in the WebView's localStorage. No server or schema change. |
 
+| 0.5.0 | Everything in 0.4.4, plus **Online ordering**. A new Online tile beside the tables opens its own list of open online orders; each one is its own session, order number and bill, so several online orders can run at once without ever merging. Optional customer name, phone, delivery address, rider and notes live on the order. Settlement adds a fourth payment method, "Paid Online", for money the delivery platform already collected: it counts as revenue in the business day, the daily summary and every sales report, but is deliberately on no reconciliation rail, so it can never inflate expected cash or create an M-Pesa/card shortage at shift close. Manager → Reports gains **Sales by Order Type** (Dine-In / Online). Take away is NOT an order type — it is sold as ordinary menu items ("Take Away Chicken", "Take Away Packaging") priced in Menu Management, which already flow through the KOT, bill, receipt, stock and reconciliation like any other item. Dine-in is unchanged; KOT/bill/receipt printing, the bill lock and manager-only reprint, stock deduction, shifts, discrepancies and shortage accountability all treat an online order as the ordinary sale it is. |
+
+> **0.5.0 adds one database migration**
+> (`20260918090000_add_online_orders`). It is additive only —
+> `ALTER TABLE ... ADD COLUMN` plus the ONLINE pseudo-table and the
+> "Paid Online" payment method — and it replaces the two
+> `TableSession_one_open_*` guards with versions scoped to `DINE_IN`, so the
+> ONLINE pseudo-table can hold one open session per order. Rolling back from
+> it needs a database restore — see section 5, and take a backup immediately
+> before installing.
+
 > **0.4.0 adds two database migrations** (`20260913090000_shortage_accountability`,
 > `20260913140000_shortage_recovery`). Unlike 0.3.0, rolling back from it needs a
 > database restore — see section 5, and take a backup immediately before installing.

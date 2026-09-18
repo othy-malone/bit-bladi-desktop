@@ -57,6 +57,8 @@ const PAYMENT_METHODS = [
   { code: "CASH", label: "Cash" },
   { code: "MPESA", label: "M-Pesa" },
   { code: "CARD", label: "Card" },
+  // Already paid on the delivery platform — revenue, never drawer money.
+  { code: "ONLINE", label: "Paid Online" },
 ];
 
 async function main() {

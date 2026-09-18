@@ -33,6 +33,7 @@ import type {
 } from "@prisma/client";
 import type { Prisma } from "@prisma/client";
 import type {
+  ActiveSessionDto,
   BillDto,
   BillStatus,
   BusinessDayDto,
@@ -56,7 +57,9 @@ import type {
   MenuItemDto,
   OrderDto,
   OrderItemDto,
+  DrawerPaymentMethodCode,
   OrderStatus,
+  OrderType,
   PaymentDiscrepancyDto,
   PaymentDto,
   PaymentMethodCode,
@@ -76,6 +79,8 @@ import type {
   ShortageRecoveryDto,
   ShortageRecoverySource,
   ShortageStage,
+  OnlineOrderDto,
+  OnlineOrderSummaryDto,
   ShortageWriteOffDto,
   TableDto,
   TableStatus,
@@ -199,9 +204,37 @@ export function toOrderDto(order: OrderWithRelations): OrderDto {
   };
 }
 
-type TableWithRelations = RestaurantTable & {
-  sessions: (TableSession & { orders: OrderWithRelations[]; billPrintedBy: User | null })[];
+type SessionWithRelations = TableSession & {
+  orders: OrderWithRelations[];
+  billPrintedBy: User | null;
 };
+
+type TableWithRelations = RestaurantTable & {
+  sessions: SessionWithRelations[];
+};
+
+/**
+ * One live session, whether it belongs to a dine-in table or to an online
+ * order. Shared by both so an online order drives the same order screen as a
+ * table, with no second shape to keep in step.
+ */
+export function toActiveSessionDto(session: SessionWithRelations): ActiveSessionDto {
+  return {
+    id: session.id,
+    openedAt: session.openedAt.toISOString(),
+    orders: session.orders.map(toOrderDto),
+    billPrintedAt: session.billPrintedAt ? session.billPrintedAt.toISOString() : null,
+    billPrintedByName: session.billPrintedBy?.name ?? null,
+    billReprintCount: session.billReprintCount,
+    billPrintFailedAt: session.billPrintFailedAt ? session.billPrintFailedAt.toISOString() : null,
+    billPrintFailReason: session.billPrintFailReason,
+    customerName: session.customerName,
+    customerPhone: session.customerPhone,
+    deliveryAddress: session.deliveryAddress,
+    riderInfo: session.riderInfo,
+    deliveryNotes: session.deliveryNotes,
+  };
+}
 
 export function toTableDto(table: TableWithRelations): TableDto {
   const activeSession = table.sessions[0];
@@ -212,18 +245,44 @@ export function toTableDto(table: TableWithRelations): TableDto {
     status: table.status as TableStatus,
     isActive: table.isActive,
     notes: table.notes,
-    activeSession: activeSession
-      ? {
-          id: activeSession.id,
-          openedAt: activeSession.openedAt.toISOString(),
-          orders: activeSession.orders.map(toOrderDto),
-          billPrintedAt: activeSession.billPrintedAt ? activeSession.billPrintedAt.toISOString() : null,
-          billPrintedByName: activeSession.billPrintedBy?.name ?? null,
-          billReprintCount: activeSession.billReprintCount,
-          billPrintFailedAt: activeSession.billPrintFailedAt ? activeSession.billPrintFailedAt.toISOString() : null,
-          billPrintFailReason: activeSession.billPrintFailReason,
-        }
-      : null,
+    kind: table.kind as OrderType,
+    activeSession: activeSession ? toActiveSessionDto(activeSession) : null,
+  };
+}
+
+/** One online order, shaped so the order screen can drive it like a table. */
+export function toOnlineOrderDto(
+  session: SessionWithRelations & { table: RestaurantTable }
+): OnlineOrderDto {
+  return {
+    sessionId: session.id,
+    tableId: session.table.id,
+    tableNumber: session.table.number,
+    session: toActiveSessionDto(session),
+  };
+}
+
+/**
+ * A row in the open-orders list behind the ONLINE tile. Cancelled/voided
+ * orders are excluded from the total for the same reason
+ * billService.recomputeBillTotal excludes them — they are still on the order
+ * for transparency but nothing is owed for them.
+ */
+export function toOnlineOrderSummaryDto(
+  session: SessionWithRelations & { bills: { billNumber: number }[] }
+): OnlineOrderSummaryDto {
+  const liveOrders = session.orders.filter((o) => o.status !== "CANCELLED" && o.status !== "VOIDED");
+  return {
+    sessionId: session.id,
+    orderNumbers: session.orders.map((o) => o.orderNumber),
+    total: liveOrders.reduce((sum, o) => sum + Number(o.total), 0).toFixed(2),
+    customerName: session.customerName,
+    customerPhone: session.customerPhone,
+    deliveryAddress: session.deliveryAddress,
+    billPrintedAt: session.billPrintedAt ? session.billPrintedAt.toISOString() : null,
+    billNumber: session.bills[0]?.billNumber ?? session.billNumber,
+    waiterName: session.orders[0]?.waiter.name ?? null,
+    openedAt: session.openedAt.toISOString(),
   };
 }
 
@@ -287,6 +346,7 @@ export function toBusinessDayDto(day: BusinessDay & { openedBy: User; closedBy: 
     cashTotal: day.cashTotal ? day.cashTotal.toString() : null,
     mpesaTotal: day.mpesaTotal ? day.mpesaTotal.toString() : null,
     cardTotal: day.cardTotal ? day.cardTotal.toString() : null,
+    onlineTotal: day.onlineTotal ? day.onlineTotal.toString() : null,
     grandTotal: day.grandTotal ? day.grandTotal.toString() : null,
     openingCash: day.openingCash.toString(),
     expectedCash: day.expectedCash ? day.expectedCash.toString() : null,
@@ -324,7 +384,7 @@ export function toCashWithdrawalDto(
   return {
     id: withdrawal.id,
     amount: withdrawal.amount.toString(),
-    paymentMethod: withdrawal.paymentMethod as PaymentMethodCode,
+    paymentMethod: withdrawal.paymentMethod as DrawerPaymentMethodCode,
     reason: withdrawal.reason,
     note: withdrawal.note,
     recordedByName: withdrawal.recordedBy.name,
@@ -814,6 +874,7 @@ export function toBillDto(bill: BillWithRelations): BillDto {
     billNumber: bill.billNumber,
     tableSessionId: bill.tableSessionId,
     tableNumber: bill.tableSession.table.number,
+    kind: bill.tableSession.table.kind as OrderType,
     waiterId: waiter?.id ?? null,
     waiterName: waiter?.name ?? null,
     status: bill.status as BillStatus,

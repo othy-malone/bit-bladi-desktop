@@ -1,9 +1,21 @@
 import { z } from "zod";
 import { PAYMENT_METHOD_CODES } from "@bit-bladi/types";
 
-export const createBillSchema = z.object({
-  tableId: z.string().uuid(),
-});
+/**
+ * A cashier opens a bill either for a dine-in table (unchanged — the table
+ * has exactly one open session) or for one online order by its session id.
+ * The ONLINE pseudo-table holds many open sessions at once, so its table id
+ * alone cannot say which bill is meant; exactly one of the two is required.
+ */
+export const createBillSchema = z
+  .object({
+    tableId: z.string().uuid().optional(),
+    tableSessionId: z.string().uuid().optional(),
+  })
+  .refine((data) => [data.tableId, data.tableSessionId].filter(Boolean).length === 1, {
+    message: "A bill needs exactly one of tableId or tableSessionId",
+    path: ["tableId"],
+  });
 
 export const recordPaymentSchema = z
   .object({

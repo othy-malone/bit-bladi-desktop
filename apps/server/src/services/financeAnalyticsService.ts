@@ -2,13 +2,13 @@ import { prisma } from "../lib/prisma.js";
 import * as businessDayRepository from "../repositories/businessDayRepository.js";
 import { periodRangeFor } from "../domain/periodRanges.js";
 import { moneyReceivedByMethod } from "./paymentTotals.js";
-import { PAYMENT_METHOD_CODES } from "@bit-bladi/types";
+import { DRAWER_PAYMENT_METHOD_CODES, PAYMENT_METHOD_CODES } from "@bit-bladi/types";
 import type {
   AnalyticsPeriod,
   CashBalanceDto,
   ExpenseAnalyticsDto,
   PaymentBalancesDto,
-  PaymentMethodCode,
+  DrawerPaymentMethodCode,
   SalesAnalyticsDto,
 } from "@bit-bladi/types";
 
@@ -238,21 +238,24 @@ export async function paymentBalances(): Promise<PaymentBalancesDto> {
   const expenses = await prisma.expense.findMany({ where: { voidedAt: null } });
   const withdrawals = await prisma.cashWithdrawal.findMany({ where: { voidedAt: null } });
 
-  const balances: Record<PaymentMethodCode, number> = {
+  // Only the three rails the business actually holds money in. Online
+  // sales are revenue but never a balance the restaurant can spend from or
+  // count — the delivery platform holds that money, not the till.
+  const balances: Record<DrawerPaymentMethodCode, number> = {
     CASH: money.CASH.net,
     MPESA: money.MPESA.net,
     CARD: money.CARD.net,
   };
   for (const expense of expenses) {
-    const code = expense.paymentMethod as PaymentMethodCode;
+    const code = expense.paymentMethod as DrawerPaymentMethodCode;
     if (code in balances) balances[code] -= Number(expense.amount);
   }
   for (const withdrawal of withdrawals) {
-    const code = withdrawal.paymentMethod as PaymentMethodCode;
+    const code = withdrawal.paymentMethod as DrawerPaymentMethodCode;
     if (code in balances) balances[code] -= Number(withdrawal.amount);
   }
 
-  const total = PAYMENT_METHOD_CODES.reduce((sum, code) => sum + balances[code], 0);
+  const total = DRAWER_PAYMENT_METHOD_CODES.reduce((sum, code) => sum + balances[code], 0);
 
   return {
     cash: balances.CASH.toFixed(2),

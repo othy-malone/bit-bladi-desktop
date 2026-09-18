@@ -4,7 +4,13 @@ import { AppError } from "../lib/AppError.js";
 import * as billRepository from "../repositories/billRepository.js";
 import { originalWaiter, toBillDto } from "./mappers.js";
 import { sumNetPayments } from "../domain/paymentMath.js";
-import type { BillLedgerRow, BillStatus, PaymentMethodCode, PendingPrintedBillRow } from "@bit-bladi/types";
+import type {
+  BillLedgerRow,
+  BillStatus,
+  OrderType,
+  PaymentMethodCode,
+  PendingPrintedBillRow,
+} from "@bit-bladi/types";
 
 const BILLABLE_ORDER_STATUSES = ["SUBMITTED", "PREPARING", "READY", "SERVED", "PARTIALLY_PAID"];
 
@@ -36,10 +42,35 @@ export async function getOrCreateBillForTable(tableId: string, cashierId: string
   if (!table) {
     throw AppError.notFound("Table not found");
   }
+  // The ONLINE pseudo-table has many open sessions at once, so "the open
+  // session on this table" is not a question with one answer — the cashier
+  // has to name the order (§ Online ordering).
+  if (table.kind !== "DINE_IN") {
+    throw AppError.badRequest(`${table.number} bills are per order — open them by tableSessionId`);
+  }
 
   const session = await prisma.tableSession.findFirst({ where: { tableId, closedAt: null } });
   if (!session) {
     throw AppError.conflict("This table has no open orders to bill");
+  }
+  return getOrCreateBillForSession(session.id, cashierId);
+}
+
+/**
+ * The same thing, addressed by session: one dine-in table's session, or one
+ * online order. This is where the work actually happens —
+ * getOrCreateBillForTable is the dine-in shorthand that resolves a table to
+ * its single open session first. Splitting it this way is what lets an
+ * online order reuse the bill, payment, receipt and accountability path
+ * byte-for-byte instead of growing a parallel one.
+ */
+export async function getOrCreateBillForSession(tableSessionId: string, cashierId: string) {
+  const session = await prisma.tableSession.findUnique({ where: { id: tableSessionId } });
+  if (!session) {
+    throw AppError.notFound("Session not found");
+  }
+  if (session.closedAt !== null) {
+    throw AppError.conflict("This session has already been settled and closed");
   }
 
   let bill = await billRepository.findBillForSession(session.id);
@@ -61,6 +92,7 @@ export async function getOrCreateBillForTable(tableId: string, cashierId: string
   if (!bill && eligibleOrders.length === 0) {
     throw AppError.conflict("This table has no open orders to bill");
   }
+
 
   if (!bill) {
     try {
@@ -167,6 +199,7 @@ export async function listPendingPrintedBills(filter: { waiterId?: string } = {}
     rows.push({
       tableId: session.tableId,
       tableNumber: session.table.number,
+      kind: session.table.kind as OrderType,
       tableSessionId: session.id,
       billId: bill?.id ?? null,
       billNumber: bill?.billNumber ?? null,

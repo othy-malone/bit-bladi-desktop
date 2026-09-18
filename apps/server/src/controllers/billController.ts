@@ -4,7 +4,11 @@ import type { CreateBillInput } from "@bit-bladi/validation";
 
 export async function createBillHandler(req: Request, res: Response) {
   const input = req.body as CreateBillInput;
-  const bill = await billService.getOrCreateBillForTable(input.tableId, req.user!.id);
+  // Exactly one of the two is present (createBillSchema): a dine-in table,
+  // or one online order by its session.
+  const bill = input.tableSessionId
+    ? await billService.getOrCreateBillForSession(input.tableSessionId, req.user!.id)
+    : await billService.getOrCreateBillForTable(input.tableId!, req.user!.id);
   res.status(201).json({ data: { bill } });
 }
 

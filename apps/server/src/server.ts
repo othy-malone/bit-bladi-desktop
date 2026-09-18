@@ -7,6 +7,8 @@ import { logger } from "./lib/logger.js";
 import { ensureDefaultCategories } from "./services/expenseService.js";
 import { ensureDefaultCategories as ensureDefaultInventoryCategories } from "./services/inventoryService.js";
 import { startBackupScheduler } from "./services/backupService.js";
+import { ensureOnlineOrderRecords } from "./bootstrap/onlineOrders.js";
+import { prisma } from "./lib/prisma.js";
 
 const app = createApp();
 const httpServer = createServer(app);
@@ -17,6 +19,10 @@ setIo(initSocketServer(httpServer));
 // unlike firstRunSeed, which only ever runs once, on a totally empty DB.
 await ensureDefaultCategories();
 await ensureDefaultInventoryCategories();
+// Same reasoning: the ONLINE pseudo-table and the "Paid Online" payment
+// method must exist on an install that merely upgraded into this feature,
+// not only on a freshly migrated one.
+await ensureOnlineOrderRecords(prisma);
 
 const onListening = () => {
   logger.info(`Bit Bladi server listening on ${env.HOST ?? "0.0.0.0"}:${env.PORT}`);

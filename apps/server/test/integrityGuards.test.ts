@@ -51,6 +51,13 @@ const EXPECTED_TRIGGERS = [
   "ShortageRecovery_source_check_update",
   "ShortageWriteOff_amount_check_insert",
   "ShortageWriteOff_amount_check_update",
+  // Online ordering (2026-09-18): RestaurantTable.kind is plain TEXT like
+  // every other status column here. The two TableSession_one_open guards
+  // above are still listed unchanged — that migration replaces them in
+  // place, keeping the names, so the one-open-session rule still applies to
+  // a dine-in table and deliberately does not to the ONLINE pseudo-table.
+  "RestaurantTable_kind_check_insert",
+  "RestaurantTable_kind_check_update",
 ];
 
 let dir: string;
@@ -162,6 +169,30 @@ describe("database integrity guards", () => {
     await refused(db.tableSession.update({ where: { id: first.id }, data: { closedAt: null } }));
     expect(await db.tableSession.count({ where: { tableId, closedAt: null } })).toBe(1);
     await db.tableSession.update({ where: { id: second.id }, data: { closedAt: new Date() } });
+  });
+
+  it("allow many open sessions on the ONLINE pseudo-table", async () => {
+    // The mirror image of the test above, and the reason that guard had to
+    // change: the ONLINE pseudo-table exists precisely to carry one open
+    // session per online order, so two simultaneous online orders never
+    // merge onto one bill. 20260918090000_add_online_orders seeds this row.
+    const pseudo = await db.restaurantTable.findUniqueOrThrow({ where: { number: "ONLINE" } });
+    const first = await db.tableSession.create({ data: { tableId: pseudo.id, openedById: ownerId } });
+    const second = await db.tableSession.create({ data: { tableId: pseudo.id, openedById: ownerId } });
+    expect(await db.tableSession.count({ where: { tableId: pseudo.id, closedAt: null } })).toBe(2);
+
+    await db.tableSession.update({ where: { id: first.id }, data: { closedAt: new Date() } });
+    await db.tableSession.update({ where: { id: second.id }, data: { closedAt: new Date() } });
+  });
+
+  it("refuse an unknown RestaurantTable.kind", async () => {
+    // TAKEAWAY is deliberately not a kind — a takeaway is an ordinary menu
+    // item, not an order type — so the guard rejects it like any other
+    // unknown value.
+    for (const kind of ["TAKEAWAY", "DELIVERY"]) {
+      await refused(db.restaurantTable.create({ data: { number: `GUARD-${kind}`, capacity: 2, kind } }));
+      expect(await db.restaurantTable.count({ where: { number: `GUARD-${kind}` } })).toBe(0);
+    }
   });
 
   it("refuse impossible payment amounts", async () => {

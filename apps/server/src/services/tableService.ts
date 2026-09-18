@@ -132,9 +132,37 @@ export async function printBill(
   if (!table) {
     throw AppError.notFound("Table not found");
   }
+  // The ONLINE pseudo-table carries many open orders at once — "print this
+  // table's bill" has no single answer there, so it is printed by session.
+  if (table.kind !== "DINE_IN") {
+    throw AppError.badRequest(`${table.number} bills are printed per order, by session`);
+  }
 
-  const session = await prisma.tableSession.findFirst({
-    where: { tableId, closedAt: null },
+  const open = await prisma.tableSession.findFirst({ where: { tableId, closedAt: null }, select: { id: true } });
+  if (!open) {
+    throw AppError.notFound("This table has no open session");
+  }
+
+  const result = await printBillForSession(open.id, actor, reprint, reason, ctx);
+  const updatedTable = await findTableById(tableId);
+  return { success: result.success, reason: result.reason, table: toTableDto(updatedTable!) };
+}
+
+/**
+ * The bill print itself, addressed by session — one dine-in table's session
+ * or one online order. Every rule above (first print silent, reprint needs
+ * BILL_REPRINT plus a reason, Bill # reserved once, honest print-failure
+ * tracking) applies identically: an online order's bill is a bill.
+ */
+export async function printBillForSession(
+  tableSessionId: string,
+  actor: { id: string; role: Role },
+  reprint: boolean,
+  reason: string | undefined,
+  ctx: RequestContext
+) {
+  const session = await prisma.tableSession.findUnique({
+    where: { id: tableSessionId },
     include: {
       orders: {
         where: { status: { notIn: ["CANCELLED", "VOIDED"] } },
@@ -143,7 +171,7 @@ export async function printBill(
       },
     },
   });
-  if (!session) {
+  if (!session || session.closedAt !== null) {
     throw AppError.notFound("This table has no open session");
   }
   if (session.orders.length === 0) {
@@ -230,6 +258,5 @@ export async function printBill(
       : { billPrintFailedAt: new Date(), billPrintFailReason: printResult.reason ?? "Unknown printer error" },
   });
 
-  const updatedTable = await findTableById(tableId);
-  return { success: printResult.success, reason: printResult.reason ?? null, table: toTableDto(updatedTable!) };
+  return { success: printResult.success, reason: printResult.reason ?? null };
 }

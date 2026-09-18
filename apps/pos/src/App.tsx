@@ -15,6 +15,9 @@ const TableOrderPage = lazy(() =>
   import("./pages/TableOrderPage").then((m) => ({ default: m.TableOrderPage }))
 );
 const BillPage = lazy(() => import("./pages/BillPage").then((m) => ({ default: m.BillPage })));
+const OnlineOrdersPage = lazy(() =>
+  import("./pages/OnlineOrdersPage").then((m) => ({ default: m.OnlineOrdersPage }))
+);
 const ManagerDashboardPage = lazy(() =>
   import("./pages/manager/ManagerDashboardPage").then((m) => ({ default: m.ManagerDashboardPage }))
 );
@@ -103,6 +106,44 @@ export function App() {
             element={
               <Protected>
                 <TableOrderPage />
+              </Protected>
+            }
+          />
+          {/* Online orders. The order screen is the same component as a
+              table's — see useOrderTarget — and an online order's bill is
+              keyed by session because the ONLINE pseudo-table carries many
+              open orders at once. "/online/new" is a static segment, which
+              React Router ranks above "/online/:sessionId", so "new" is
+              never read as a session id. */}
+          <Route
+            path="/online"
+            element={
+              <Protected>
+                <OnlineOrdersPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/online/new"
+            element={
+              <Protected>
+                <TableOrderPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/online/:sessionId"
+            element={
+              <Protected>
+                <TableOrderPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/bills/session/:sessionId"
+            element={
+              <Protected>
+                <BillPage />
               </Protected>
             }
           />

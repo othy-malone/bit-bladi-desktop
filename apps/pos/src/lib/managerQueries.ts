@@ -27,6 +27,7 @@ import type {
   PaymentReportRow,
   PrinterDto,
   ProductReportRow,
+  SalesByOrderTypeRow,
   PublicUser,
   RefundRequestDto,
   RefundStatus,
@@ -321,6 +322,15 @@ export function usePaymentReportQuery() {
   return useQuery({
     queryKey: ["reports", "payments"],
     queryFn: () => request<PaymentReportRow[]>("/reports/payments"),
+  });
+}
+
+/** Sales split by Dine-In / Online for the open business day. */
+export function useSalesByOrderTypeQuery() {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["reports", "order-types"],
+    queryFn: () => request<SalesByOrderTypeRow[]>("/reports/order-types"),
   });
 }
 

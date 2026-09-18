@@ -21,6 +21,8 @@ import type {
   ShiftBalanceDto,
   ShiftDto,
   ShiftReportDto,
+  OnlineOrderDto,
+  OnlineOrderSummaryDto,
   TableDto,
   UnconfirmedPaymentDto,
   VoidPaymentResponseBody,
@@ -28,6 +30,7 @@ import type {
 import type {
   CloseShiftInput,
   CreateOrderInput,
+  OnlineOrderDetailsInput,
   OpenShiftInput,
   RecordPaymentInput,
   RequestRefundInput,
@@ -50,6 +53,62 @@ export function useTableQuery(tableId: string) {
     queryKey: ["tables", tableId],
     queryFn: () => request<TableDto>(`/tables/${tableId}`),
     enabled: Boolean(tableId),
+  });
+}
+
+// ── Online orders ────────────────────────────────────────────────────
+//
+// An online order is a session on the ONLINE pseudo-table, so everything
+// here is keyed by session id, never table id: unlike a real table, that
+// pseudo-table carries many open orders at once.
+
+export function useOnlineOrdersQuery(enabled = true) {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["online-orders"],
+    queryFn: () => request<OnlineOrderSummaryDto[]>("/online-orders"),
+    enabled,
+    refetchInterval: 15_000, // same fallback cadence as the tables grid
+  });
+}
+
+export function useOnlineOrderQuery(sessionId: string | null) {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["online-orders", sessionId],
+    queryFn: () => request<OnlineOrderDto>(`/online-orders/${sessionId}`),
+    enabled: Boolean(sessionId),
+  });
+}
+
+export function useUpdateOnlineOrderMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ sessionId, details }: { sessionId: string; details: OnlineOrderDetailsInput }) =>
+      request<OnlineOrderDto>(`/online-orders/${sessionId}`, { method: "PATCH", body: details }),
+    onSuccess: (data) => {
+      queryClient.setQueryData(["online-orders", data.sessionId], data);
+      queryClient.invalidateQueries({ queryKey: ["online-orders"] });
+    },
+  });
+}
+
+/** The waiter's Print Bill for one online order — the table version, by session. */
+export function usePrintOnlineOrderBillMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ sessionId, reprint, reason }: { sessionId: string; reprint?: boolean; reason?: string }) =>
+      request<{ success: boolean; reason: string | null; onlineOrder: OnlineOrderDto }>(
+        `/online-orders/${sessionId}/bill/print`,
+        { method: "POST", body: { reprint: Boolean(reprint), reason } }
+      ),
+    onSuccess: (data) => {
+      queryClient.setQueryData(["online-orders", data.onlineOrder.sessionId], data.onlineOrder);
+      queryClient.invalidateQueries({ queryKey: ["online-orders"] });
+      queryClient.invalidateQueries({ queryKey: ["documents"] });
+    },
   });
 }
 
@@ -96,7 +155,13 @@ export function useCreateOrderMutation() {
       request<CreateOrderResponseBody>("/orders", { method: "POST", body: input }),
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["tables"] });
-      queryClient.setQueryData(["tables", data.table.id], data.table);
+      if (data.kind === "DINE_IN") {
+        queryClient.setQueryData(["tables", data.table.id], data.table);
+      } else {
+        // An online order's screen reads from the online-orders cache, and
+        // the list behind the tile has just gained an order (or a round).
+        queryClient.invalidateQueries({ queryKey: ["online-orders"] });
+      }
     },
   });
 }
@@ -146,11 +211,16 @@ export function useFindOrderByNumberMutation() {
   });
 }
 
+/**
+ * Opens (or re-reads) the bill for a dine-in table or one online order.
+ * Exactly one of the two is sent — the server rejects both or neither, since
+ * the ONLINE pseudo-table's id cannot identify a single order.
+ */
 export function useOpenBillMutation() {
   const request = useAuthedRequest();
   return useMutation({
-    mutationFn: (tableId: string) =>
-      request<CreateBillResponseBody>("/bills", { method: "POST", body: { tableId } }),
+    mutationFn: (target: { tableId: string } | { tableSessionId: string }) =>
+      request<CreateBillResponseBody>("/bills", { method: "POST", body: target }),
   });
 }
 

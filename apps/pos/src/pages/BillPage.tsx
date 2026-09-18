@@ -6,6 +6,7 @@ import {
   hasPermission,
   moneyToDisplayNumber,
   type DiscountType,
+  type OrderType,
   type PaymentMethodCode,
 } from "@bit-bladi/types";
 import { Button, StatusBadge } from "@bit-bladi/ui";
@@ -31,6 +32,7 @@ const METHOD_LABELS: Record<PaymentMethodCode, string> = {
   CASH: "Cash",
   MPESA: "M-Pesa",
   CARD: "Card",
+  ONLINE: "Paid Online",
 };
 
 /**
@@ -75,7 +77,26 @@ const PAYMENT_OPTIONS: PaymentOption[] = [
   { key: "MPESA_SEND", methodCode: "MPESA", channel: "M-Pesa Send Money", label: "Send Money" },
   { key: "MPESA_POCHI", methodCode: "MPESA", channel: "M-Pesa Pochi la Biashara", label: "Pochi" },
   { key: "CARD", methodCode: "CARD", channel: null, label: "Card" },
+  // Online orders only (see availableOptions below). The customer already
+  // paid the delivery platform, so this records the sale without ever
+  // claiming money arrived at the counter — it is on no reconciliation rail,
+  // so it can't inflate expected cash or create an M-Pesa/card shortage
+  // (domain/paymentRails.ts).
+  { key: "ONLINE", methodCode: "ONLINE", channel: null, label: "Paid Online" },
 ];
+
+/**
+ * "Paid Online" is offered on an online order and nowhere else, and the
+ * three counter rails are hidden there: an online order's money is with the
+ * platform, so ringing it up as cash would put a real shortage in the drawer
+ * at close. The server does not depend on this — any method is accepted on
+ * any bill — it is here so the wrong button is never within reach in the
+ * first place.
+ */
+function availableOptions(kind: OrderType | undefined): PaymentOption[] {
+  if (kind === "ONLINE") return PAYMENT_OPTIONS.filter((o) => o.key === "ONLINE");
+  return PAYMENT_OPTIONS.filter((o) => o.key !== "ONLINE");
+}
 
 const NON_DISCOUNTABLE_STATUSES = new Set(["PAID", "CANCELLED", "VOIDED"]);
 
@@ -351,7 +372,12 @@ function RefundControls({ payment, refunds, canRequest }: { payment: PaymentDto;
 }
 
 export function BillPage() {
-  const { id: tableId } = useParams<{ id: string }>();
+  // /bills/:id settles a dine-in table (unchanged), /bills/session/:sessionId
+  // settles one online order. An online order needs its own route because
+  // the ONLINE pseudo-table it hangs off carries many open sessions at once,
+  // so a table id can no longer name a single bill.
+  const { id: tableId, sessionId } = useParams<{ id?: string; sessionId?: string }>();
+  const target = sessionId ? { tableSessionId: sessionId } : tableId ? { tableId } : null;
   const navigate = useNavigate();
   const { user } = useAuth();
   const canApplyDiscounts = user?.role === "MANAGER" || user?.role === "OWNER";
@@ -387,11 +413,17 @@ export function BillPage() {
   // billService), but there's no reason to fire the redundant request.
   const hasOpenedBill = useRef(false);
   useEffect(() => {
-    if (!tableId || hasOpenedBill.current || !canSettle) return;
+    if (!target || hasOpenedBill.current || !canSettle) return;
     hasOpenedBill.current = true;
-    openBill.mutate(tableId, { onSuccess: (data) => setBillId(data.bill.id) });
+    openBill.mutate(target, { onSuccess: (data) => setBillId(data.bill.id) });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tableId, canSettle]);
+  }, [tableId, sessionId, canSettle]);
+
+  // An online order offers only "Paid Online", so the default selection
+  // (Cash) has to move with it or the first tap would be on a hidden button.
+  useEffect(() => {
+    if (bill.data?.kind === "ONLINE") setSelectedOptionKey("ONLINE");
+  }, [bill.data?.kind]);
 
   useEffect(() => {
     if (!bill.data) return;
@@ -428,14 +460,16 @@ export function BillPage() {
     bill.data ? (
       <>
         <span className="text-neutral-400">/</span>
-        <span className="font-medium text-neutral-700">Table {bill.data.tableNumber}</span>
+        <span className="font-medium text-neutral-700">
+          {bill.data.kind === "DINE_IN" ? `Table ${bill.data.tableNumber}` : bill.data.tableNumber}
+        </span>
         <StatusBadge status={bill.data.status} />
       </>
     ) : null
   );
 
   if (!canSettle) {
-    return <Navigate to={tableId ? `/tables/${tableId}` : "/"} replace />;
+    return <Navigate to={sessionId ? `/online/${sessionId}` : tableId ? `/tables/${tableId}` : "/"} replace />;
   }
 
   if (openBill.isPending || bill.isLoading) {
@@ -455,6 +489,7 @@ export function BillPage() {
   }
 
   const billData = bill.data;
+  const paymentOptions = availableOptions(billData.kind);
   const isSettled = billData.status === "PAID";
   const isVoided = billData.status === "VOIDED";
   const billNotYetPrinted = !billData.billPrintedAt;
@@ -592,7 +627,11 @@ export function BillPage() {
           </div>
         ) : isSettled ? (
           <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-emerald-800">
-            <p className="mb-3 font-medium">Bill settled. The table is now available.</p>
+            <p className="mb-3 font-medium">
+              {billData.kind === "ONLINE"
+                ? "Bill settled. This online order is closed."
+                : "Bill settled. The table is now available."}
+            </p>
             {billData.payments.map(
               (payment) =>
                 payment.receipt && (
@@ -650,7 +689,7 @@ export function BillPage() {
 
             <label className="mb-1 block text-sm font-medium">Payment Method</label>
             <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
-              {PAYMENT_OPTIONS.map((option) => (
+              {paymentOptions.map((option) => (
                 <button
                   key={option.key}
                   onClick={() => setSelectedOptionKey(option.key)}
@@ -711,9 +750,13 @@ export function BillPage() {
         )}
       </div>
       {preview?.kind === "RECEIPT" && <ReceiptPreview receiptId={preview.receiptId} onBack={() => setPreview(null)} />}
-      {/* Read-only here: printing the bill stays the waiter's audited Print Bill on the table screen. */}
-      {preview?.kind === "BILL" && tableId && (
-        <DocumentPreviewOverlay kind="BILL" path={`/documents/bills/table/${tableId}`} onBack={() => setPreview(null)} />
+      {/* Read-only here: printing the bill stays the waiter's audited Print Bill on the order screen. */}
+      {preview?.kind === "BILL" && target && (
+        <DocumentPreviewOverlay
+          kind="BILL"
+          path={sessionId ? `/documents/bills/session/${sessionId}` : `/documents/bills/table/${tableId}`}
+          onBack={() => setPreview(null)}
+        />
       )}
     </PageContainer>
   );

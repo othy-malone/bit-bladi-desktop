@@ -319,6 +319,9 @@ function ClosedShiftPanel({
           <p>M-Pesa Send Money: {formatMoney(data.mpesaSendMoney)}</p>
           <p>M-Pesa Pochi: {formatMoney(data.mpesaPochi)}</p>
           <p>Card Sales: {formatMoney(data.cardSales)}</p>
+          {Number(data.onlineSales) > 0 && (
+            <p>Paid Online: {formatMoney(data.onlineSales)} (not in drawer)</p>
+          )}
           <p className="font-semibold">Total Sales: {formatMoney(data.totalSales)}</p>
           {Number(data.refundsTotal) > 0 && <p>Refunds paid out: {formatMoney(data.refundsTotal)}</p>}
           <p>Cash Difference: {formatMoney(data.shift.cashDifference ?? "0")}</p>

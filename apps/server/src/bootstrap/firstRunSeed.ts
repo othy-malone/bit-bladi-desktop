@@ -1,4 +1,5 @@
 import type { PrismaClient } from "@prisma/client";
+import { ensureOnlineOrderRecords } from "./onlineOrders.js";
 
 const TABLES = [
   { number: "T01", capacity: 2 },
@@ -39,6 +40,9 @@ const PAYMENT_METHODS = [
   { code: "CASH", label: "Cash" },
   { code: "MPESA", label: "M-Pesa" },
   { code: "CARD", label: "Card" },
+  // An online order the customer already paid for on the delivery platform.
+  // Revenue, but never money in the drawer — see domain/paymentRails.ts.
+  { code: "ONLINE", label: "Paid Online" },
 ];
 
 /**
@@ -67,6 +71,11 @@ export async function runFirstRunSeedIfNeeded(prisma: PrismaClient): Promise<voi
       create: { number: t.number, capacity: t.capacity },
     });
   }
+
+  // The ONLINE pseudo-table and payment method. Also ensured on every
+  // server start (bootstrap/onlineOrders.ts) so an existing install gets
+  // them too — this only covers a brand-new one.
+  await ensureOnlineOrderRecords(prisma);
 
   let sortOrder = 0;
   for (const [categoryName, items] of Object.entries(MENU)) {

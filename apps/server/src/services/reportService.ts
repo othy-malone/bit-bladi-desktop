@@ -4,14 +4,16 @@ import * as cancellationRepository from "../repositories/cancellationRepository.
 import { toBusinessDayDto } from "./mappers.js";
 import { moneyReceivedByMethod } from "./paymentTotals.js";
 import { netPaymentAmount } from "../domain/paymentMath.js";
-import { PAYMENT_METHOD_CODES } from "@bit-bladi/types";
+import { ORDER_TYPE_LABELS, ORDER_TYPES, PAYMENT_METHOD_CODES } from "@bit-bladi/types";
 import type {
   CancellationReportRow,
   CancellationStatus,
   DailySummaryDto,
+  OrderType,
   PaymentMethodCode,
   PaymentReportRow,
   ProductReportRow,
+  SalesByOrderTypeRow,
   StaffReportRow,
 } from "@bit-bladi/types";
 
@@ -36,7 +38,12 @@ export async function dailySummary(): Promise<DailySummaryDto> {
   // never the tendered amount (a KES 800 bill paid with 1,000 is an 800 sale).
   const money = await moneyReceivedByMethod({ gte: from });
   const pendingCancellations = await prisma.cancellationRequest.count({ where: { status: "PENDING" } });
-  const tablesOccupied = await prisma.restaurantTable.count({ where: { status: "OCCUPIED" } });
+  // Real tables only. The ONLINE pseudo-table never goes OCCUPIED
+  // (orderService), but scoping the count makes that a property of the query
+  // rather than something this figure has to trust.
+  const tablesOccupied = await prisma.restaurantTable.count({
+    where: { status: "OCCUPIED", kind: "DINE_IN" },
+  });
 
   const totalSales = money.total.net;
   const cancelledOrders = orders.filter((o) => o.status === "CANCELLED").length;
@@ -144,6 +151,51 @@ export async function paymentReport(): Promise<PaymentReportRow[]> {
     methodCode,
     total: money[methodCode].net.toString(),
     count: money[methodCode].count,
+  }));
+}
+
+/**
+ * Sales split by how the order reached the restaurant — Dine-In vs Online,
+ * the only two order types that exist (§ Sales by Order Type). Computed from
+ * the orders in the current business day — the same accrual basis
+ * productReport and staffReport already use — so adding it changes no
+ * existing total anywhere: it is a new way of grouping numbers that were
+ * always there, not a new number.
+ *
+ * Takeaway is deliberately NOT a category here. A takeaway is sold as
+ * ordinary "Take Away ..." menu items on an ordinary order, so it already
+ * appears in the Product Report by item and inside whichever order type it
+ * was rung up under — inventing a third bucket for it would double-count
+ * the same sale in two different ways.
+ *
+ * Cancelled and voided orders are excluded, exactly as they are from a
+ * bill's total: they are history, not sales.
+ */
+export async function salesByOrderType(): Promise<SalesByOrderTypeRow[]> {
+  const { day } = await currentWindow();
+  const orders = day
+    ? await prisma.order.findMany({
+        where: { businessDayId: day.id, status: { notIn: ["CANCELLED", "VOIDED"] } },
+        include: { tableSession: { include: { table: { select: { kind: true } } } } },
+      })
+    : [];
+
+  const totals = new Map<OrderType, { orderCount: number; total: number }>(
+    ORDER_TYPES.map((kind) => [kind, { orderCount: 0, total: 0 }])
+  );
+  for (const order of orders) {
+    const kind = order.tableSession.table.kind as OrderType;
+    const bucket = totals.get(kind);
+    if (!bucket) continue;
+    bucket.orderCount += 1;
+    bucket.total += Number(order.total);
+  }
+
+  return ORDER_TYPES.map((kind) => ({
+    kind,
+    label: ORDER_TYPE_LABELS[kind],
+    orderCount: totals.get(kind)!.orderCount,
+    total: totals.get(kind)!.total.toFixed(2),
   }));
 }
 

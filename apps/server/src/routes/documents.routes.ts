@@ -24,6 +24,13 @@ router.get(
   requireRole("OWNER", "MANAGER", "CASHIER", "WAITER"),
   asyncHandler(documentController.getBillDocumentHandler)
 );
+// The same bill preview for one online order, same roles.
+router.get(
+  "/bills/session/:sessionId",
+  requireAuth,
+  requireRole("OWNER", "MANAGER", "CASHIER", "WAITER"),
+  asyncHandler(documentController.getSessionBillDocumentHandler)
+);
 // The shortage/accountability form: whoever can print it (the cashier
 // prints it, a manager reprints it for the meeting).
 router.get(

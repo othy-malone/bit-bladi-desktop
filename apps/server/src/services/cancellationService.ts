@@ -65,10 +65,14 @@ async function freeTableIfSessionFullyResolved(orderId: string, actorId: string,
   if (session.closedAt) return;
 
   await prisma.tableSession.update({ where: { id: session.id }, data: { closedAt: new Date() } });
-  const table = await prisma.restaurantTable.update({
-    where: { id: session.tableId },
-    data: { status: "AVAILABLE" },
-  });
+  // Closing the session is what actually resolves a fully-cancelled order;
+  // the status flip only means anything for a real table. The ONLINE
+  // pseudo-table is never OCCUPIED and may still be carrying other live
+  // orders, so it is left exactly as it was.
+  const table = await prisma.restaurantTable.findUniqueOrThrow({ where: { id: session.tableId } });
+  if (table.kind === "DINE_IN") {
+    await prisma.restaurantTable.update({ where: { id: table.id }, data: { status: "AVAILABLE" } });
+  }
 
   await recordAuditLog({
     userId: actorId,

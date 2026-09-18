@@ -102,10 +102,16 @@ export async function recordPayment(input: RecordPaymentInput, cashierId: string
       await tx.bill.update({ where: { id: bill.id }, data: { status: "PAID" } });
       await tx.order.updateMany({ where: { id: { in: orderIds } }, data: { status: "PAID" } });
       await tx.tableSession.update({ where: { id: bill.tableSessionId }, data: { closedAt: new Date() } });
-      await tx.restaurantTable.update({
-        where: { id: bill.tableSession.table.id },
-        data: { status: "AVAILABLE" },
-      });
+      // Only a real table has a floor status to release. The ONLINE
+      // pseudo-table is never OCCUPIED in the first place, and it may still
+      // have other orders open — freeing "the table" would be meaningless at
+      // best and misleading at worst.
+      if (bill.tableSession.table.kind === "DINE_IN") {
+        await tx.restaurantTable.update({
+          where: { id: bill.tableSession.table.id },
+          data: { status: "AVAILABLE" },
+        });
+      }
     } else {
       await tx.order.updateMany({ where: { id: { in: orderIds } }, data: { status: "PARTIALLY_PAID" } });
     }
@@ -249,12 +255,21 @@ export async function voidPayment(paymentId: string, reason: string, actor: { id
         const stillFullyPaid = balance <= 0;
 
         if (wasFullyPaid && !stillFullyPaid) {
+          const isDineIn = bill.tableSession.table.kind === "DINE_IN";
           // Reopening the table's old session must never create a second open
           // session if new customers are already seated there (the database
           // refuses that too — see the integrity_guards migration).
-          const newerOpenSession = await tx.tableSession.findFirst({
-            where: { tableId: bill.tableSession.table.id, closedAt: null, id: { not: bill.tableSessionId } },
-          });
+          //
+          // Only a real table, though: the ONLINE pseudo-table is MEANT to
+          // carry several open sessions at once, so its other live orders are
+          // not "new customers at this table" and must not block a cashier
+          // from correcting one order's payment. The database guard makes the
+          // same distinction, for the same reason.
+          const newerOpenSession = isDineIn
+            ? await tx.tableSession.findFirst({
+                where: { tableId: bill.tableSession.table.id, closedAt: null, id: { not: bill.tableSessionId } },
+              })
+            : null;
           if (newerOpenSession) {
             throw AppError.conflict(
               "This table already has new customers. Settle or clear that table first, then void this payment."
@@ -266,10 +281,12 @@ export async function voidPayment(paymentId: string, reason: string, actor: { id
             data: { status: remainingPaid > 0 ? "PARTIALLY_PAID" : "SERVED" },
           });
           await tx.tableSession.update({ where: { id: bill.tableSessionId }, data: { closedAt: null } });
-          await tx.restaurantTable.update({
-            where: { id: bill.tableSession.table.id },
-            data: { status: "OCCUPIED" },
-          });
+          if (isDineIn) {
+            await tx.restaurantTable.update({
+              where: { id: bill.tableSession.table.id },
+              data: { status: "OCCUPIED" },
+            });
+          }
         } else if (!wasFullyPaid) {
           // Was already OPEN (a partial payment being corrected) — orders
           // never left PARTIALLY_PAID/SERVED, only the paid-so-far figure

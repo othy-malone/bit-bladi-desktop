@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useReducer, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { MAX_ORDER_ITEM_QUANTITY, formatMoney, hasPermission, moneyToDisplayNumber } from "@bit-bladi/types";
-import type { MenuItemDto, OrderDto } from "@bit-bladi/types";
+import type { ActiveSessionDto, MenuItemDto, OrderDto } from "@bit-bladi/types";
+import type { OnlineOrderDetailsInput } from "@bit-bladi/validation";
 import { Button, StatusBadge } from "@bit-bladi/ui";
 import { PageContainer } from "../components/PageContainer";
 import { CategoryGlyph } from "../components/CategoryGlyph";
@@ -14,9 +15,11 @@ import {
   useMenuAvailabilityQuery,
   useMenuQuery,
   usePrintBillMutation,
+  usePrintOnlineOrderBillMutation,
   useRetryKotPrintMutation,
-  useTableQuery,
+  useUpdateOnlineOrderMutation,
 } from "../lib/queries";
+import { useOrderScreen, useOrderTarget } from "../lib/useOrderTarget";
 import { useSocket } from "../lib/useSocket";
 import { useRequestCancellationMutation } from "../lib/managerQueries";
 import { cartReducer, type CartLine } from "../lib/cartReducer";
@@ -164,9 +167,8 @@ function KotPreview({ order, canRetry, onBack }: { order: OrderDto; canRetry: bo
 }
 
 /** Cancellation is manager-side only — a manager cancels the order directly, no separate approval step. */
-function CancelControl({ orderId, tableId }: { orderId: string; tableId: string }) {
+function CancelControl({ orderId, onCancelled }: { orderId: string; onCancelled: () => void }) {
   const cancelOrder = useRequestCancellationMutation();
-  const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
   const [reason, setReason] = useState("");
 
@@ -196,7 +198,7 @@ function CancelControl({ orderId, tableId }: { orderId: string; tableId: string 
               {
                 onSuccess: () => {
                   setOpen(false);
-                  queryClient.invalidateQueries({ queryKey: ["tables", tableId] });
+                  onCancelled();
                 },
               }
             )
@@ -322,7 +324,8 @@ function BillReprintPanel({
  * plain "click to print" flow above never did and still doesn't need to.
  */
 function PrintBillControl({
-  tableId,
+  target,
+  billDocumentPath,
   billPrintedAt,
   billPrintedByName,
   billPrintFailedAt,
@@ -331,7 +334,9 @@ function PrintBillControl({
   canReprint,
   onSettle,
 }: {
-  tableId: string;
+  /** Which bill to print — a dine-in table, or one online order by session. */
+  target: { tableId: string } | { sessionId: string };
+  billDocumentPath: string;
   billPrintedAt: string | null;
   billPrintedByName: string | null;
   billPrintFailedAt: string | null;
@@ -340,12 +345,20 @@ function PrintBillControl({
   canReprint: boolean;
   onSettle: () => void;
 }) {
-  const printBill = usePrintBillMutation();
+  // Two mutations, one of which is used — a table's Print Bill and an online
+  // order's are the same audited server action reached by two routes
+  // (tableService.printBill / printBillForSession), so the screen picks the
+  // matching one and everything below stays identical.
+  const printTableBill = usePrintBillMutation();
+  const printOnlineBill = usePrintOnlineOrderBillMutation();
+  const printBill = "sessionId" in target ? printOnlineBill : printTableBill;
   const [showReprintPanel, setShowReprintPanel] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
 
   function handlePrint(reprint: boolean, reason?: string) {
-    printBill.mutate({ tableId, reprint, reason }, { onSuccess: () => setShowReprintPanel(false) });
+    const done = { onSuccess: () => setShowReprintPanel(false) };
+    if ("sessionId" in target) printOnlineBill.mutate({ sessionId: target.sessionId, reprint, reason }, done);
+    else printTableBill.mutate({ tableId: target.tableId, reprint, reason }, done);
   }
 
   const requestError = printBill.isError
@@ -372,7 +385,7 @@ function PrintBillControl({
   const preview = showPreview && (
     <DocumentPreviewOverlay
       kind="BILL"
-      path={`/documents/bills/table/${tableId}`}
+      path={billDocumentPath}
       onBack={() => setShowPreview(false)}
       onPrint={billPrintedAt ? undefined : () => handlePrint(false)}
       printing={printBill.isPending}
@@ -451,8 +464,125 @@ function PrintBillControl({
   );
 }
 
+/**
+ * The optional online-order customer details, on the session itself.
+ *
+ * Every field is optional and nothing here can change what is owed, so it
+ * stays editable after the bill is printed — the bill lock exists to stop
+ * the money changing (§ bill lock), and a rider's name is not money.
+ *
+ * Before the session exists (NEW_ONLINE) there is nothing to save to yet, so
+ * the fields are held as a draft and travel with the first order. Once it
+ * exists they are saved with an explicit Save, so a half-typed phone number
+ * is never written on every keystroke.
+ */
+function OnlineDetailsPanel({
+  sessionId,
+  session,
+  draft,
+  onDraftChange,
+  canEdit,
+}: {
+  sessionId: string | null;
+  session: ActiveSessionDto | null;
+  draft: OnlineOrderDetailsInput;
+  onDraftChange: (details: OnlineOrderDetailsInput) => void;
+  canEdit: boolean;
+}) {
+  const updateOnlineOrder = useUpdateOnlineOrderMutation();
+  const [open, setOpen] = useState(!sessionId);
+
+  // Saved values win once the session exists; the draft is only the
+  // not-yet-created case.
+  const value: OnlineOrderDetailsInput = sessionId
+    ? {
+        customerName: draft.customerName ?? session?.customerName ?? undefined,
+        customerPhone: draft.customerPhone ?? session?.customerPhone ?? undefined,
+        deliveryAddress: draft.deliveryAddress ?? session?.deliveryAddress ?? undefined,
+        riderInfo: draft.riderInfo ?? session?.riderInfo ?? undefined,
+        deliveryNotes: draft.deliveryNotes ?? session?.deliveryNotes ?? undefined,
+      }
+    : draft;
+
+  const fields: { key: keyof OnlineOrderDetailsInput; label: string; type?: string }[] = [
+    { key: "customerName", label: "Customer name" },
+    { key: "customerPhone", label: "Phone", type: "tel" },
+    { key: "deliveryAddress", label: "Delivery address" },
+    { key: "riderInfo", label: "Rider" },
+    { key: "deliveryNotes", label: "Notes" },
+  ];
+
+  const summary = [value.customerName, value.customerPhone, value.deliveryAddress]
+    .filter(Boolean)
+    .join(" · ");
+
+  if (!open) {
+    return (
+      <div className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-soft-sage bg-white p-3 text-sm shadow-sm">
+        <span className="truncate text-neutral-600">{summary || "No customer details (optional)"}</span>
+        {canEdit && (
+          <button className="shrink-0 text-sage-green underline" onClick={() => setOpen(true)}>
+            {summary ? "Edit" : "Add details"}
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="mb-4 rounded-lg border border-soft-sage bg-white p-4 shadow-sm">
+      <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">
+        Customer details (optional)
+      </h2>
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        {fields.map((field) => (
+          <label key={field.key} className="text-sm">
+            <span className="mb-1 block text-neutral-500">{field.label}</span>
+            <input
+              type={field.type ?? "text"}
+              value={value[field.key] ?? ""}
+              disabled={!canEdit}
+              onChange={(e) =>
+                onDraftChange({ ...value, ...({ [field.key]: e.target.value } as OnlineOrderDetailsInput) })
+              }
+              className="min-h-11 w-full rounded-lg border border-soft-sage px-3 py-2 focus:outline-none focus:ring-2 focus:ring-sage-green disabled:bg-neutral-50"
+            />
+          </label>
+        ))}
+      </div>
+      <div className="mt-3 flex items-center gap-3">
+        {sessionId && canEdit && (
+          <Button
+            variant="secondary"
+            disabled={updateOnlineOrder.isPending}
+            onClick={() =>
+              updateOnlineOrder.mutate({ sessionId, details: value }, { onSuccess: () => setOpen(false) })
+            }
+          >
+            {updateOnlineOrder.isPending ? "Saving..." : "Save details"}
+          </Button>
+        )}
+        <button className="text-sm text-neutral-500 underline" onClick={() => setOpen(false)}>
+          {sessionId ? "Close" : "Done"}
+        </button>
+      </div>
+      {updateOnlineOrder.isError && (
+        <p className="mt-2 text-sm text-red-700" role="alert">
+          {updateOnlineOrder.error instanceof ApiError
+            ? updateOnlineOrder.error.message
+            : "Couldn't save the details."}
+        </p>
+      )}
+    </div>
+  );
+}
+
 export function TableOrderPage() {
-  const { id } = useParams<{ id: string }>();
+  // One screen, three targets: a dine-in table, an existing online order, or
+  // an online order about to be created by this very order (see
+  // useOrderTarget). Everything below reads `screen`, never the route.
+  const target = useOrderTarget();
+  const screen = useOrderScreen(target);
   const navigate = useNavigate();
   const { user } = useAuth();
   const canCancel = user?.role === "MANAGER" || user?.role === "OWNER";
@@ -463,7 +593,6 @@ export function TableOrderPage() {
   // cashier — matches ROLE_PERMISSIONS.SETTLE_PAYMENT server-side, which a
   // waiter now gets a 403 from regardless of what this page shows them.
   const canSettle = hasPermission(user?.role, "SETTLE_PAYMENT");
-  const table = useTableQuery(id!);
   const menu = useMenuQuery();
   const availability = useMenuAvailabilityQuery(canOrder);
   const createOrder = useCreateOrderMutation();
@@ -484,11 +613,35 @@ export function TableOrderPage() {
   }, [socket, queryClient]);
   const [stockNotice, setStockNotice] = useState<string | null>(null);
 
-  const cartKey = user && id ? `bitbladi.cart.${user.id}.${id}` : null;
+  // One cart per person per target. The new-online cart has its own key, so
+  // a half-built order survives a refresh — and the moment it is sent the
+  // screen moves to the created session, whose key is different, which is
+  // exactly what leaves the "new" cart empty for the next one.
+  const cartScope =
+    target?.mode === "TABLE"
+      ? target.tableId
+      : target?.mode === "ONLINE"
+        ? `online.${target.sessionId}`
+        : target
+          ? "online.new"
+          : null;
+  const cartKey = user && cartScope ? `bitbladi.cart.${user.id}.${cartScope}` : null;
   const [cart, dispatch] = useReducer(cartReducer, cartKey, loadCart);
   useEffect(() => {
     saveCart(cartKey, cart);
   }, [cartKey, cart]);
+  const [onlineDraft, setOnlineDraft] = useState<OnlineOrderDetailsInput>({});
+
+  /**
+   * Re-reads whichever session this screen is showing. A table lives in the
+   * tables cache and an online order in the online-orders cache, so the
+   * refresh after a cancellation has to follow the target rather than assume
+   * a table.
+   */
+  function refreshScreen() {
+    if (target?.mode === "TABLE") queryClient.invalidateQueries({ queryKey: ["tables", target.tableId] });
+    else queryClient.invalidateQueries({ queryKey: ["online-orders"] });
+  }
   const [search, setSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState<string>(ALL_CATEGORIES);
   const [justSentOrder, setJustSentOrder] = useState<OrderDto | null>(null);
@@ -604,10 +757,17 @@ export function TableOrderPage() {
   });
 
   async function handleSendOrder() {
+    if (!target) return;
     setJustSentOrder(null);
     try {
       const result = await createOrder.mutateAsync({
-        tableId: id!,
+        // Exactly one of the three, decided by which screen this is (see
+        // createOrderSchema, which rejects any other combination).
+        ...(target.mode === "TABLE"
+          ? { tableId: target.tableId }
+          : target.mode === "ONLINE"
+            ? { tableSessionId: target.sessionId }
+            : { orderType: "ONLINE" as const, onlineDetails: onlineDraft }),
         items: cart.map((line) => ({
           menuItemId: line.menuItemId,
           quantity: line.quantity,
@@ -619,6 +779,12 @@ export function TableOrderPage() {
       dispatch({ type: "clear" });
       setKitchenNote("");
       setJustSentOrder(result.order);
+      // A brand-new online order only gets its session id from this response
+      // — move onto that order's own screen so the next round, the bill and
+      // the settle button all act on it rather than opening a second one.
+      if (target.mode === "NEW_ONLINE") {
+        navigate(`/online/${result.tableSessionId}`, { replace: true });
+      }
     } catch (err) {
       // Error text is surfaced below via createOrder.error. If the server
       // refused for stock, this screen's picture of stock is stale — refresh it.
@@ -629,23 +795,23 @@ export function TableOrderPage() {
   }
 
   usePageHeader(
-    table.data ? (
+    screen.heading ? (
       <>
         <span className="text-neutral-400">/</span>
-        <span className="font-medium text-neutral-700">Table {table.data.number}</span>
-        <StatusBadge status={table.data.status} />
+        <span className="font-medium text-neutral-700">{screen.heading}</span>
+        {screen.tableStatus && <StatusBadge status={screen.tableStatus} />}
       </>
     ) : null
   );
 
-  if (table.isLoading || menu.isLoading) {
-    return <p className="p-6 text-neutral-500">Loading table...</p>;
+  if (screen.isLoading || menu.isLoading) {
+    return <p className="p-6 text-neutral-500">Loading...</p>;
   }
 
-  if (table.isError || !table.data) {
+  if (screen.isError || !target) {
     return (
       <p className="p-6 text-red-700" role="alert">
-        Couldn't load this table.{" "}
+        Couldn't load this {screen.isOnline ? "online order" : "table"}.{" "}
         <button className="underline" onClick={() => navigate("/")}>
           Back to tables
         </button>
@@ -653,7 +819,7 @@ export function TableOrderPage() {
     );
   }
 
-  const existingOrders = table.data.activeSession?.orders ?? [];
+  const existingOrders = screen.session?.orders ?? [];
   // The bill lock (§ product decision 2026-09-08): once the bill is
   // printed, the order is locked — no more items, regardless of role. This
   // is purely UX; the actual enforcement is server-side (orderService
@@ -662,13 +828,23 @@ export function TableOrderPage() {
   // table/session the backend already returns — never local/browser state,
   // so it survives a refresh, a logout/login, or a different device
   // entirely without any extra work.
-  const isLocked = Boolean(table.data.activeSession?.billPrintedAt);
+  const isLocked = Boolean(screen.session?.billPrintedAt);
 
   return (
     <PageContainer wide>
-      <button className="mb-4 text-sm font-medium text-sage-green underline" onClick={() => navigate("/tables")}>
-        ← Back to tables
+      <button className="mb-4 text-sm font-medium text-sage-green underline" onClick={() => navigate(screen.backPath)}>
+        ← Back
       </button>
+
+      {screen.isOnline && (
+        <OnlineDetailsPanel
+          sessionId={target.mode === "ONLINE" ? target.sessionId : null}
+          session={screen.session}
+          draft={onlineDraft}
+          onDraftChange={setOnlineDraft}
+          canEdit={canOrder}
+        />
+      )}
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
         <section className="min-w-0">
@@ -697,7 +873,7 @@ export function TableOrderPage() {
                   <div className="mt-1 flex items-center justify-between">
                     <div>
                       {canCancel && !NON_CANCELLABLE_STATUSES.has(order.status) && (
-                        <CancelControl orderId={order.id} tableId={id!} />
+                        <CancelControl orderId={order.id} onCancelled={refreshScreen} />
                       )}
                     </div>
                     <div className="text-right font-medium text-neutral-600">{formatMoney(order.total)}</div>
@@ -706,14 +882,15 @@ export function TableOrderPage() {
               ))}
 
               <PrintBillControl
-                tableId={id!}
-                billPrintedAt={table.data.activeSession?.billPrintedAt ?? null}
-                billPrintedByName={table.data.activeSession?.billPrintedByName ?? null}
-                billPrintFailedAt={table.data.activeSession?.billPrintFailedAt ?? null}
-                billPrintFailReason={table.data.activeSession?.billPrintFailReason ?? null}
+                target={screen.printTarget!}
+                billDocumentPath={screen.billDocumentPath!}
+                billPrintedAt={screen.session?.billPrintedAt ?? null}
+                billPrintedByName={screen.session?.billPrintedByName ?? null}
+                billPrintFailedAt={screen.session?.billPrintFailedAt ?? null}
+                billPrintFailReason={screen.session?.billPrintFailReason ?? null}
                 canSettle={canSettle}
                 canReprint={hasPermission(user?.role, "BILL_REPRINT")}
-                onSettle={() => navigate(`/bills/${id}`)}
+                onSettle={() => navigate(screen.settlePath!)}
               />
             </div>
           )}
@@ -722,8 +899,8 @@ export function TableOrderPage() {
             <div className="rounded-lg border border-blush bg-blush/40 p-4 text-sm">
               <p className="font-semibold text-burgundy">Bill printed — Order locked</p>
               <p className="mt-1 text-neutral-600">
-                The bill has already been printed for this table. Items can no longer be added or changed
-                through the normal order screen.
+                The bill has already been printed for this {screen.isOnline ? "online order" : "table"}. Items
+                can no longer be added or changed through the normal order screen.
               </p>
             </div>
           )}

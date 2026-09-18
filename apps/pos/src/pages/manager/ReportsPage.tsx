@@ -7,6 +7,7 @@ import {
   useCancellationReportQuery,
   usePaymentReportQuery,
   useProductReportQuery,
+  useSalesByOrderTypeQuery,
   useStaffReportQuery,
 } from "../../lib/managerQueries";
 
@@ -45,13 +46,59 @@ export function ReportsPage() {
       </Button>
     </div>
   );
+  const orderTypes = useSalesByOrderTypeQuery();
   const products = useProductReportQuery();
   const staff = useStaffReportQuery();
   const payments = usePaymentReportQuery();
   const cancellations = useCancellationReportQuery();
 
+  // Both rows are always present (Dine-In / Online), including the zeroes:
+  // "no online orders today" is a real answer a manager wants, and a row
+  // that quietly vanishes is one they have to go looking for. Take Away is
+  // deliberately not a row — those are ordinary menu items, and they show up
+  // by name in the Product Report below.
+  const orderTypeTotal = (orderTypes.data ?? []).reduce((sum, row) => sum + Number(row.total), 0);
+
   return (
     <PageContainer wide>
+      <section className="mb-6 rounded-lg border border-soft-sage bg-white shadow-sm p-4">
+        <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">
+          Sales by Order Type
+        </h2>
+        <SectionBody
+          isLoading={orderTypes.isLoading}
+          isError={orderTypes.isError}
+          isEmpty={!orderTypes.data?.length}
+          emptyMessage="No sales yet today."
+        >
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-soft-sage text-left text-neutral-500">
+                <th className="py-1">Order Type</th>
+                <th className="py-1 text-right">Orders</th>
+                <th className="py-1 text-right">Total</th>
+              </tr>
+            </thead>
+            <tbody>
+              {orderTypes.data?.map((row) => (
+                <tr key={row.kind} className="border-b border-soft-sage/60">
+                  <td className="py-1">{row.label}</td>
+                  <td className="py-1 text-right">{row.orderCount}</td>
+                  <td className="py-1 text-right">{formatMoney(row.total)}</td>
+                </tr>
+              ))}
+              <tr className="font-semibold">
+                <td className="py-1">Total</td>
+                <td className="py-1 text-right">
+                  {(orderTypes.data ?? []).reduce((sum, row) => sum + row.orderCount, 0)}
+                </td>
+                <td className="py-1 text-right">{formatMoney(orderTypeTotal.toFixed(2))}</td>
+              </tr>
+            </tbody>
+          </table>
+        </SectionBody>
+      </section>
+
       <section className="mb-6 rounded-lg border border-soft-sage bg-white shadow-sm p-4">
         <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">Product Report</h2>
         <SectionBody

@@ -96,6 +96,10 @@ export async function close(managerId: string, ctx: RequestContext, actualCashCo
     CASH: money.CASH.net,
     MPESA: money.MPESA.net,
     CARD: money.CARD.net,
+    // Real revenue, recorded beside the three drawer rails but never part
+    // of expectedCash below — this money was collected by the delivery
+    // platform and never passed through the restaurant's cash.
+    ONLINE: money.ONLINE.net,
   };
   const grandTotal = money.total.net;
 
@@ -106,6 +110,7 @@ export async function close(managerId: string, ctx: RequestContext, actualCashCo
     cashTotal: totals.CASH,
     mpesaTotal: totals.MPESA,
     cardTotal: totals.CARD,
+    onlineTotal: totals.ONLINE,
     grandTotal,
     expectedCash: cashWindow.expectedCash,
     actualCashCounted,

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { EXPENSE_PAYMENT_METHODS, PAYMENT_METHOD_CODES } from "@bit-bladi/types";
+import { EXPENSE_PAYMENT_METHODS } from "@bit-bladi/types";
 
 export const createExpenseCategorySchema = z.object({
   name: z.string().trim().min(1).max(60),
@@ -30,7 +30,9 @@ export const createWithdrawalSchema = z.object({
   // Which of the 3 payment balances this was taken from (§ Payment
   // Balances) — required, no default, since silently guessing where the
   // money came from would corrupt that balance's figure.
-  paymentMethod: z.enum(PAYMENT_METHOD_CODES),
+  // Drawer methods only: ONLINE is revenue the platform holds, never a
+  // balance anyone can withdraw from (§ DRAWER_PAYMENT_METHOD_CODES).
+  paymentMethod: z.enum(EXPENSE_PAYMENT_METHODS),
   reason: z.string().trim().min(1).max(300),
   note: z.string().trim().max(500).optional(),
 });

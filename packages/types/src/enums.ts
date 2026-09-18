@@ -41,8 +41,54 @@ export type KitchenStatus = (typeof KITCHEN_STATUSES)[number];
 export const BILL_STATUSES = ["OPEN", "PAID", "VOIDED"] as const;
 export type BillStatus = (typeof BILL_STATUSES)[number];
 
-export const PAYMENT_METHOD_CODES = ["CASH", "MPESA", "CARD"] as const;
+// ONLINE (2026-09-18, added with Online ordering) is money the customer
+// already paid on a delivery platform before the order reached this POS. It
+// is a real sale — it belongs in revenue, the business day and every sales
+// report — but no cash, M-Pesa or card settlement ever arrives at the
+// counter for it, so it is deliberately NOT one of the reconciliation rails
+// (see domain/paymentRails.ts): counting it there would make a cashier's
+// drawer look short by exactly the online total.
+export const PAYMENT_METHOD_CODES = ["CASH", "MPESA", "CARD", "ONLINE"] as const;
 export type PaymentMethodCode = (typeof PAYMENT_METHOD_CODES)[number];
+
+/**
+ * The methods money is actually *held* in and moved out of: the three rails
+ * a cashier counts at close and a manager spends from. ONLINE is excluded
+ * on purpose — there is no "online drawer" to pay an expense out of or to
+ * count at shift close.
+ */
+export const DRAWER_PAYMENT_METHOD_CODES = ["CASH", "MPESA", "CARD"] as const;
+export type DrawerPaymentMethodCode = (typeof DRAWER_PAYMENT_METHOD_CODES)[number];
+
+/**
+ * How an order reached the restaurant. DINE_IN is every table that existed
+ * before this was added, which is why it is the column default — no
+ * historical row changes meaning.
+ *
+ * There are exactly two, and "take away" is deliberately not one of them
+ * (product decision 2026-09-18). A takeaway is a dine-in-style sale of a
+ * different product: the restaurant adds "Take Away Chicken", "Take Away
+ * Packaging" and so on through Menu Management, priced like any other dish.
+ * Those are ordinary menu items on an ordinary order — they need no order
+ * type, no session rules and no report category of their own, and they
+ * already flow through the KOT, bill, receipt, stock and reconciliation
+ * exactly like every other item.
+ */
+export const ORDER_TYPES = ["DINE_IN", "ONLINE"] as const;
+export type OrderType = (typeof ORDER_TYPES)[number];
+
+/** Floor-grid / report label for each order type. */
+export const ORDER_TYPE_LABELS: Record<OrderType, string> = {
+  DINE_IN: "Dine-In",
+  ONLINE: "Online",
+};
+
+/**
+ * The RestaurantTable.number of the one controlled pseudo-table that
+ * carries online orders. It prints as "Table:" on the KOT, bill and
+ * receipt, so it stays short and pure ASCII (§ printing encoding).
+ */
+export const ONLINE_TABLE_NUMBER = "ONLINE";
 
 export const DISCOUNT_TYPES = ["PERCENTAGE", "FIXED"] as const;
 export type DiscountType = (typeof DISCOUNT_TYPES)[number];
@@ -181,14 +227,14 @@ export type PrintDocumentType = (typeof PRINT_DOCUMENT_TYPES)[number];
 export const SHIFT_STATUSES = ["OPEN", "CLOSED"] as const;
 export type ShiftStatus = (typeof SHIFT_STATUSES)[number];
 
-// Product decision 2026-09-07: exactly the same 3 methods as
-// PAYMENT_METHOD_CODES — the business only ever moves money through Cash,
+// Product decision 2026-09-07: exactly the three drawer methods
+// (DRAWER_PAYMENT_METHOD_CODES) — the business only ever spends Cash,
 // M-Pesa, or Card, and every payment-balance figure on the dashboard
 // (Payment Balances, Expected Cash) depends on that being a closed set.
 // Existing historical Expense rows with the old "OTHER" value are left
 // untouched in the database — this only stops new ones from being created.
-export const EXPENSE_PAYMENT_METHODS = PAYMENT_METHOD_CODES;
-export type ExpensePaymentMethod = PaymentMethodCode;
+export const EXPENSE_PAYMENT_METHODS = DRAWER_PAYMENT_METHOD_CODES;
+export type ExpensePaymentMethod = DrawerPaymentMethodCode;
 
 export const ANALYTICS_PERIODS = ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"] as const;
 export type AnalyticsPeriod = (typeof ANALYTICS_PERIODS)[number];

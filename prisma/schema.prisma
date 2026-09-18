@@ -151,6 +151,24 @@ model RestaurantTable {
   number    String         @unique
   capacity  Int
   status    String         @default("AVAILABLE") // AVAILABLE | OCCUPIED | RESERVED | NEEDS_ATTENTION
+  // DINE_IN | ONLINE (§ Online ordering, 2026-09-18). Every table that
+  // existed before this column is DINE_IN — hence the default, which is what
+  // keeps the migration a pure add and leaves all historical rows meaning
+  // exactly what they always meant.
+  //
+  // ONLINE marks the one controlled pseudo-table that carries online orders.
+  // It is NOT a physical table: it is hidden from the floor grid and from
+  // table management, it never goes OCCUPIED, and — unlike a real table — it
+  // holds MANY open sessions at once, one per online order, so two
+  // simultaneous online orders never merge onto one bill. Its `number`
+  // ("ONLINE") is what prints as "Table:" on the KOT/bill/receipt, which is
+  // why tableNumber stayed non-null everywhere.
+  //
+  // There is deliberately no TAKEAWAY kind: a takeaway is sold as ordinary
+  // menu items ("Take Away Chicken", "Take Away Packaging") priced in Menu
+  // Management, so it needs no order type, no session rules and no report
+  // category of its own.
+  kind      String         @default("DINE_IN")
   // Owner "removes" a table by deactivating it, never a hard delete — a
   // table can have historical orders/sessions/bills attached, so deleting
   // the row would corrupt that financial history. Hidden from the staff
@@ -194,6 +212,18 @@ model TableSession {
   // (billService.getOrCreateBillForTable). Keeps the printed bill, every
   // reprint/preview and the cashier's bill on one permanent number.
   billNumber          Int?            @unique
+
+  // Optional online-order customer details (§ Online ordering, 2026-09-18).
+  // All nullable and never required: an online order with no name still
+  // goes through, exactly as a walk-in dine-in table does. Deliberately
+  // plain columns on the session rather than a customer table — this is a
+  // note on one order, not a CRM.
+  customerName        String?
+  customerPhone       String?
+  deliveryAddress     String?
+  riderInfo           String?
+  deliveryNotes       String?
+
   orders              Order[]
   bills               Bill[]
 
@@ -527,6 +557,11 @@ model BusinessDay {
   cashTotal  Decimal?
   mpesaTotal Decimal?
   cardTotal  Decimal?
+  // Online orders already paid on the delivery platform. Counted in
+  // grandTotal (real revenue) but never in expectedCash — none of this
+  // money passes through the drawer. Null on every day closed before
+  // Online ordering existed, which reads correctly as "no online sales".
+  onlineTotal Decimal?
   grandTotal Decimal?
 
   // Cash reconciliation (§ Manager Dashboard cash management) — a separate,

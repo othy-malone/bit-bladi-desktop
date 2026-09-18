@@ -27,6 +27,7 @@ export async function close(
     cashTotal: number;
     mpesaTotal: number;
     cardTotal: number;
+    onlineTotal: number;
     grandTotal: number;
     expectedCash: number;
     actualCashCounted: number | null;

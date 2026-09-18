@@ -74,7 +74,13 @@ export function PendingPrintedBillsList({
             </p>
           </div>
           {canOpen && (
-            <Link to={`/bills/${row.tableId}`} className="rounded-md bg-sage-green px-3 py-1.5 font-medium text-white">
+            <Link
+              // An online order's bill is opened by session: the ONLINE
+              // pseudo-table holds several at once, so the table id can't
+              // pick one.
+              to={row.kind === "DINE_IN" ? `/bills/${row.tableId}` : `/bills/session/${row.tableSessionId}`}
+              className="rounded-md bg-sage-green px-3 py-1.5 font-medium text-white"
+            >
               Open bill
             </Link>
           )}

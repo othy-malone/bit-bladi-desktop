@@ -34,6 +34,12 @@ export function streamShiftReportPdf(res: Response, report: ShiftReportDto) {
   doc.text(`M-Pesa Send Money: ${formatMoney(report.mpesaSendMoney)}`);
   doc.text(`M-Pesa Pochi:      ${formatMoney(report.mpesaPochi)}`);
   doc.text(`Card Sales:        ${formatMoney(report.cardSales)}`);
+  // Shown only when there were any, and labelled as not-in-the-drawer:
+  // this money was collected by the delivery platform, so it is part of
+  // Total Sales but never part of Expected Cash below.
+  if (Number(report.onlineSales) > 0) {
+    doc.text(`Paid Online:       ${formatMoney(report.onlineSales)}  (not in drawer)`);
+  }
   doc.fontSize(11).text(`Total Sales:       ${formatMoney(report.totalSales)}`);
   doc.moveDown();
 
