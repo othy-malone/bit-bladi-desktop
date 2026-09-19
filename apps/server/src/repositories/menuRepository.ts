@@ -46,6 +46,11 @@ export function replaceMenuItemRecipe(
   });
 }
 
+/** Every category, for the case-insensitive duplicate-name check in menuService. */
+export function findAllCategories() {
+  return prisma.category.findMany({ select: { id: true, name: true } });
+}
+
 export function createCategory(data: { name: string; sortOrder?: number }) {
   return prisma.category.create({ data });
 }
@@ -76,6 +81,11 @@ export function updateMenuItem(
 
 export function findMenuItemById(id: string) {
   return prisma.menuItem.findUnique({ where: { id } });
+}
+
+/** Every dish in one category, for the case-insensitive name check in menuService. */
+export function findMenuItemsInCategory(categoryId: string) {
+  return prisma.menuItem.findMany({ where: { categoryId }, select: { id: true, name: true } });
 }
 
 /** OrderItem.menuItemId has no onDelete: SetNull — a real hard delete while order history exists would just throw a raw FK error, so the service checks this first and turns it into a clear conflict instead. */

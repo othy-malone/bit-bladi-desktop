@@ -1,6 +1,31 @@
 import type { NextFunction, Request, Response } from "express";
+import { Prisma } from "@prisma/client";
 import { AppError } from "../lib/AppError.js";
 import { logger } from "../lib/logger.js";
+
+/**
+ * A database uniqueness violation that reached here is a name or code
+ * someone typed that is already taken — a person's mistake, not a fault.
+ * Reported as a plain 409 rather than the generic "Something went wrong,
+ * tell a manager this reference" a raw P2002 used to produce (2026-09-18:
+ * that was how renaming a dish to an existing name failed on the live
+ * install — a 500 with a reference number and no way to know what was
+ * wrong).
+ *
+ * Services that can anticipate the clash still check first and raise their
+ * own message naming the row already there, which is far more useful. This
+ * is the floor under all of them, so no unique column anywhere can produce
+ * an unexplained 500 again.
+ */
+function uniqueViolationMessage(err: Prisma.PrismaClientKnownRequestError): string {
+  const target = err.meta?.target;
+  const fields = Array.isArray(target) ? target.filter((f) => f !== "id") : [];
+  const readable = fields
+    .map((f) => String(f).replace(/Id$/, "").replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase())
+    .filter((f) => f !== "category");
+  if (readable.length === 0) return "That already exists — please use a different value.";
+  return `That ${readable.join(" and ")} is already taken — please use a different one.`;
+}
 
 export function notFoundHandler(_req: Request, _res: Response, next: NextFunction) {
   next(AppError.notFound("Route not found"));
@@ -26,6 +51,11 @@ export function errorHandler(err: unknown, req: Request, res: Response, next: Ne
       logger.error({ err, requestId, path: req.path }, err.message);
     }
     return res.status(err.statusCode).json({ error: { code: err.code, message: err.message } });
+  }
+
+  if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+    logger.warn({ err, requestId, path: req.path }, "Unique constraint violation");
+    return res.status(409).json({ error: { code: "CONFLICT", message: uniqueViolationMessage(err) } });
   }
 
   // Never the stack trace or internals to the client — just a short

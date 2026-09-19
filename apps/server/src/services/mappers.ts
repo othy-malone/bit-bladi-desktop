@@ -269,13 +269,27 @@ export function toOnlineOrderDto(
  * for transparency but nothing is owed for them.
  */
 export function toOnlineOrderSummaryDto(
-  session: SessionWithRelations & { bills: { billNumber: number }[] }
+  session: SessionWithRelations & {
+    bills: { billNumber: number; payments?: (Payment & { method: PaymentMethod })[] }[];
+  }
 ): OnlineOrderSummaryDto {
   const liveOrders = session.orders.filter((o) => o.status !== "CANCELLED" && o.status !== "VOIDED");
+  // What the cashier actually tapped, deduplicated and in the order the
+  // payments were taken — the channel when there is one ("M-Pesa Paybill"),
+  // otherwise the method's own label. Voided payments are left out: they
+  // record a correction, not money that arrived.
+  const paymentMethods = [
+    ...new Set(
+      (session.bills[0]?.payments ?? [])
+        .filter((p) => !p.voidedAt)
+        .map((p) => p.channel ?? p.method.label)
+    ),
+  ];
   return {
     sessionId: session.id,
     orderNumbers: session.orders.map((o) => o.orderNumber),
     total: liveOrders.reduce((sum, o) => sum + Number(o.total), 0).toFixed(2),
+    paymentMethods,
     customerName: session.customerName,
     customerPhone: session.customerPhone,
     deliveryAddress: session.deliveryAddress,

@@ -188,8 +188,13 @@ describe("Automatic, verified backups with an off-PC copy (production hardening 
     expect(run).toMatchObject({ status: "SUCCESS", verified: true, trigger: "MANUAL", copyStatus: "NOT_CONFIGURED" });
     expect(run.sizeBytes).toBe(backup.sizeBytes);
     expect(run.sha256).toBe(sha(path.join(await liveDbDir(), "backups", backup.fileName)));
-    // No half-written file is ever left looking like a backup.
-    expect(fs.readdirSync(path.join(await liveDbDir(), "backups")).some((f) => f.endsWith(".partial"))).toBe(false);
+    // No half-written file is ever left looking like a backup — asked of
+    // THIS backup specifically. Scanning the whole folder made this depend
+    // on every other test file too: a business-day close fires
+    // createBackupSafely deliberately unawaited, so a run that ends while
+    // one is still vacuuming leaves an orphaned .partial with someone
+    // else's timestamp, and this assertion failed for it (2026-09-18).
+    expect(fs.existsSync(path.join(await liveDbDir(), "backups", `${backup.fileName}.partial`))).toBe(false);
   });
 
   it("copies each backup to the configured folder, byte for byte", async () => {

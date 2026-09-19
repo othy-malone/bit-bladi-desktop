@@ -6,6 +6,7 @@ import { usePageHeader } from "../../lib/PageHeaderContext";
 import {
   useCancellationReportQuery,
   usePaymentReportQuery,
+  useOnlinePaymentsQuery,
   useProductReportQuery,
   useSalesByOrderTypeQuery,
   useStaffReportQuery,
@@ -47,6 +48,7 @@ export function ReportsPage() {
     </div>
   );
   const orderTypes = useSalesByOrderTypeQuery();
+  const onlinePayments = useOnlinePaymentsQuery();
   const products = useProductReportQuery();
   const staff = useStaffReportQuery();
   const payments = usePaymentReportQuery();
@@ -93,6 +95,57 @@ export function ReportsPage() {
                   {(orderTypes.data ?? []).reduce((sum, row) => sum + row.orderCount, 0)}
                 </td>
                 <td className="py-1 text-right">{formatMoney(orderTypeTotal.toFixed(2))}</td>
+              </tr>
+            </tbody>
+          </table>
+        </SectionBody>
+      </section>
+
+      <section className="mb-6 rounded-lg border border-soft-sage bg-white shadow-sm p-4">
+        <h2 className="mb-1 text-sm font-semibold uppercase tracking-wide text-neutral-500">
+          Online Orders — Where the Money Arrived
+        </h2>
+        <p className="mb-2 text-xs text-neutral-500">
+          Payments taken on online orders, by method. Already counted once in the totals above — this is a
+          breakdown of them, not extra money.
+        </p>
+        <SectionBody
+          isLoading={onlinePayments.isLoading}
+          isError={onlinePayments.isError}
+          isEmpty={!onlinePayments.data?.length}
+          emptyMessage="No online orders have been paid yet today."
+        >
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-soft-sage text-left text-neutral-500">
+                <th className="py-1">Received as</th>
+                <th className="py-1 text-right">Payments</th>
+                <th className="py-1 text-right">Total</th>
+              </tr>
+            </thead>
+            <tbody>
+              {onlinePayments.data?.map((row) => (
+                <tr key={row.methodCode} className="border-b border-soft-sage/60">
+                  <td className="py-1">
+                    {row.label}
+                    {row.isOffCounter && (
+                      <span className="ml-1 text-xs text-neutral-400">(not in the drawer)</span>
+                    )}
+                  </td>
+                  <td className="py-1 text-right">{row.count}</td>
+                  <td className="py-1 text-right">{formatMoney(row.total)}</td>
+                </tr>
+              ))}
+              <tr className="font-semibold">
+                <td className="py-1">Total online takings</td>
+                <td className="py-1 text-right">
+                  {(onlinePayments.data ?? []).reduce((sum, r) => sum + r.count, 0)}
+                </td>
+                <td className="py-1 text-right">
+                  {formatMoney(
+                    (onlinePayments.data ?? []).reduce((sum, r) => sum + Number(r.total), 0).toFixed(2)
+                  )}
+                </td>
               </tr>
             </tbody>
           </table>

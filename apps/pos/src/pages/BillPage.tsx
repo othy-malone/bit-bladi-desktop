@@ -77,24 +77,29 @@ const PAYMENT_OPTIONS: PaymentOption[] = [
   { key: "MPESA_SEND", methodCode: "MPESA", channel: "M-Pesa Send Money", label: "Send Money" },
   { key: "MPESA_POCHI", methodCode: "MPESA", channel: "M-Pesa Pochi la Biashara", label: "Pochi" },
   { key: "CARD", methodCode: "CARD", channel: null, label: "Card" },
-  // Online orders only (see availableOptions below). The customer already
-  // paid the delivery platform, so this records the sale without ever
-  // claiming money arrived at the counter — it is on no reconciliation rail,
-  // so it can't inflate expected cash or create an M-Pesa/card shortage
+  // Online orders only (see availableOptions below). The customer paid the
+  // delivery platform, so this records the sale without ever claiming money
+  // arrived at the counter — it is on no reconciliation rail, so it can't
+  // inflate expected cash or create an M-Pesa/card shortage
   // (domain/paymentRails.ts).
   { key: "ONLINE", methodCode: "ONLINE", channel: null, label: "Paid Online" },
 ];
 
 /**
- * "Paid Online" is offered on an online order and nowhere else, and the
- * three counter rails are hidden there: an online order's money is with the
- * platform, so ringing it up as cash would put a real shortage in the drawer
- * at close. The server does not depend on this — any method is accepted on
- * any bill — it is here so the wrong button is never within reach in the
- * first place.
+ * An online order can be settled ANY of the four ways (§ Online payment
+ * tracking, 2026-09-18): the customer pays the rider in cash, sends M-Pesa,
+ * taps a card at the counter, or the platform already took the money. The
+ * cashier records which actually happened, and that choice alone decides
+ * which balance the money lands in — cash into Cash, M-Pesa into M-Pesa,
+ * card into Card, and only "Paid Online" into its own off-counter total.
+ *
+ * "Paid Online" stays off a dine-in bill: a customer sitting at a table did
+ * not pay a delivery platform, and offering it there would let real counter
+ * money vanish from the drawer count. Dine-in behaviour is otherwise
+ * untouched — the same five buttons it has always had.
  */
 function availableOptions(kind: OrderType | undefined): PaymentOption[] {
-  if (kind === "ONLINE") return PAYMENT_OPTIONS.filter((o) => o.key === "ONLINE");
+  if (kind === "ONLINE") return PAYMENT_OPTIONS;
   return PAYMENT_OPTIONS.filter((o) => o.key !== "ONLINE");
 }
 
@@ -419,11 +424,17 @@ export function BillPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tableId, sessionId, canSettle]);
 
-  // An online order offers only "Paid Online", so the default selection
-  // (Cash) has to move with it or the first tap would be on a hidden button.
+  // An online order most often arrives already paid, so "Paid Online" is the
+  // starting selection there — but every other method is right beside it and
+  // the cashier changes it with one tap when the customer actually paid the
+  // rider in cash, sent M-Pesa or used a card. Only the first load sets it,
+  // so a cashier who has chosen a method never has it moved underneath them.
+  const defaultedForKind = useRef(false);
   useEffect(() => {
-    if (bill.data?.kind === "ONLINE") setSelectedOptionKey("ONLINE");
-  }, [bill.data?.kind]);
+    if (defaultedForKind.current || !bill.data) return;
+    defaultedForKind.current = true;
+    if (bill.data.kind === "ONLINE") setSelectedOptionKey("ONLINE");
+  }, [bill.data]);
 
   useEffect(() => {
     if (!bill.data) return;
@@ -687,7 +698,22 @@ export function BillPage() {
               </p>
             )}
 
-            <label className="mb-1 block text-sm font-medium">Payment Method</label>
+            <label className="mb-1 block text-sm font-medium">
+              Payment Method
+              {billData.kind === "ONLINE" && (
+                <span className="ml-1 font-normal text-neutral-500">— how was this actually paid?</span>
+              )}
+            </label>
+            {/* On an online order the choice decides which balance the money
+                lands in, so say so plainly rather than leaving the cashier to
+                infer it. */}
+            {billData.kind === "ONLINE" && (
+              <p className="mb-2 text-xs text-neutral-500">
+                {selectedOption.methodCode === "ONLINE"
+                  ? "Already paid on the platform — recorded as revenue, and not counted in the drawer at shift close."
+                  : `Counts as ${METHOD_LABELS[selectedOption.methodCode]} at the counter — it will be part of your ${METHOD_LABELS[selectedOption.methodCode]} balance and shift count.`}
+              </p>
+            )}
             <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
               {paymentOptions.map((option) => (
                 <button

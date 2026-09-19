@@ -328,13 +328,34 @@ function MenuItemCard({ item, categoryName }: { item: ManagedMenuItemDto; catego
   const updateItem = useUpdateMenuItemMutation();
   const [editing, setEditing] = useState(false);
   const [price, setPrice] = useState(item.price);
+  // Renaming a dish (2026-09-18): the API has always accepted a new name,
+  // but this screen never offered one — so a dish typed in wrongly could
+  // only be fixed by deleting it, which is itself refused once it has been
+  // ordered even once. A misspelled dish was therefore permanent.
+  const [renaming, setRenaming] = useState(false);
+  const [name, setName] = useState(item.name);
 
   return (
     <div className="flex flex-col overflow-hidden rounded-xl border border-soft-sage bg-white shadow-sm">
       <ItemPhotoControl item={item} categoryName={categoryName} />
       <div className="flex flex-1 flex-col gap-2 p-3">
         <div className="flex items-start justify-between gap-2">
-          <span className="min-w-0 truncate text-sm font-medium text-neutral-800">{item.name}</span>
+          {renaming ? (
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  setName(item.name);
+                  setRenaming(false);
+                }
+              }}
+              className="min-w-0 flex-1 rounded-md border border-soft-sage px-2 py-1 text-sm"
+              autoFocus
+            />
+          ) : (
+            <span className="min-w-0 truncate text-sm font-medium text-neutral-800">{item.name}</span>
+          )}
           {!item.isAvailable && <StatusBadge status="Disabled" tone="neutral" />}
           {/* Automatic, from stock — never hides or disables the dish, only stops it being sold. */}
           {item.isOutOfStock && (
@@ -408,6 +429,41 @@ function MenuItemCard({ item, categoryName }: { item: ManagedMenuItemDto; catego
               {formatMoney(item.price)}
             </button>
           )}
+          {renaming ? (
+            <span className="flex items-center gap-1.5">
+              <button
+                className="text-xs font-medium text-sage-green underline disabled:text-neutral-300"
+                disabled={updateItem.isPending || !name.trim() || name.trim() === item.name}
+                onClick={() =>
+                  updateItem.mutate(
+                    { id: item.id, input: { name: name.trim() } },
+                    { onSuccess: () => setRenaming(false) }
+                  )
+                }
+              >
+                {updateItem.isPending ? "Saving..." : "Save name"}
+              </button>
+              <button
+                className="text-xs text-neutral-500 underline"
+                onClick={() => {
+                  setName(item.name);
+                  setRenaming(false);
+                }}
+              >
+                Cancel
+              </button>
+            </span>
+          ) : (
+            <button
+              className="text-xs font-medium text-neutral-500 underline"
+              onClick={() => {
+                setName(item.name);
+                setRenaming(true);
+              }}
+            >
+              Rename
+            </button>
+          )}
           <button
             className="text-xs font-medium text-neutral-500 underline"
             onClick={() => updateItem.mutate({ id: item.id, input: { isAvailable: !item.isAvailable } })}
@@ -418,6 +474,15 @@ function MenuItemCard({ item, categoryName }: { item: ManagedMenuItemDto; catego
         <div className="border-t border-soft-sage/60 pt-2">
           <RecipeControl item={item} />
         </div>
+        {/* Covers the rename and the price edit alike — before this, a
+            refused save (a name already used in this category) failed
+            silently and the manager was left staring at an unchanged card. */}
+        {updateItem.isError && (
+          <p className="text-xs text-red-600" role="alert">
+            {updateItem.error instanceof ApiError ? updateItem.error.message : "Couldn't save that change."}
+          </p>
+        )}
+
         {!item.isAvailable && (
           <div className="border-t border-soft-sage/60 pt-2">
             <DeleteItemControl item={item} />

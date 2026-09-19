@@ -102,6 +102,14 @@ export async function setMenuItemRecipe(
 }
 
 export async function createCategory(input: CreateCategoryInput, actorId: string, ctx: RequestContext) {
+  // Same case-insensitive rule as dish names, and for the same reason: the
+  // @unique on Category.name is exact, so "Drinks" and "drinks" would both
+  // be created and the menu would show two sections that read identically.
+  const categories = await menuRepository.findAllCategories();
+  const clash = categories.find((c) => nameKey(c.name) === nameKey(input.name));
+  if (clash) {
+    throw AppError.conflict(`"${clash.name}" is already a menu category`);
+  }
   const category = await menuRepository.createCategory(input);
   await recordAuditLog({
     userId: actorId,
@@ -115,7 +123,47 @@ export async function createCategory(input: CreateCategoryInput, actorId: string
   return category;
 }
 
+/**
+ * Dish names are compared case- and space-insensitively within a category,
+ * mirroring inventoryService.nameKey and for the same reason: the database's
+ * own @@unique([categoryId, name]) is exact, so "Chicken" and "chicken" are
+ * two rows to SQLite and one dish to whoever is reading the menu.
+ *
+ * Before this check existed, a duplicate name reached the database and came
+ * back as a bare P2002, which the error handler could only report as
+ * "Something went wrong" with a reference number — the reported symptom of
+ * a dish that could not be renamed (2026-09-18).
+ */
+const nameKey = (name: string) => name.trim().toLowerCase();
+
+/**
+ * The dish already using this name in this category, if any. `exceptId`
+ * skips the row being renamed, so saving an item without changing its name
+ * never collides with itself.
+ *
+ * Scoped to the category because that is exactly what the database
+ * constraint covers — "Water" may legitimately exist in both Drinks and
+ * Extras, and refusing that would be a new restriction nobody asked for.
+ */
+async function findMenuItemByName(categoryId: string, name: string, exceptId?: string) {
+  const key = nameKey(name);
+  // A restaurant's menu is a page, not a catalogue — scanning one category
+  // in memory is cheaper than the raw-SQL COLLATE query this would
+  // otherwise need, and behaves identically on SQLite and Postgres.
+  const siblings = await menuRepository.findMenuItemsInCategory(categoryId);
+  return siblings.find((i) => nameKey(i.name) === key && i.id !== exceptId) ?? null;
+}
+
 export async function createMenuItem(input: CreateMenuItemInput, actorId: string, ctx: RequestContext) {
+  const clash = await findMenuItemByName(input.categoryId, input.name);
+  if (clash) {
+    // Names the existing spelling: the point of the case-insensitive match
+    // is that "Chicken" and "chicken" look like different dishes to whoever
+    // is typing, so the message has to show which one is already there.
+    throw AppError.conflict(
+      `"${clash.name}" is already on this category's menu — rename that one, or add this dish to a different category`
+    );
+  }
   const item = await menuRepository.createMenuItem(input);
   await recordAuditLog({
     userId: actorId,
@@ -138,6 +186,21 @@ export async function updateMenuItem(
   const existing = await menuRepository.findMenuItemById(id);
   if (!existing) {
     throw AppError.notFound("Menu item not found");
+  }
+
+  // Checked against the category the dish will END UP in, which is not
+  // necessarily the one it is in now: moving "Water" into a category that
+  // already has a "water" clashes just as surely as renaming it there, and
+  // both used to surface as a bare 500.
+  const targetCategoryId = input.categoryId ?? existing.categoryId;
+  const targetName = input.name ?? existing.name;
+  if (input.name !== undefined || input.categoryId !== undefined) {
+    const clash = await findMenuItemByName(targetCategoryId, targetName, id);
+    if (clash) {
+      throw AppError.conflict(
+        `"${clash.name}" is already on that category's menu — pick a different name`
+      );
+    }
   }
 
   const updated = await menuRepository.updateMenuItem(id, input);

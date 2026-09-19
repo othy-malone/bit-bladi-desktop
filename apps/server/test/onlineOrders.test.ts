@@ -82,7 +82,13 @@ async function openBill(target: { tableId: string } | { tableSessionId: string }
   return request(app).post("/api/v1/bills").set("Authorization", `Bearer ${cashierToken}`).send(target);
 }
 
-async function pay(billId: string, amount: number, methodCode: string) {
+/**
+ * `channel` is the specific button the cashier tapped within a method — the
+ * three M-Pesa rails are told apart by it, and it is what a receipt and the
+ * order list show when there is one. Left out here for the plain
+ * Cash/Card/Paid Online case, which have no channels.
+ */
+async function pay(billId: string, amount: number, methodCode: string, channel?: string) {
   return request(app)
     .post("/api/v1/payments")
     .set("Authorization", `Bearer ${cashierToken}`)
@@ -90,6 +96,7 @@ async function pay(billId: string, amount: number, methodCode: string) {
       billId,
       amount,
       methodCode,
+      channel,
       reference: methodCode === "MPESA" ? "TEST-MPESA-REF" : undefined,
     });
 }
@@ -606,5 +613,235 @@ describe("Reports", () => {
       expect(row.orderCount).toBeGreaterThan(0);
       expect(Number(row.total)).toBeGreaterThan(0);
     }
+  });
+});
+
+/**
+ * Where an online order's money actually arrived (§ Online payment tracking,
+ * 2026-09-18).
+ *
+ * An online order can be settled any of the four ways, and the method the
+ * cashier records is what decides the balance it lands in. The property under
+ * test throughout: cash/M-Pesa/card on an online order behave exactly like
+ * the same payment on a dine-in bill — they are counter money — while only
+ * "Paid Online" stays off every drawer rail.
+ */
+describe("Online orders record where the money was received", () => {
+  /** Settles one fresh online order with a given method and returns the bill. */
+  async function settleOnlineOrderWith(methodCode: string, amount?: number) {
+    const created = await sendOnlineOrder();
+    const sessionId = created.body.data.tableSessionId;
+    await printOnlineBill(sessionId);
+    const bill = await openBill({ tableSessionId: sessionId });
+    const total = Number(bill.body.data.bill.total);
+    const paid = await pay(bill.body.data.bill.id, amount ?? total, methodCode);
+    return { sessionId, billId: bill.body.data.bill.id, total, paid };
+  }
+
+  async function balances() {
+    const res = await request(app)
+      .get("/api/v1/finance/payment-balances")
+      .set("Authorization", `Bearer ${ownerToken}`);
+    return res;
+  }
+
+  it("accepts all four payment methods on an online order", async () => {
+    for (const methodCode of ["CASH", "MPESA", "CARD", "ONLINE"]) {
+      const { paid } = await settleOnlineOrderWith(methodCode);
+      expect(paid.status).toBe(201);
+      expect(paid.body.data.payment.methodCode).toBe(methodCode);
+      // The receipt carries the method, so the customer's copy says how it
+      // was paid — this is what prints as "Payment: ..." on the ticket.
+      expect(paid.body.data.receipt.id).toBeTruthy();
+    }
+  });
+
+  it("puts an online order paid in CASH into the Cash balance, not Online Paid", async () => {
+    const before = await balances();
+    const { total } = await settleOnlineOrderWith("CASH");
+    const after = await balances();
+
+    expect(Number(after.body.data.cash) - Number(before.body.data.cash)).toBeCloseTo(total, 2);
+    expect(after.body.data.onlinePaid).toBe(before.body.data.onlinePaid);
+    // Total Revenue is the three drawer rails, so cash at the door moves it.
+    expect(Number(after.body.data.total) - Number(before.body.data.total)).toBeCloseTo(total, 2);
+  });
+
+  it("puts an online order paid by M-PESA into the M-Pesa balance", async () => {
+    const before = await balances();
+    const { total } = await settleOnlineOrderWith("MPESA");
+    const after = await balances();
+
+    expect(Number(after.body.data.mpesa) - Number(before.body.data.mpesa)).toBeCloseTo(total, 2);
+    expect(after.body.data.cash).toBe(before.body.data.cash);
+    expect(after.body.data.onlinePaid).toBe(before.body.data.onlinePaid);
+  });
+
+  it("puts an online order paid by CARD into the Card balance", async () => {
+    const before = await balances();
+    const { total } = await settleOnlineOrderWith("CARD");
+    const after = await balances();
+
+    expect(Number(after.body.data.card) - Number(before.body.data.card)).toBeCloseTo(total, 2);
+    expect(after.body.data.cash).toBe(before.body.data.cash);
+    expect(after.body.data.onlinePaid).toBe(before.body.data.onlinePaid);
+  });
+
+  it("keeps PAID ONLINE in its own total, out of Cash/M-Pesa/Card and out of Total Revenue", async () => {
+    const before = await balances();
+    const { total } = await settleOnlineOrderWith("ONLINE");
+    const after = await balances();
+
+    expect(Number(after.body.data.onlinePaid) - Number(before.body.data.onlinePaid)).toBeCloseTo(total, 2);
+    expect(after.body.data.cash).toBe(before.body.data.cash);
+    expect(after.body.data.mpesa).toBe(before.body.data.mpesa);
+    expect(after.body.data.card).toBe(before.body.data.card);
+    // The platform holds it, so it is not money the business can count or spend.
+    expect(after.body.data.total).toBe(before.body.data.total);
+  });
+});
+
+describe("Online payments reconcile and report without double-counting", () => {
+  async function shiftBalanceFor(id: string) {
+    return request(app).get(`/api/v1/shifts/${id}/balance`).set("Authorization", `Bearer ${cashierToken}`);
+  }
+
+  it("counts an online order paid in cash in the drawer, and one paid online not at all", async () => {
+    // A shift is already open from the reconciliation tests above.
+    const before = await shiftBalanceFor(shiftId);
+
+    // Cash at the door IS drawer money — expected cash must rise.
+    const cashOrder = await sendOnlineOrder();
+    await printOnlineBill(cashOrder.body.data.tableSessionId);
+    const cashBill = await openBill({ tableSessionId: cashOrder.body.data.tableSessionId });
+    const cashTotal = Number(cashBill.body.data.bill.total);
+    expect((await pay(cashBill.body.data.bill.id, cashTotal, "CASH")).status).toBe(201);
+
+    const afterCash = await shiftBalanceFor(shiftId);
+    expect(Number(afterCash.body.data.expectedCash) - Number(before.body.data.expectedCash)).toBeCloseTo(
+      cashTotal,
+      2
+    );
+
+    // Paid on the platform is NOT — no rail may move at all.
+    const onlineOrder = await sendOnlineOrder();
+    await printOnlineBill(onlineOrder.body.data.tableSessionId);
+    const onlineBill = await openBill({ tableSessionId: onlineOrder.body.data.tableSessionId });
+    expect(
+      (await pay(onlineBill.body.data.bill.id, Number(onlineBill.body.data.bill.total), "ONLINE")).status
+    ).toBe(201);
+
+    const afterOnline = await shiftBalanceFor(shiftId);
+    expect(afterOnline.body.data.expectedCash).toBe(afterCash.body.data.expectedCash);
+    for (const key of ["CASH", "MPESA_PAYBILL", "MPESA_SEND_MONEY", "MPESA_POCHI", "CARD"]) {
+      expect(railExpected(afterOnline.body.data, key)).toBe(railExpected(afterCash.body.data, key));
+    }
+  });
+
+  it("reports where online money arrived, as a subset of the day's takings", async () => {
+    const report = await request(app)
+      .get("/api/v1/reports/online-payments")
+      .set("Authorization", `Bearer ${ownerToken}`);
+    expect(report.status).toBe(200);
+
+    // Every method is present, including zeroes, and only ONLINE is off-counter.
+    expect(report.body.data.map((r: { methodCode: string }) => r.methodCode)).toEqual([
+      "CASH",
+      "MPESA",
+      "CARD",
+      "ONLINE",
+    ]);
+    const byCode = Object.fromEntries(
+      report.body.data.map((r: { methodCode: string }) => [r.methodCode, r])
+    );
+    expect(byCode.ONLINE.isOffCounter).toBe(true);
+    expect(byCode.CASH.isOffCounter).toBe(false);
+    // The earlier tests settled online orders on all four methods.
+    for (const code of ["CASH", "MPESA", "CARD", "ONLINE"]) {
+      expect(byCode[code].count).toBeGreaterThan(0);
+      expect(Number(byCode[code].total)).toBeGreaterThan(0);
+    }
+
+    // No double-counting: online takings are a SUBSET of the day's payments,
+    // never an addition to them.
+    const summary = await request(app)
+      .get("/api/v1/reports/daily")
+      .set("Authorization", `Bearer ${ownerToken}`);
+    const onlineTakings = report.body.data.reduce(
+      (sum: number, r: { total: string }) => sum + Number(r.total),
+      0
+    );
+    expect(onlineTakings).toBeLessThanOrEqual(Number(summary.body.data.totalSales) + 0.005);
+
+    // And the day's payment breakdown counts each method exactly once,
+    // with online-cash folded into CASH rather than given a row of its own.
+    const codes = summary.body.data.paymentBreakdown.map((r: { methodCode: string }) => r.methodCode);
+    expect(new Set(codes).size).toBe(codes.length);
+    expect(codes).toContain("CASH");
+    expect(codes).toContain("ONLINE");
+  });
+
+  it("shows on the order itself how it has been paid so far", async () => {
+    const created = await sendOnlineOrder();
+    const sessionId = created.body.data.tableSessionId;
+    await printOnlineBill(sessionId);
+    const bill = await openBill({ tableSessionId: sessionId });
+    // Part-pay so the order stays open and keeps showing in the list. The
+    // cashier tapped a specific M-Pesa rail, so that is what should show —
+    // not the bare method name.
+    const part = Number(bill.body.data.bill.total) / 2;
+    expect((await pay(bill.body.data.bill.id, part, "MPESA", "M-Pesa Paybill")).status).toBe(201);
+
+    const list = await request(app)
+      .get("/api/v1/online-orders")
+      .set("Authorization", `Bearer ${waiterToken}`);
+    const row = list.body.data.find((o: { sessionId: string }) => o.sessionId === sessionId);
+    expect(row).toBeTruthy();
+    expect(row.paymentMethods).toEqual(["M-Pesa Paybill"]);
+  });
+
+  it("falls back to the method's own name when no channel was tapped", async () => {
+    const created = await sendOnlineOrder();
+    const sessionId = created.body.data.tableSessionId;
+    await printOnlineBill(sessionId);
+    const bill = await openBill({ tableSessionId: sessionId });
+    const part = Number(bill.body.data.bill.total) / 2;
+    expect((await pay(bill.body.data.bill.id, part, "CASH")).status).toBe(201);
+
+    const list = await request(app)
+      .get("/api/v1/online-orders")
+      .set("Authorization", `Bearer ${waiterToken}`);
+    const row = list.body.data.find((o: { sessionId: string }) => o.sessionId === sessionId);
+    expect(row.paymentMethods).toEqual(["Cash"]);
+  });
+
+  it("leaves dine-in payment behaviour untouched", async () => {
+    const table = await prisma.restaurantTable.create({ data: { number: "OL-DI", capacity: 2 } });
+    await sendTableOrder(table.id, chickenId);
+    await printTableBill(table.id);
+    const bill = await openBill({ tableId: table.id });
+    expect(bill.body.data.bill.kind).toBe("DINE_IN");
+
+    const before = await request(app)
+      .get("/api/v1/finance/payment-balances")
+      .set("Authorization", `Bearer ${ownerToken}`);
+    const total = Number(bill.body.data.bill.total);
+    expect((await pay(bill.body.data.bill.id, total, "CASH")).status).toBe(201);
+    const after = await request(app)
+      .get("/api/v1/finance/payment-balances")
+      .set("Authorization", `Bearer ${ownerToken}`);
+
+    expect(Number(after.body.data.cash) - Number(before.body.data.cash)).toBeCloseTo(total, 2);
+    expect(after.body.data.onlinePaid).toBe(before.body.data.onlinePaid);
+
+    // A dine-in bill never appears in the online-payments report.
+    const report = await request(app)
+      .get("/api/v1/reports/online-payments")
+      .set("Authorization", `Bearer ${ownerToken}`);
+    const onlineCashBefore = report.body.data.find(
+      (r: { methodCode: string }) => r.methodCode === "CASH"
+    ).total;
+    expect(Number(onlineCashBefore)).toBeGreaterThan(0);
+    expect(Number(onlineCashBefore)).toBeLessThan(Number(after.body.data.cash));
   });
 });

@@ -4,7 +4,12 @@ import * as cancellationRepository from "../repositories/cancellationRepository.
 import { toBusinessDayDto } from "./mappers.js";
 import { moneyReceivedByMethod } from "./paymentTotals.js";
 import { netPaymentAmount } from "../domain/paymentMath.js";
-import { ORDER_TYPE_LABELS, ORDER_TYPES, PAYMENT_METHOD_CODES } from "@bit-bladi/types";
+import {
+  ORDER_TYPE_LABELS,
+  ORDER_TYPES,
+  PAYMENT_METHOD_CODES,
+  PAYMENT_METHOD_LABELS,
+} from "@bit-bladi/types";
 import type {
   CancellationReportRow,
   CancellationStatus,
@@ -12,6 +17,7 @@ import type {
   OrderType,
   PaymentMethodCode,
   PaymentReportRow,
+  OnlinePaymentMethodRow,
   ProductReportRow,
   SalesByOrderTypeRow,
   StaffReportRow,
@@ -196,6 +202,62 @@ export async function salesByOrderType(): Promise<SalesByOrderTypeRow[]> {
     label: ORDER_TYPE_LABELS[kind],
     orderCount: totals.get(kind)!.orderCount,
     total: totals.get(kind)!.total.toFixed(2),
+  }));
+}
+
+/**
+ * Where the money for online orders actually arrived (§ Online payment
+ * tracking, 2026-09-18): every non-voided payment on a bill whose session
+ * sits on the ONLINE pseudo-table, grouped by the method the cashier chose.
+ *
+ * An online order can be settled any way a dine-in one can — the customer
+ * pays the rider in cash, sends M-Pesa, taps a card at the counter, or the
+ * delivery platform already took the money ("Paid Online"). Only the last
+ * one never reaches a till, which is why it is the only row flagged
+ * isOffCounter and the only method excluded from shift reconciliation
+ * (domain/paymentRails.ts).
+ *
+ * This DOUBLE-COUNTS NOTHING: these same payments are already counted once
+ * each in Sales, Transactions, Revenue, the Payment Breakdown and the
+ * payment balances. This is a filtered view of them, never an addition —
+ * it answers "of the money that came in, how much was for online orders and
+ * on which rail", and its total is a subset of the day's takings.
+ *
+ * Scoped to the open business day, like every other report here.
+ */
+export async function onlinePaymentsByMethod(): Promise<OnlinePaymentMethodRow[]> {
+  const { day, from } = await currentWindow();
+  if (!day) return [];
+
+  const payments = await prisma.payment.findMany({
+    where: {
+      voidedAt: null,
+      createdAt: { gte: from },
+      bill: { tableSession: { table: { kind: "ONLINE" } } },
+    },
+    include: { method: true },
+  });
+
+  const totals = new Map<PaymentMethodCode, { count: number; total: number }>();
+  for (const payment of payments) {
+    const code = payment.method.code as PaymentMethodCode;
+    const bucket = totals.get(code) ?? { count: 0, total: 0 };
+    // tendered − change, never the tendered figure: a KES 800 online order
+    // paid with 1,000 in cash brought in 800.
+    bucket.total += netPaymentAmount(payment);
+    bucket.count += 1;
+    totals.set(code, bucket);
+  }
+
+  // Every method, including the zeroes — "no online order was paid in cash
+  // today" is a real answer, and a row that vanishes is one the owner has to
+  // go looking for.
+  return PAYMENT_METHOD_CODES.map((methodCode) => ({
+    methodCode,
+    label: PAYMENT_METHOD_LABELS[methodCode],
+    count: totals.get(methodCode)?.count ?? 0,
+    total: (totals.get(methodCode)?.total ?? 0).toFixed(2),
+    isOffCounter: methodCode === "ONLINE",
   }));
 }
 

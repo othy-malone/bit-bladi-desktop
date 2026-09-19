@@ -52,6 +52,20 @@ export const PAYMENT_METHOD_CODES = ["CASH", "MPESA", "CARD", "ONLINE"] as const
 export type PaymentMethodCode = (typeof PAYMENT_METHOD_CODES)[number];
 
 /**
+ * What each payment method is called wherever one is shown to a person — the
+ * receipt, the dashboard breakdown, the online-payments report. Kept beside
+ * the codes so a new method can never be added without a label, and so the
+ * server and the POS can't drift into calling the same method two things.
+ * Matches the labels the methods are seeded with.
+ */
+export const PAYMENT_METHOD_LABELS: Record<PaymentMethodCode, string> = {
+  CASH: "Cash",
+  MPESA: "M-Pesa",
+  CARD: "Card",
+  ONLINE: "Paid Online",
+};
+
+/**
  * The methods money is actually *held* in and moved out of: the three rails
  * a cashier counts at close and a manager spends from. ONLINE is excluded
  * on purpose — there is no "online drawer" to pay an expense out of or to

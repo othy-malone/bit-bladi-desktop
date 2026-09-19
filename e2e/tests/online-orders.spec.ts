@@ -72,12 +72,24 @@ test("two online orders stay separate from floor grid to payment", async ({ brow
   await login(cashierPage, CASHIER);
   await cashierPage.goto(`/bills/session/${first}`);
   await expect(cashierPage.getByText("Orders on this bill")).toBeVisible();
-  // Only "Paid Online" is offered here: the money is with the platform, so
-  // the counter rails must not be reachable for this bill.
-  await expect(cashierPage.getByRole("button", { name: "Paid Online" })).toBeVisible();
-  await expect(cashierPage.getByRole("button", { name: "Cash", exact: true })).toHaveCount(0);
+  // An online order can be settled any of the four ways, so the cashier can
+  // record how it was really paid (§ Online payment tracking, 2026-09-18).
+  // "Paid Online" is merely the starting selection, not the only option.
+  for (const method of ["Cash", "M-Pesa Paybill", "Card", "Paid Online"]) {
+    await expect(cashierPage.getByRole("button", { name: method, exact: true })).toBeVisible();
+  }
+  await expect(cashierPage.getByText(/Already paid on the platform/)).toBeVisible();
+
+  // Tapping Cash says so plainly — this money IS counted in the drawer.
+  await cashierPage.getByRole("button", { name: "Cash", exact: true }).click();
+  await expect(cashierPage.getByText(/Counts as Cash at the counter/)).toBeVisible();
+
+  // Settle it as paid on the platform, which is what this order was.
+  await cashierPage.getByRole("button", { name: "Paid Online", exact: true }).click();
   await cashierPage.getByRole("button", { name: "Confirm Payment" }).click();
   await expect(cashierPage.getByText(/Bill settled/)).toBeVisible();
+  // The receipt records how it was paid.
+  await expect(cashierPage.getByText(/Paid Online/).first()).toBeVisible();
 
   // The second order is untouched and still open.
   await waiterPage.goto("/online");

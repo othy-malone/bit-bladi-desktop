@@ -238,9 +238,15 @@ export async function paymentBalances(): Promise<PaymentBalancesDto> {
   const expenses = await prisma.expense.findMany({ where: { voidedAt: null } });
   const withdrawals = await prisma.cashWithdrawal.findMany({ where: { voidedAt: null } });
 
-  // Only the three rails the business actually holds money in. Online
-  // sales are revenue but never a balance the restaurant can spend from or
-  // count — the delivery platform holds that money, not the till.
+  // Only the three rails the business actually holds money in. Money a
+  // delivery platform kept is never a balance the restaurant can spend from
+  // or count, so it is reported separately as onlinePaid below.
+  //
+  // Note what is NOT special here: an online order settled at the counter in
+  // cash lands in CASH like any other cash, because moneyReceivedByMethod
+  // groups by the payment's method and has no idea the order came from the
+  // Online tile. That is exactly the behaviour wanted — where the money was
+  // received is what decides the balance, not how the order arrived.
   const balances: Record<DrawerPaymentMethodCode, number> = {
     CASH: money.CASH.net,
     MPESA: money.MPESA.net,
@@ -261,6 +267,9 @@ export async function paymentBalances(): Promise<PaymentBalancesDto> {
     cash: balances.CASH.toFixed(2),
     mpesa: balances.MPESA.toFixed(2),
     card: balances.CARD.toFixed(2),
+    // Its own line, never inside total: the platform holds it, and no
+    // expense or withdrawal can be drawn against it.
+    onlinePaid: money.ONLINE.net.toFixed(2),
     total: total.toFixed(2),
   };
 }

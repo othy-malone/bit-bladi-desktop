@@ -63,7 +63,9 @@ export function findOpenOnlineSessions(tableId: string) {
     where: { tableId, closedAt: null },
     include: {
       billPrintedBy: true,
-      bills: true,
+      // Payments come along so the list can show where an order's money has
+      // arrived so far, without opening the bill (§ Online payment tracking).
+      bills: { include: { payments: { include: { method: true } } } },
       orders: {
         include: { items: true, waiter: true, kitchenOrder: true },
         orderBy: { createdAt: "asc" },

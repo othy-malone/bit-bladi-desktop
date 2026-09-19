@@ -21,6 +21,10 @@ export async function salesByOrderTypeHandler(_req: Request, res: Response) {
   res.json({ data: await reportService.salesByOrderType() });
 }
 
+export async function onlinePaymentsByMethodHandler(_req: Request, res: Response) {
+  res.json({ data: await reportService.onlinePaymentsByMethod() });
+}
+
 export async function cancellationReportHandler(_req: Request, res: Response) {
   res.json({ data: await reportService.cancellationReport() });
 }

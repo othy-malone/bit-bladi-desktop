@@ -158,6 +158,12 @@ function BreakdownRow({ label, amount, percentage }: { label: string; amount: st
  * 2026-09-07 — replaces the old "Owner Balance"/"Remaining Business
  * Earnings" card, which is removed entirely; this is now the one headline
  * "how much does the business actually have" figure on the dashboard).
+ *
+ * Paid Online sits beside them and stays OUT of that total (§ Online payment
+ * tracking, 2026-09-18): the delivery platform holds that money, so it is
+ * not something the restaurant can count or spend, and no expense or
+ * withdrawal comes out of it. An online order paid in cash at the door is
+ * not here — it is ordinary cash and is already inside the Cash tile.
  */
 function PaymentBalancesCard() {
   const balances = usePaymentBalancesQuery();
@@ -168,17 +174,28 @@ function PaymentBalancesCard() {
         <h2 className="text-sm font-semibold uppercase tracking-wide text-neutral-500">Payment Balances</h2>
         <p className="text-xs text-neutral-400">Current actual balances — not affected by the period selector below.</p>
       </div>
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         <KpiTile icon="cash" tone="sage" label="Cash" value={formatMoney(balances.data.cash)} />
         <KpiTile icon="mpesa" tone="eucalyptus" label="M-Pesa" value={formatMoney(balances.data.mpesa)} />
         <KpiTile icon="card" tone="blush" label="Card" value={formatMoney(balances.data.card)} />
+        <KpiTile icon="total" tone="eucalyptus" label="Paid Online" value={formatMoney(balances.data.onlinePaid)} />
         <KpiTile icon="total" tone="burgundy" label="Total Revenue" value={formatMoney(balances.data.total)} />
       </div>
+      <p className="mt-2 text-xs text-neutral-400">
+        Total Revenue is Cash + M-Pesa + Card — the money you actually hold. Paid Online is held by the
+        delivery platform, so it is shown on its own. Online orders paid in cash, M-Pesa or card at the
+        counter are already inside those three.
+      </p>
     </div>
   );
 }
 
-const PAYMENT_METHOD_LABELS: Record<string, string> = { CASH: "Cash", MPESA: "M-Pesa", CARD: "Card" };
+const PAYMENT_METHOD_LABELS: Record<string, string> = {
+  CASH: "Cash",
+  MPESA: "M-Pesa",
+  CARD: "Card",
+  ONLINE: "Paid Online",
+};
 
 function BusinessDayBar() {
   const { accessToken } = useAuth();

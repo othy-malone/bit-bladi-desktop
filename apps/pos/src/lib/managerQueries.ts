@@ -26,6 +26,7 @@ import type {
   PaymentDiscrepancyDto,
   PaymentReportRow,
   PrinterDto,
+  OnlinePaymentMethodRow,
   ProductReportRow,
   SalesByOrderTypeRow,
   PublicUser,
@@ -331,6 +332,15 @@ export function useSalesByOrderTypeQuery() {
   return useQuery({
     queryKey: ["reports", "order-types"],
     queryFn: () => request<SalesByOrderTypeRow[]>("/reports/order-types"),
+  });
+}
+
+/** Where the money for online orders actually arrived, by method. */
+export function useOnlinePaymentsQuery() {
+  const request = useAuthedRequest();
+  return useQuery({
+    queryKey: ["reports", "online-payments"],
+    queryFn: () => request<OnlinePaymentMethodRow[]>("/reports/online-payments"),
   });
 }
 

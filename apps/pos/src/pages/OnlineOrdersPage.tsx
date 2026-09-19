@@ -39,6 +39,11 @@ function OnlineOrderRow({
         {order.deliveryAddress && (
           <span className="block truncate text-xs text-neutral-400">{order.deliveryAddress}</span>
         )}
+        {order.paymentMethods.length > 0 && (
+          <span className="block truncate text-xs font-medium text-sage-green">
+            Paid by {order.paymentMethods.join(" + ")}
+          </span>
+        )}
       </span>
       <span className="shrink-0 text-right">
         <span className="block font-semibold text-neutral-800">{formatMoney(order.total)}</span>

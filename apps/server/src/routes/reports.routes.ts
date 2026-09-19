@@ -13,6 +13,12 @@ router.get("/products", requireAuth, canView, asyncHandler(reportController.prod
 router.get("/staff", requireAuth, canView, asyncHandler(reportController.staffReportHandler));
 router.get("/payments", requireAuth, canView, asyncHandler(reportController.paymentReportHandler));
 router.get("/order-types", requireAuth, canView, asyncHandler(reportController.salesByOrderTypeHandler));
+router.get(
+  "/online-payments",
+  requireAuth,
+  canView,
+  asyncHandler(reportController.onlinePaymentsByMethodHandler)
+);
 router.get("/cancellations", requireAuth, canView, asyncHandler(reportController.cancellationReportHandler));
 
 export default router;

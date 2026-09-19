@@ -147,7 +147,7 @@ export interface ManagedCategoryDto {
 // ── Tables & Orders ──────────────────────────────────────────────────
 
 /** This build's version — shown by /health and in the release notes (docs/RELEASE.md). */
-export const APP_VERSION = "0.5.0";
+export const APP_VERSION = "0.5.1";
 
 /**
  * The most of one dish a single order line can ask for (production hardening
@@ -242,6 +242,13 @@ export interface OnlineOrderSummaryDto {
   sessionId: string;
   orderNumbers: number[];
   total: string;
+  /**
+   * How this order has been paid so far, as the labels the cashier tapped
+   * ("Cash", "M-Pesa Paybill", "Paid Online", ...) — empty until the first
+   * payment. Lets the floor see where an online order's money actually came
+   * from without opening the bill.
+   */
+  paymentMethods: string[];
   customerName: string | null;
   customerPhone: string | null;
   deliveryAddress: string | null;
@@ -653,6 +660,27 @@ export interface PaymentReportRow {
   count: number;
 }
 
+/**
+ * One payment method's share of what online orders actually brought in
+ * (§ Online payment tracking, 2026-09-18) — payments recorded on bills whose
+ * session sits on the ONLINE pseudo-table, grouped by the method the cashier
+ * chose.
+ *
+ * Payment-based, not order-based, so it answers "where did the money for
+ * online orders arrive" rather than "what was ordered online". It is a
+ * filtered view of payments that are already counted once in Sales,
+ * Transactions, Revenue and the Payment Breakdown — it adds no new money to
+ * any total, and must never be added to them.
+ */
+export interface OnlinePaymentMethodRow {
+  methodCode: PaymentMethodCode;
+  label: string;
+  count: number;
+  total: string;
+  /** True for ONLINE: settled on the platform, so none of it reached a till. */
+  isOffCounter: boolean;
+}
+
 /** Sales split by how the order reached the restaurant (§ Sales by Order Type). */
 export interface SalesByOrderTypeRow {
   kind: OrderType;
@@ -838,6 +866,22 @@ export interface PaymentBalancesDto {
   cash: string;
   mpesa: string;
   card: string;
+  /**
+   * Online orders the customer paid for on the delivery platform, all time
+   * (§ Online payment tracking, 2026-09-18). Deliberately its own figure and
+   * never folded into cash/mpesa/card: the platform holds this money, so it
+   * can never be counted at close or spent from, and an expense or
+   * withdrawal can never be drawn against it.
+   *
+   * An online order settled AT THE COUNTER is not here — it is an ordinary
+   * Cash/M-Pesa/Card payment and lands in that balance, which is the whole
+   * point of letting the cashier record how an online order was really paid.
+   */
+  onlinePaid: string;
+  /**
+   * cash + mpesa + card — unchanged. What the business actually holds and
+   * can spend, which is why onlinePaid stays out of it.
+   */
   total: string;
 }
 
