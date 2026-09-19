@@ -30,6 +30,35 @@ const itemInclude = { category: true, _count: { select: { recipeLines: true } } 
  */
 const nameKey = (name: string) => name.trim().toLowerCase();
 
+/**
+ * The dishes a stock item feeds that could still be SOLD — i.e. recipe
+ * lines on an available dish.
+ *
+ * A disabled dish's recipe is dormant: it cannot be ordered, so nothing can
+ * silently under-deduct while it stays that way, and re-enabling it already
+ * shows up on the menu screen as "Not tracking"/"Under-deducting" (§ menu ↔
+ * stock linking). Counting dormant recipes as blockers is what trapped a
+ * manager who had already taken a prepared dish off the menu and then could
+ * neither deactivate nor remove its stock item, with no duplicate to merge
+ * it into (reported 2026-09-19, "Kuku Soup").
+ */
+async function findSellableDishesUsing(inventoryItemId: string): Promise<string[]> {
+  const lines = await prisma.menuItemIngredient.findMany({
+    where: { inventoryItemId, menuItem: { isAvailable: true } },
+    select: { menuItem: { select: { name: true } } },
+  });
+  return lines.map((l) => l.menuItem.name);
+}
+
+/** One wording for both the deactivate and the delete guard, so they can't drift. */
+function recipeStillInUseMessage(itemName: string, dishes: string[]): string {
+  return (
+    `${itemName} still feeds ${dishes.length} dish${dishes.length === 1 ? "" : "es"} still on the menu ` +
+    `(${dishes.join(", ")}). Change ${dishes.length === 1 ? "that recipe" : "those recipes"} first, ` +
+    `or take ${dishes.length === 1 ? "that dish" : "those dishes"} off the menu.`
+  );
+}
+
 /** Case-insensitive name lookup — see nameKey. `exceptId` skips the row being renamed. */
 async function findItemByName(name: string, exceptId?: string) {
   const key = nameKey(name);
@@ -217,16 +246,9 @@ export async function updateItem(
   // merging a duplicate away still works, because mergeItems moves the
   // recipe lines off the duplicate before it deactivates it.
   if (input.isActive === false && existing.isActive) {
-    const dishes = await prisma.menuItemIngredient.findMany({
-      where: { inventoryItemId: id },
-      select: { menuItem: { select: { name: true } } },
-    });
+    const dishes = await findSellableDishesUsing(id);
     if (dishes.length > 0) {
-      const names = dishes.map((d) => d.menuItem.name).join(", ");
-      throw AppError.conflict(
-        `${existing.name} still feeds ${dishes.length} dish${dishes.length === 1 ? "" : "es"} (${names}). ` +
-          `Change ${dishes.length === 1 ? "that recipe" : "those recipes"} first, or merge this item into the one you're keeping.`
-      );
+      throw AppError.conflict(recipeStillInUseMessage(existing.name, dishes));
     }
   }
 
@@ -270,6 +292,76 @@ export interface MergeResult {
   droppedRecipeLines: number;
   movedTransactions: number;
   quantityMoved: string;
+}
+
+/**
+ * Permanently removes a stock item — the owner-only, irreversible option
+ * beside deactivating it (§ Delete stock item, 2026-09-19).
+ *
+ * What it destroys: the item row, its whole InventoryTransaction ledger
+ * (every receipt, adjustment, wastage and sale deduction it ever recorded)
+ * and any dormant recipe lines still pointing at it.
+ *
+ * What it CANNOT touch, by the shape of the schema rather than by care
+ * taken here: orders, receipts, bills, payments and every sales report.
+ * None of them reference InventoryItem — an OrderItem carries its own
+ * nameSnapshot/priceSnapshot and points at a MenuItem, never at stock. So a
+ * past order that included this item stays complete, its receipt still
+ * reprints, and revenue is unaffected. Cancelling such an order later is a
+ * clean no-op: reverseSaleDeduction finds no SALE rows for it and returns
+ * early.
+ *
+ * Refused while a dish that is still ON THE MENU uses it, because deleting
+ * the recipe line underneath a sellable dish would silently stop it
+ * tracking stock — the same rule, and the same wording, as deactivating.
+ *
+ * Nothing about this is recoverable, so the audit entry records what was
+ * destroyed (name, unit, quantity on hand, how many ledger rows and which
+ * dormant dishes lost a recipe line). That trail is the only thing left
+ * afterwards, which is exactly why it is written in full.
+ */
+export async function deleteItem(id: string, actorId: string, ctx: RequestContext): Promise<void> {
+  const existing = await prisma.inventoryItem.findUnique({ where: { id } });
+  if (!existing) {
+    throw AppError.notFound("Stock item not found");
+  }
+
+  const sellable = await findSellableDishesUsing(id);
+  if (sellable.length > 0) {
+    throw AppError.conflict(recipeStillInUseMessage(existing.name, sellable));
+  }
+
+  // Counted before the delete — afterwards there is nothing left to count.
+  const dormantLines = await prisma.menuItemIngredient.findMany({
+    where: { inventoryItemId: id },
+    select: { menuItem: { select: { name: true } } },
+  });
+  const ledgerRows = await prisma.inventoryTransaction.count({ where: { inventoryItemId: id } });
+
+  // One transaction: the children first (neither relation cascades), then
+  // the item. Either all of it goes or none of it does — a half-deleted
+  // item with orphaned ledger rows would be worse than not deleting at all.
+  await prisma.$transaction([
+    prisma.menuItemIngredient.deleteMany({ where: { inventoryItemId: id } }),
+    prisma.inventoryTransaction.deleteMany({ where: { inventoryItemId: id } }),
+    prisma.inventoryItem.delete({ where: { id } }),
+  ]);
+
+  await recordAuditLog({
+    userId: actorId,
+    action: "INVENTORY_ITEM_DELETED",
+    entityType: "InventoryItem",
+    entityId: id,
+    oldValue: {
+      name: existing.name,
+      unit: existing.unit,
+      quantityOnHand: existing.quantityOnHand.toString(),
+      ledgerRowsDestroyed: ledgerRows,
+      recipeLinesRemoved: dormantLines.map((l) => l.menuItem.name),
+    },
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
 }
 
 /**

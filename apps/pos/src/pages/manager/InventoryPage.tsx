@@ -6,8 +6,10 @@ import type {
   InventoryItemDto,
   InventoryTxType,
 } from "@bit-bladi/types";
+import { hasPermission } from "@bit-bladi/types";
 import { Button } from "@bit-bladi/ui";
 import { PageContainer } from "../../components/PageContainer";
+import { useAuth } from "../../lib/AuthContext";
 import { UnitPicker } from "../../components/UnitPicker";
 import { usePageHeader } from "../../lib/PageHeaderContext";
 import { useSocket } from "../../lib/useSocket";
@@ -20,6 +22,7 @@ import {
   useInventoryTransactionsQuery,
   useMergeInventoryItemMutation,
   useRecordInventoryTransactionMutation,
+  useDeleteInventoryItemMutation,
   useUpdateInventoryItemMutation,
 } from "../../lib/managerQueries";
 
@@ -468,6 +471,11 @@ function ItemRow({
   allItems: InventoryItemDto[];
 }) {
   const updateItem = useUpdateInventoryItemMutation();
+  const { user } = useAuth();
+  // Owner-only, matching ROLE_PERMISSIONS.DELETE_INVENTORY_ITEM — the
+  // server enforces it regardless; hiding it keeps an irreversible action
+  // out of a manager's reach rather than letting them find it via a 403.
+  const canDeletePermanently = hasPermission(user?.role, "DELETE_INVENTORY_ITEM");
   // Neither sales nor manual movements can take stock below zero any more;
   // a negative figure can only be left over from before that rule, and
   // means the count is wrong and needs a recount.
@@ -530,11 +538,76 @@ function ItemRow({
           <EditItemDetailsControl item={item} />
           <ChangeCategoryControl item={item} categories={categories} />
           <MergeItemControl item={item} allItems={allItems} />
+          {canDeletePermanently && <DeleteItemControl item={item} />}
+        </div>
+      )}
+      {/* A deactivated item is the usual resting place for something no
+          longer stocked — but the owner can still remove it for good. */}
+      {!item.isActive && canDeletePermanently && (
+        <div className="mt-2">
+          <DeleteItemControl item={item} />
         </div>
       )}
       {updateItem.isError && (
         <p className="mt-1 text-xs text-red-600" role="alert">
           {updateItem.error instanceof ApiError ? updateItem.error.message : "Couldn't update that item."}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Permanently deleting a stock item (§ Delete stock item, 2026-09-19) —
+ * owner-only, and the one action on this page that cannot be undone, so it
+ * sits behind an explicit two-step confirmation that spells out what goes.
+ *
+ * Deliberately not offered to a manager: they keep every reversible action
+ * (record movement, rename, re-categorise, merge, deactivate), and the
+ * server enforces the same rule regardless of what this renders.
+ */
+function DeleteItemControl({ item }: { item: InventoryItemDto }) {
+  const deleteItem = useDeleteInventoryItemMutation();
+  const [confirming, setConfirming] = useState(false);
+
+  if (!confirming) {
+    return (
+      <button className="text-xs font-medium text-red-600 underline" onClick={() => setConfirming(true)}>
+        Delete permanently
+      </button>
+    );
+  }
+
+  return (
+    <div className="w-full rounded-lg border border-red-300 bg-red-50 p-3">
+      <p className="mb-1 text-sm font-semibold text-red-800">Delete permanently?</p>
+      <p className="mb-1 text-xs text-red-800">
+        This will permanently remove <span className="font-semibold">{item.name}</span> and its related
+        recipe/history references. This cannot be undone.
+      </p>
+      <p className="mb-3 text-xs text-neutral-600">
+        Past orders, bills, receipts and sales reports are not affected — they keep their own record of what
+        was sold. What is lost is this item&rsquo;s stock movement history.
+      </p>
+      <div className="flex items-center gap-3">
+        <Button
+          variant="danger"
+          disabled={deleteItem.isPending}
+          onClick={() => deleteItem.mutate(item.id, { onSuccess: () => setConfirming(false) })}
+        >
+          {deleteItem.isPending ? "Deleting..." : "Yes, delete permanently"}
+        </Button>
+        <button
+          className="text-xs text-neutral-600 underline"
+          disabled={deleteItem.isPending}
+          onClick={() => setConfirming(false)}
+        >
+          Cancel
+        </button>
+      </div>
+      {deleteItem.isError && (
+        <p className="mt-2 text-xs font-medium text-red-700" role="alert">
+          {deleteItem.error instanceof ApiError ? deleteItem.error.message : "Couldn't delete that item."}
         </p>
       )}
     </div>

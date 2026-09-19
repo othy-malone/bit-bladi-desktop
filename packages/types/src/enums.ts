@@ -311,6 +311,13 @@ export const ROLE_PERMISSIONS = {
   // (which are OWNER+MANAGER) — adding/removing tables changes the
   // restaurant's floor plan, not day-to-day operations.
   MANAGE_TABLES: ["OWNER"],
+  // Owner-only for the same reason, and a step further: permanently
+  // deleting a stock item destroys its whole movement history and cannot be
+  // undone (§ Delete stock item, 2026-09-19). A manager can still do every
+  // reversible thing — record movements, rename, re-categorise, merge a
+  // duplicate away, deactivate — which covers day-to-day work; only the
+  // irreversible one is held back to the owner.
+  DELETE_INVENTORY_ITEM: ["OWNER"],
   // Stock items and stock movements (in/out/adjustment/wastage) — product
   // decision: only Owner/Manager manage stock, same audience as the other
   // back-office MANAGE_* permissions. No WAITER/CASHIER access at all.

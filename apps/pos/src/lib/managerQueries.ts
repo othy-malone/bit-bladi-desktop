@@ -855,6 +855,24 @@ export function useUpdateInventoryItemMutation() {
 }
 
 /**
+ * Permanently deletes a stock item (owner-only, irreversible). Invalidates
+ * the menu too: deleting takes any dormant recipe lines with it, so a dish
+ * that pointed at this item becomes untracked and its status on Menu
+ * Management changes.
+ */
+export function useDeleteInventoryItemMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => request<void>(`/inventory/items/${id}`, { method: "DELETE" }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["inventory"] });
+      queryClient.invalidateQueries({ queryKey: ["menu"] });
+    },
+  });
+}
+
+/**
  * Folds a duplicate stock item into the one being kept. Invalidates the
  * menu as well as the inventory: merging re-points recipe lines, so a
  * dish's "uses per one sold" can name a different stock item afterwards.

@@ -14,6 +14,9 @@ import * as inventoryController from "../controllers/inventoryController.js";
 
 const router = Router();
 const canManage = requireRole(...ROLE_PERMISSIONS.MANAGE_INVENTORY);
+// Permanently deleting a stock item is owner-only and irreversible — every
+// reversible action above stays open to managers.
+const canDelete = requireRole(...ROLE_PERMISSIONS.DELETE_INVENTORY_ITEM);
 
 router.get("/categories", requireAuth, canManage, asyncHandler(inventoryController.listCategoriesHandler));
 router.post(
@@ -48,6 +51,7 @@ router.post(
   validateBody(mergeInventoryItemSchema),
   asyncHandler(inventoryController.mergeItemHandler)
 );
+router.delete("/items/:id", requireAuth, canDelete, asyncHandler(inventoryController.deleteItemHandler));
 router.post(
   "/items/:id/transactions",
   requireAuth,

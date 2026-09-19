@@ -53,6 +53,11 @@ export async function mergeItemHandler(req: Request, res: Response) {
   res.json({ data: result });
 }
 
+export async function deleteItemHandler(req: Request, res: Response) {
+  await inventoryService.deleteItem(req.params.id!, req.user!.id, requestContext(req));
+  res.status(204).send();
+}
+
 export async function listTransactionsHandler(req: Request, res: Response) {
   const data = await inventoryService.listTransactions({
     inventoryItemId: typeof req.query.itemId === "string" ? req.query.itemId : undefined,
