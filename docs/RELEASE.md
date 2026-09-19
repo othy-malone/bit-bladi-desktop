@@ -41,6 +41,22 @@ work.
 
 | 0.5.2 | Everything in 0.5.1, plus **the owner can permanently delete a stock item**, and a stock item is no longer held hostage by a dish that is already off the menu. Deleting is owner-only (managers keep every reversible action — record movement, rename, re-categorise, merge, deactivate) and stands behind an explicit "Delete permanently?" confirmation naming what goes. It removes the item, its whole movement ledger and any dormant recipe lines in one transaction. It cannot touch order history: nothing in the order → bill → payment → receipt chain references a stock item (an order line points at a menu item and carries its own name/price snapshot), so past orders still read back in full, receipts still reprint and revenue is unchanged; cancelling such an order afterwards is a clean no-op. Since nothing is recoverable, the audit entry records the name, unit, quantity on hand, how many ledger rows were destroyed and which dishes lost a recipe line. Deleting and deactivating are now both blocked only by a dish that is **still on the menu** — a disabled dish's recipe is dormant and cannot under-deduct, which is what previously trapped a prepared dish's stock item with no duplicate to merge it into ("Kuku Soup"). No schema change and no migration. |
 
+| 0.6.0 | Everything in 0.5.2, plus **a dish that has already been sold can be deleted**. It never could before: `OrderItem.menuItemId` was a NOT NULL foreign key, so the menu row had to stay alive purely to satisfy it, and a dish mistyped once and sold once could never be removed. Nothing in the server ever reads through that link — every receipt, bill, KOT, report and API response renders from the order line's own `nameSnapshot`/`priceSnapshot` — so the column is now nullable with `ON DELETE SET NULL`. Deleting the dish clears the link and leaves the order line whole: past orders still total the same, receipts still reprint, and the dish still appears by name in the product report. Deleting a **sold** dish is owner-only, matching stock items; a dish nobody ever ordered stays deletable by any manager, and a dish still on the menu must be disabled first. |
+
+> **0.6.0 adds one database migration**
+> (`20260919140000_order_item_menu_item_nullable`). It is the first migration
+> in this project that REBUILDS a table: SQLite cannot relax a column to
+> nullable or change a foreign key's action in place. That is safe here
+> specifically because `OrderItem` carries no triggers — the integrity guards
+> live on Order, Bill, RestaurantTable, KitchenOrder, User, Payment,
+> TableSession and the shortage tables, none of them this one — so the
+> rebuild has nothing to silently drop, and its single index is recreated in
+> the migration. Rehearsed against a copy of the live database before
+> release: 35 order lines, 92 units, KES 44,050 of order value and all 26
+> triggers came through identical, with `PRAGMA foreign_key_check` clean.
+> Rolling back from it needs a database restore — see section 5, and take a
+> backup immediately before installing.
+
 > **0.5.0 adds one database migration**
 > (`20260918090000_add_online_orders`). It is additive only —
 > `ALTER TABLE ... ADD COLUMN` plus the ONLINE pseudo-table and the

@@ -100,6 +100,6 @@ export async function setMenuItemRecipeHandler(req: Request, res: Response) {
 }
 
 export async function deleteMenuItemHandler(req: Request, res: Response) {
-  await menuService.deleteMenuItem(req.params.id!, req.user!.id, requestContext(req));
+  await menuService.deleteMenuItem(req.params.id!, req.user!, requestContext(req));
   res.status(204).send();
 }

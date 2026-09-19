@@ -9,8 +9,9 @@ import type {
   SetMenuItemRecipeInput,
   UpdateMenuItemInput,
 } from "@bit-bladi/validation";
+import { hasPermission } from "@bit-bladi/types";
 import type { RequestContext } from "./authService.js";
-import type { MenuAvailabilityRow } from "@bit-bladi/types";
+import type { MenuAvailabilityRow, Role } from "@bit-bladi/types";
 import { computeMenuAvailability, notifyStockChanged } from "./inventoryService.js";
 
 export async function getMenu() {
@@ -220,16 +221,28 @@ export async function updateMenuItem(
 }
 
 /**
- * Never allowed on an item still available for ordering (disable it first —
- * that alone already removes it from every ordering screen) and never
- * allowed once it has real order history, which would corrupt receipts and
- * reports referencing it — those already store their own name/price
- * snapshot independent of this row, but the row itself is still the FK
- * target OrderItem.menuItemId points at, so deleting it would break every
- * past order that included it. A mistakenly-created item that was never
- * actually ordered has no such history and can be removed outright.
+ * Never allowed on a dish still available for ordering — disable it first,
+ * which already removes it from every ordering screen and makes the removal
+ * a deliberate two-step act.
+ *
+ * Order history no longer blocks it (§ deleting a dish that has been
+ * ordered, 2026-09-19). It used to: OrderItem.menuItemId was a NOT NULL
+ * foreign key, so the dish row had to stay alive purely to satisfy it, and
+ * a dish mistyped once and sold once could never be corrected or removed.
+ * That column is now nullable with ON DELETE SET NULL, so deleting the dish
+ * clears the link and leaves the order line whole — its nameSnapshot and
+ * priceSnapshot are what receipts, bills, KOTs and the product report
+ * actually render, and nothing anywhere reads back through the relation.
+ *
+ * Deleting a dish that HAS been sold is owner-only, matching stock items:
+ * it is the irreversible one. A never-ordered mistake stays deletable by
+ * any manager, exactly as before — this takes nothing away.
  */
-export async function deleteMenuItem(id: string, actorId: string, ctx: RequestContext) {
+export async function deleteMenuItem(
+  id: string,
+  actor: { id: string; role: Role },
+  ctx: RequestContext
+) {
   const existing = await menuRepository.findMenuItemById(id);
   if (!existing) {
     throw AppError.notFound("Menu item not found");
@@ -237,21 +250,29 @@ export async function deleteMenuItem(id: string, actorId: string, ctx: RequestCo
   if (existing.isAvailable) {
     throw AppError.conflict("Disable this item before deleting it");
   }
+
   const orderCount = await menuRepository.countOrderItemsForMenuItem(id);
-  if (orderCount > 0) {
-    throw AppError.conflict(
-      "This item has been ordered before, so it can't be deleted — its order history depends on it. It can stay disabled."
+  if (orderCount > 0 && !hasPermission(actor.role, "DELETE_SOLD_MENU_ITEM")) {
+    throw AppError.forbidden(
+      `${existing.name} has been sold ${orderCount} time${orderCount === 1 ? "" : "s"} — only the owner can permanently delete a dish with sales history.`
     );
   }
 
   await menuRepository.deleteMenuItem(id);
 
   await recordAuditLog({
-    userId: actorId,
+    userId: actor.id,
     action: "MENU_ITEM_DELETED",
     entityType: "MenuItem",
     entityId: id,
-    oldValue: { name: existing.name, price: existing.price.toString() },
+    oldValue: {
+      name: existing.name,
+      price: existing.price.toString(),
+      // Past order lines keep their own name and price; what is recorded
+      // here is how much history was pointing at the deleted row, since
+      // nothing about the deletion can be undone.
+      orderLinesUnlinked: orderCount,
+    },
     ip: ctx.ip,
     userAgent: ctx.userAgent,
   });

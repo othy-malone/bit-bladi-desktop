@@ -149,7 +149,7 @@ describe("Menu management", () => {
     expect(stillAvailable.status).toBe(409);
   });
 
-  it("rejects deleting a disabled item that has real order history", async () => {
+  it("lets only the owner delete a disabled item that has real order history", async () => {
     const cat = await request(app)
       .post("/api/v1/menu/categories")
       .set("Authorization", `Bearer ${managerToken}`)
@@ -171,11 +171,15 @@ describe("Menu management", () => {
       .set("Authorization", `Bearer ${managerToken}`)
       .send({ isAvailable: false });
 
-    const deleteAttempt = await request(app)
+    // A dish that has been SOLD is part of the restaurant's trading history,
+    // so removing it for good is the owner's call (§ deleting a dish that
+    // has been ordered, 2026-09-19 — this used to be refused outright, which
+    // left a dish mistyped once and sold once uncorrectable forever).
+    const asManager = await request(app)
       .delete(`/api/v1/menu/items/${itemId}`)
       .set("Authorization", `Bearer ${managerToken}`);
-    expect(deleteAttempt.status).toBe(409);
-    expect(deleteAttempt.body.error.message).toMatch(/ordered before/);
+    expect(asManager.status).toBe(403);
+    expect(asManager.body.error.message).toMatch(/only the owner/i);
 
     // Confirmed still there — the rejected attempt must not have removed it.
     const managementView = await request(app)
@@ -185,6 +189,17 @@ describe("Menu management", () => {
       .flatMap((c: { items: { id: string }[] }) => c.items)
       .some((i: { id: string }) => i.id === itemId);
     expect(stillExists).toBe(true);
+
+    // The owner can, and the order it was sold on survives intact: the line
+    // keeps its own name and price and simply loses the link.
+    const asOwner = await request(app)
+      .delete(`/api/v1/menu/items/${itemId}`)
+      .set("Authorization", `Bearer ${ownerToken}`);
+    expect(asOwner.status).toBe(204);
+
+    const line = await prisma.orderItem.findFirstOrThrow({ where: { nameSnapshot: "Discontinued Dish" } });
+    expect(line.menuItemId).toBeNull();
+    expect(Number(line.priceSnapshot)).toBe(300);
   });
 
   it("lets a manager delete a disabled item that was never ordered", async () => {

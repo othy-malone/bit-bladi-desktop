@@ -791,15 +791,22 @@ function collapseToSaleLines(
  */
 export async function applySaleDeduction(
   tx: Prisma.TransactionClient,
-  order: { id: string; orderNumber: number; items: { menuItemId: string; quantity: number }[] },
+  order: { id: string; orderNumber: number; items: { menuItemId: string | null; quantity: number }[] },
   actorId: string
 ): Promise<string[]> {
+  // A line whose dish has since been deleted has no menuItemId and no recipe
+  // to look up. It can't occur on an order being created right now — the
+  // dish was just read to price it — but the column is nullable, so the
+  // impossible case is narrowed here rather than asserted away.
+  const linkedItems = order.items.filter(
+    (i): i is { menuItemId: string; quantity: number } => i.menuItemId !== null
+  );
   const recipeLines = await tx.menuItemIngredient.findMany({
-    where: { menuItemId: { in: order.items.map((i) => i.menuItemId) } },
+    where: { menuItemId: { in: linkedItems.map((i) => i.menuItemId) } },
     select: { menuItemId: true, inventoryItemId: true, quantityPerSale: true },
   });
 
-  const saleLines = collapseToSaleLines(order.items, recipeLines);
+  const saleLines = collapseToSaleLines(linkedItems, recipeLines);
   if (saleLines.length === 0) return [];
 
   for (const line of saleLines) {

@@ -353,8 +353,15 @@ model OrderItem {
   id            String   @id @default(uuid())
   orderId       String
   order         Order    @relation(fields: [orderId], references: [id])
-  menuItemId    String
-  menuItem      MenuItem @relation(fields: [menuItemId], references: [id])
+  // Nullable since 2026-09-19 (§ deleting a dish that has been ordered).
+  // The line's own nameSnapshot/priceSnapshot below are what every receipt,
+  // bill, KOT and report actually renders — nothing anywhere reads through
+  // this relation — so the link exists only to say which dish was tapped at
+  // the time. Clearing it when that dish is deleted keeps the order line
+  // complete and the history honest, instead of keeping a menu row alive
+  // forever purely to satisfy a foreign key.
+  menuItemId    String?
+  menuItem      MenuItem? @relation(fields: [menuItemId], references: [id], onDelete: SetNull)
   nameSnapshot  String
   priceSnapshot Decimal
   quantity      Int

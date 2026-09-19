@@ -1,8 +1,9 @@
 import { useRef, useState } from "react";
-import { formatMoney } from "@bit-bladi/types";
+import { formatMoney, hasPermission } from "@bit-bladi/types";
 import type { ManagedCategoryDto, ManagedMenuItemDto, MenuItemDto } from "@bit-bladi/types";
 import { Button, StatusBadge } from "@bit-bladi/ui";
 import { PageContainer } from "../../components/PageContainer";
+import { useAuth } from "../../lib/AuthContext";
 import { MenuItemImage } from "../../components/MenuItemImage";
 import { UnitPicker } from "../../components/UnitPicker";
 import { ApiError } from "../../lib/apiClient";
@@ -107,15 +108,21 @@ function ItemPhotoControl({ item, categoryName }: { item: MenuItemDto; categoryN
 }
 
 /**
- * Only ever shown on an already-disabled item (see MenuItemCard below) —
- * the server independently refuses to delete an available item, or one
- * with real order history, but surfacing the "Disable" step as a
- * precondition here means a manager only hits that second, less obvious
- * rejection (order history) on an item actually worth trying to delete.
+ * Only ever shown on an already-disabled dish (see MenuItemCard below) —
+ * the server refuses to delete one still on the menu, and surfacing
+ * "Disable" as the precondition keeps the removal a deliberate two-step act.
+ *
+ * A dish that has been SOLD can be deleted too since 2026-09-19, but only
+ * by the owner: its order lines keep their own name and price, so the
+ * history stays whole, but the dish row itself does not come back. The
+ * confirmation says so plainly rather than making the owner guess whether
+ * past receipts are about to change.
  */
 function DeleteItemControl({ item }: { item: MenuItemDto }) {
   const deleteItem = useDeleteMenuItemMutation();
+  const { user } = useAuth();
   const [confirming, setConfirming] = useState(false);
+  const isOwner = hasPermission(user?.role, "DELETE_SOLD_MENU_ITEM");
 
   if (!confirming) {
     return (
@@ -126,20 +133,35 @@ function DeleteItemControl({ item }: { item: MenuItemDto }) {
   }
 
   return (
-    <div className="flex items-center gap-1.5">
-      <span className="text-xs text-neutral-500">Delete permanently?</span>
-      <button
-        className="text-xs font-medium text-red-600 underline disabled:text-neutral-300"
-        disabled={deleteItem.isPending}
-        onClick={() => deleteItem.mutate(item.id)}
-      >
-        {deleteItem.isPending ? "Deleting..." : "Confirm"}
-      </button>
-      <button className="text-xs text-neutral-500 underline" onClick={() => setConfirming(false)} disabled={deleteItem.isPending}>
-        Cancel
-      </button>
+    <div className="w-full rounded-lg border border-red-300 bg-red-50 p-3">
+      <p className="mb-1 text-sm font-semibold text-red-800">Delete permanently?</p>
+      <p className="mb-1 text-xs text-red-800">
+        This will permanently remove <span className="font-semibold">{item.name}</span> from the menu. This
+        cannot be undone.
+      </p>
+      <p className="mb-3 text-xs text-neutral-600">
+        Past orders, bills, receipts and sales reports keep this dish exactly as it was sold — each line
+        stores its own name and price.
+        {!isOwner && " A dish that has already been sold can only be deleted by the owner."}
+      </p>
+      <div className="flex items-center gap-3">
+        <Button
+          variant="danger"
+          disabled={deleteItem.isPending}
+          onClick={() => deleteItem.mutate(item.id, { onSuccess: () => setConfirming(false) })}
+        >
+          {deleteItem.isPending ? "Deleting..." : "Yes, delete permanently"}
+        </Button>
+        <button
+          className="text-xs text-neutral-600 underline"
+          onClick={() => setConfirming(false)}
+          disabled={deleteItem.isPending}
+        >
+          Cancel
+        </button>
+      </div>
       {deleteItem.isError && (
-        <p className="w-full text-xs text-red-600" role="alert">
+        <p className="mt-2 text-xs font-medium text-red-700" role="alert">
           {deleteItem.error instanceof ApiError ? deleteItem.error.message : "Couldn't delete this item."}
         </p>
       )}

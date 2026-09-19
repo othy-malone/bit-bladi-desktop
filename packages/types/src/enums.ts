@@ -318,6 +318,12 @@ export const ROLE_PERMISSIONS = {
   // duplicate away, deactivate — which covers day-to-day work; only the
   // irreversible one is held back to the owner.
   DELETE_INVENTORY_ITEM: ["OWNER"],
+  // The same line drawn on the menu: a dish nobody ever ordered is a typo
+  // any manager can clear away, but one that has been SOLD is part of the
+  // restaurant's trading history, so removing it for good is the owner's
+  // call (§ deleting a dish that has been ordered, 2026-09-19). Past order
+  // lines survive either way — they carry their own name and price.
+  DELETE_SOLD_MENU_ITEM: ["OWNER"],
   // Stock items and stock movements (in/out/adjustment/wastage) — product
   // decision: only Owner/Manager manage stock, same audience as the other
   // back-office MANAGE_* permissions. No WAITER/CASHIER access at all.

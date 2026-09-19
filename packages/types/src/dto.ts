@@ -147,7 +147,7 @@ export interface ManagedCategoryDto {
 // ── Tables & Orders ──────────────────────────────────────────────────
 
 /** This build's version — shown by /health and in the release notes (docs/RELEASE.md). */
-export const APP_VERSION = "0.5.2";
+export const APP_VERSION = "0.6.0";
 
 /**
  * The most of one dish a single order line can ask for (production hardening
@@ -157,7 +157,13 @@ export const MAX_ORDER_ITEM_QUANTITY = 99;
 
 export interface OrderItemDto {
   id: string;
-  menuItemId: string;
+  /**
+   * Null once the dish itself has been deleted (§ deleting a dish that has
+   * been ordered). The line is still complete — `name` and `price` below are
+   * its own snapshot, taken when it was ordered, and are what every screen
+   * and printed document shows.
+   */
+  menuItemId: string | null;
   name: string;
   price: string;
   quantity: number;

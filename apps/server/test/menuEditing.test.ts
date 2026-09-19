@@ -26,9 +26,11 @@ import { prisma } from "../src/lib/prisma.js";
 const app = createApp();
 const OWNER = { email: "menuedit-owner@bitbladi.dev", pin: "3201" };
 const WAITER = { email: "menuedit-waiter@bitbladi.dev", pin: "3202" };
+const MANAGER = { email: "menuedit-manager@bitbladi.dev", pin: "3203" };
 
 let ownerToken: string;
 let waiterToken: string;
+let managerToken: string;
 let categoryId: string;
 let otherCategoryId: string;
 let tableId: string;
@@ -57,6 +59,9 @@ beforeAll(async () => {
   await prisma.user.create({
     data: { name: "Menu Waiter", email: WAITER.email, pinHash: await bcrypt.hash(WAITER.pin, 10), role: "WAITER" },
   });
+  await prisma.user.create({
+    data: { name: "Menu Manager", email: MANAGER.email, pinHash: await bcrypt.hash(MANAGER.pin, 10), role: "MANAGER" },
+  });
   const day = await prisma.businessDay.findFirst({ where: { isClosed: false } });
   if (!day) await prisma.businessDay.create({ data: { openedById: owner.id } });
   for (const key of ["order_number", "bill_number", "receipt_number"]) {
@@ -68,9 +73,75 @@ beforeAll(async () => {
 
   ownerToken = (await request(app).post("/api/v1/auth/login").send(OWNER)).body.data.accessToken;
   waiterToken = (await request(app).post("/api/v1/auth/login").send(WAITER)).body.data.accessToken;
+  managerToken = (await request(app).post("/api/v1/auth/login").send(MANAGER)).body.data.accessToken;
 });
 
 describe("Renaming a menu item", () => {
+  it("deletes a dish that has already been sold, keeping the order intact", async () => {
+    const item = await addItem(categoryId, "Sold Then Deleted", 250);
+    const order = await request(app)
+      .post("/api/v1/orders")
+      .set(auth(waiterToken))
+      .send({ tableId, items: [{ menuItemId: item.body.data.id, quantity: 2 }] });
+    expect(order.status).toBe(201);
+    const orderId = order.body.data.order.id;
+    const orderNumber = order.body.data.order.orderNumber;
+
+    await patchItem(item.body.data.id, { isAvailable: false });
+    const gone = await removeItem(item.body.data.id);
+    expect(gone.status).toBe(204);
+    expect(await prisma.menuItem.findUnique({ where: { id: item.body.data.id } })).toBeNull();
+
+    // The order line survives with its own name and price — the link is
+    // simply cleared, which is the whole point of the snapshot columns.
+    const line = await prisma.orderItem.findFirstOrThrow({ where: { orderId } });
+    expect(line.menuItemId).toBeNull();
+    expect(line.nameSnapshot).toBe("Sold Then Deleted");
+    expect(Number(line.priceSnapshot)).toBe(250);
+    expect(line.quantity).toBe(2);
+
+    // The order still totals the same and still reads back for the cashier.
+    const stillThere = await prisma.order.findUniqueOrThrow({ where: { id: orderId } });
+    expect(Number(stillThere.total)).toBe(500);
+    const found = await request(app)
+      .get(`/api/v1/orders/search?orderNumber=${orderNumber}`)
+      .set(auth(ownerToken));
+    expect(found.status).toBe(200);
+    expect(found.body.data.order.items[0].name).toBe("Sold Then Deleted");
+    expect(found.body.data.order.items[0].menuItemId).toBeNull();
+
+    // ...and it still appears by name in the product report.
+    const products = await request(app).get("/api/v1/reports/products").set(auth(ownerToken));
+    expect(products.body.data.some((r: { name: string }) => r.name === "Sold Then Deleted")).toBe(true);
+  });
+
+  it("lets only the owner delete a dish that has been sold", async () => {
+    const item = await addItem(categoryId, "Manager Cannot Delete This", 100);
+    await request(app)
+      .post("/api/v1/orders")
+      .set(auth(waiterToken))
+      .send({ tableId, items: [{ menuItemId: item.body.data.id, quantity: 1 }] });
+    await patchItem(item.body.data.id, { isAvailable: false });
+
+    const asManager = await request(app)
+      .delete(`/api/v1/menu/items/${item.body.data.id}`)
+      .set(auth(managerToken));
+    expect(asManager.status).toBe(403);
+    expect(asManager.body.error.message).toMatch(/only the owner/i);
+    expect(await prisma.menuItem.findUnique({ where: { id: item.body.data.id } })).not.toBeNull();
+
+    expect((await removeItem(item.body.data.id)).status).toBe(204);
+  });
+
+  it("still lets a manager delete a dish nobody ever ordered", async () => {
+    const item = await addItem(categoryId, "Never Ordered Typo", 100);
+    await patchItem(item.body.data.id, { isAvailable: false });
+    const res = await request(app)
+      .delete(`/api/v1/menu/items/${item.body.data.id}`)
+      .set(auth(managerToken));
+    expect(res.status).toBe(204);
+  });
+
   it("renames a dish that has already been ordered", async () => {
     const item = await addItem(categoryId, "Chikn Curry");
     // Order it, so it has the history that (correctly) blocks deletion.
@@ -80,13 +151,8 @@ describe("Renaming a menu item", () => {
       .send({ tableId, items: [{ menuItemId: item.body.data.id, quantity: 1 }] });
     expect(order.status).toBe(201);
 
-    // Deletion is refused — that is the deliberate rule, clearly stated.
+    // Renaming is the non-destructive fix and always available.
     await patchItem(item.body.data.id, { isAvailable: false });
-    const del = await removeItem(item.body.data.id);
-    expect(del.status).toBe(409);
-    expect(del.body.error.message).toMatch(/ordered before/i);
-
-    // ...but the typo can still be fixed, which is the whole point.
     const renamed = await patchItem(item.body.data.id, { name: "Chicken Curry" });
     expect(renamed.status).toBe(200);
     expect(renamed.body.data.name).toBe("Chicken Curry");
