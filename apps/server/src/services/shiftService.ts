@@ -196,6 +196,12 @@ async function computeTotals(shift: { cashierId: string; openedAt: Date; closedA
   const mpesaPaybill = rails.get("MPESA_PAYBILL")!.gross;
   const mpesaSendMoney = rails.get("MPESA_SEND_MONEY")!.gross;
   const mpesaPochi = rails.get("MPESA_POCHI")!.gross;
+  // M-Pesa taken at the counter for an online order. Already inside
+  // mpesaTotal below — it is an ordinary MPESA payment — and broken out
+  // here so the report's M-Pesa lines still add up to it. Without this
+  // line the report would be short by exactly this amount with nothing
+  // to account for the gap.
+  const mpesaOnline = rails.get("MPESA_ONLINE")!.gross;
   const mpesaPayments = payments.filter((p) => p.method.code === "MPESA");
   const mpesaTotal = mpesaPayments.reduce((sum, p) => sum + kept(p), 0);
 
@@ -271,6 +277,7 @@ async function computeTotals(shift: { cashierId: string; openedAt: Date; closedA
     mpesaPaybill,
     mpesaSendMoney,
     mpesaPochi,
+    mpesaOnline,
     mpesaTotal,
     cardSales,
     onlineSales,
@@ -291,6 +298,7 @@ export interface ShiftActuals {
   mpesaPaybillCounted?: number | null;
   mpesaSendMoneyCounted?: number | null;
   mpesaPochiCounted?: number | null;
+  mpesaOnlineCounted?: number | null;
   cardCounted?: number | null;
 }
 
@@ -304,6 +312,8 @@ function actualFor(key: PaymentRail["key"], actuals: ShiftActuals): number | nul
       return actuals.mpesaSendMoneyCounted ?? null;
     case "MPESA_POCHI":
       return actuals.mpesaPochiCounted ?? null;
+    case "MPESA_ONLINE":
+      return actuals.mpesaOnlineCounted ?? null;
     case "CARD":
       return actuals.cardCounted ?? null;
   }
@@ -420,6 +430,7 @@ function storedActuals(shift: Awaited<ReturnType<typeof findShiftOrThrow>>): Shi
     mpesaPaybillCounted: num(shift.mpesaPaybillCounted),
     mpesaSendMoneyCounted: num(shift.mpesaSendMoneyCounted),
     mpesaPochiCounted: num(shift.mpesaPochiCounted),
+    mpesaOnlineCounted: num(shift.mpesaOnlineCounted),
     cardCounted: num(shift.cardCounted),
   };
 }
@@ -427,7 +438,7 @@ function storedActuals(shift: Awaited<ReturnType<typeof findShiftOrThrow>>): Shi
 /** Only the counts someone actually typed — an omitted field must never wipe an earlier count. */
 function enteredActuals(input: Partial<ShiftActuals>): Partial<ShiftActuals> {
   const out: Partial<ShiftActuals> = {};
-  for (const key of ["cashCounted", "mpesaPaybillCounted", "mpesaSendMoneyCounted", "mpesaPochiCounted", "cardCounted"] as const) {
+  for (const key of ["cashCounted", "mpesaPaybillCounted", "mpesaSendMoneyCounted", "mpesaPochiCounted", "mpesaOnlineCounted", "cardCounted"] as const) {
     if (input[key] !== undefined && input[key] !== null) out[key] = input[key];
   }
   return out;
@@ -440,6 +451,7 @@ function countColumns(actuals: ShiftActuals) {
     mpesaPaybillCounted: actuals.mpesaPaybillCounted ?? null,
     mpesaSendMoneyCounted: actuals.mpesaSendMoneyCounted ?? null,
     mpesaPochiCounted: actuals.mpesaPochiCounted ?? null,
+    mpesaOnlineCounted: actuals.mpesaOnlineCounted ?? null,
     cardCounted: actuals.cardCounted ?? null,
   };
 }
@@ -660,6 +672,7 @@ export async function getReport(shiftId: string, actor: ShiftActor): Promise<Shi
     mpesaPaybill: totals.mpesaPaybill.toFixed(2),
     mpesaSendMoney: totals.mpesaSendMoney.toFixed(2),
     mpesaPochi: totals.mpesaPochi.toFixed(2),
+    mpesaOnline: totals.mpesaOnline.toFixed(2),
     cardSales: totals.cardSales.toFixed(2),
     onlineSales: totals.onlineSales.toFixed(2),
     totalSales: totals.totalSales.toFixed(2),

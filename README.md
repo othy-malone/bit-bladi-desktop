@@ -172,16 +172,66 @@ it counts in the business day (`BusinessDay.onlineTotal`), the daily summary
 and every sales report — but it is deliberately **not** one of the five
 reconciliation rails in `domain/paymentRails.ts`. No cash reaches the
 drawer, no M-Pesa message arrives, no card is swiped, so counting it would
-report the cashier short by exactly the online total at shift close. The
-cashier screen offers it on online orders only, and hides the counter rails
-there. Expenses and withdrawals stay on the three drawer methods
+report the cashier short by exactly the online total at shift close.
+Expenses and withdrawals stay on the three drawer methods
 (`DRAWER_PAYMENT_METHOD_CODES`).
+
+> Superseded in part by **Online settlement (2026-09-19)** below: "Paid
+> Online" is no longer one of the buttons a cashier picks while taking
+> money, and it is now inside Total Revenue. Everything else in this
+> section still holds.
 
 Everything else is untouched and shared: KOT printing and routing, the bill
 lock and manager-only reprint, stock deduction, shifts, discrepancies,
 shortage accountability and refunds all treat an online order as the
 ordinary sale it is. Manager → Reports gains a **Sales by Order Type** table
 with exactly two rows, Dine-In and Online.
+
+## Online settlement (2026-09-19)
+
+The rule this section exists to state: **`ONLINE` says where the *order*
+came from, not where the *money* went.** An online order the customer
+settles at the counter is ordinary Cash, M-Pesa or Card money and belongs in
+the ordinary Cash, M-Pesa and Card accounts. There is no separate financial
+"Online" account.
+
+**Three buttons on an online bill, five on a table bill.** `availableOptions`
+in `BillPage.tsx` now picks a list rather than filtering one option out.
+Online bills offer **Online Cash**, **Online M-Pesa** and **Online Card** —
+ordinary `CASH`/`MPESA`/`CARD` payments carrying an `"Online ..."`
+`Payment.channel`, exactly the way the three M-Pesa rails have always
+worked. Dine-in keeps the five it has always had, and no "Online ..." option
+ever appears on a table bill.
+
+**"Paid Online" is a state, not a button.** It is money a delivery platform
+already collected, so it is not something a cashier picks while taking
+money. It has its own action on the online bill — *Mark as paid online* —
+and every payment already recorded against it is untouched.
+
+**A sixth reconciliation rail.** `MPESA_ONLINE` joins
+`domain/paymentRails.ts`, with `CashierShift.mpesaOnlineCounted` to count it
+(`20260919170000_shift_mpesa_online_counted`, one nullable column). Without
+a rail of its own, `railForPayment` returned null for the `"Online M-Pesa"`
+channel: the expected M-Pesa figure would have been short by that amount
+while the cashier's statement included it, raising a false overage at every
+close. The shift report gains a matching **Online M-Pesa** line on screen,
+in the PDF and on the printed ticket, so the four M-Pesa lines still add up
+to the M-Pesa inside Total Sales.
+
+`SHIFT_COUNT_FIELD_BY_RAIL` in `packages/types/src/enums.ts` is now the one
+place rail keys and counted columns are tied together, and `PaymentRail`'s
+key type is derived from it — a rail added without a counted column no
+longer compiles. It replaced four hand-kept copies of the same map, two of
+which had already drifted.
+
+**Total Revenue includes Paid Online.** `Cash + M-Pesa + Card + Paid Online`
+— every completed payment. It previously stopped at the three drawer rails,
+understating revenue by exactly the Paid Online figure. The server sums the
+payment records rather than the displayed cards, and every payment has one
+`methodCode` and lands in exactly one bucket, so an online order settled at
+the counter is inside Cash/M-Pesa/Card and is never counted twice. Paid
+Online keeps its own tile: it is revenue, but it is not money the restaurant
+holds, so no expense or withdrawal is ever drawn against it.
 
 ## Menu ↔ stock linking (2026-09-12)
 

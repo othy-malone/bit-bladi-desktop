@@ -548,7 +548,7 @@ describe("Online bill, payment and reconciliation", () => {
     // rail may be told to count anything new — otherwise the cashier closes
     // short by exactly the online total.
     expect(after.body.data.expectedCash).toBe(before.body.data.expectedCash);
-    for (const key of ["CASH", "MPESA_PAYBILL", "MPESA_SEND_MONEY", "MPESA_POCHI", "CARD"]) {
+    for (const key of ["CASH", "MPESA_PAYBILL", "MPESA_SEND_MONEY", "MPESA_POCHI", "MPESA_ONLINE", "CARD"]) {
       expect(railExpected(after.body.data, key)).toBe(railExpected(before.body.data, key));
     }
 
@@ -687,17 +687,26 @@ describe("Online orders record where the money was received", () => {
     expect(after.body.data.onlinePaid).toBe(before.body.data.onlinePaid);
   });
 
-  it("keeps PAID ONLINE in its own total, out of Cash/M-Pesa/Card and out of Total Revenue", async () => {
+  it("keeps PAID ONLINE in its own total, out of Cash/M-Pesa/Card but inside Total Revenue", async () => {
     const before = await balances();
     const { total } = await settleOnlineOrderWith("ONLINE");
     const after = await balances();
 
     expect(Number(after.body.data.onlinePaid) - Number(before.body.data.onlinePaid)).toBeCloseTo(total, 2);
+    // The platform holds it, so it is in none of the three counted balances.
     expect(after.body.data.cash).toBe(before.body.data.cash);
     expect(after.body.data.mpesa).toBe(before.body.data.mpesa);
     expect(after.body.data.card).toBe(before.body.data.card);
-    // The platform holds it, so it is not money the business can count or spend.
-    expect(after.body.data.total).toBe(before.body.data.total);
+    // It is still revenue, though, and Total Revenue says so (2026-09-19 —
+    // it used to be left out, understating revenue by the whole figure).
+    expect(Number(after.body.data.total) - Number(before.body.data.total)).toBeCloseTo(total, 2);
+    expect(Number(after.body.data.total)).toBeCloseTo(
+      Number(after.body.data.cash) +
+        Number(after.body.data.mpesa) +
+        Number(after.body.data.card) +
+        Number(after.body.data.onlinePaid),
+      2
+    );
   });
 });
 
@@ -733,7 +742,7 @@ describe("Online payments reconcile and report without double-counting", () => {
 
     const afterOnline = await shiftBalanceFor(shiftId);
     expect(afterOnline.body.data.expectedCash).toBe(afterCash.body.data.expectedCash);
-    for (const key of ["CASH", "MPESA_PAYBILL", "MPESA_SEND_MONEY", "MPESA_POCHI", "CARD"]) {
+    for (const key of ["CASH", "MPESA_PAYBILL", "MPESA_SEND_MONEY", "MPESA_POCHI", "MPESA_ONLINE", "CARD"]) {
       expect(railExpected(afterOnline.body.data, key)).toBe(railExpected(afterCash.body.data, key));
     }
   });

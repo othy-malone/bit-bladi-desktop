@@ -3,6 +3,8 @@ import { AppError } from "../lib/AppError.js";
 import * as shiftService from "../services/shiftService.js";
 import { streamShiftReportPdf } from "../printing/ShiftReportPdf.js";
 import type { CloseShiftInput, OpenShiftInput, OverrideCloseShiftInput } from "@bit-bladi/validation";
+import { SHIFT_COUNT_FIELDS } from "@bit-bladi/types";
+import type { ShiftCountField } from "@bit-bladi/types";
 
 function requestContext(req: Request) {
   return { ip: req.ip, userAgent: req.headers["user-agent"] };
@@ -30,18 +32,17 @@ export async function openHandler(req: Request, res: Response) {
   res.status(201).json({ data: shift });
 }
 
-const COUNT_PARAMS = [
-  "cashCounted",
-  "mpesaPaybillCounted",
-  "mpesaSendMoneyCounted",
-  "mpesaPochiCounted",
-  "cardCounted",
-] as const;
-
-/** Live preview: any of the five counted figures may be passed as query params while the cashier types. */
+/**
+ * Live preview: any of the counted figures may be passed as query params
+ * while the cashier types. The accepted list comes from
+ * SHIFT_COUNT_FIELD_BY_RAIL rather than being written out again here — a
+ * hand-kept copy silently omitted mpesaOnlineCounted, so the cashier's
+ * Online M-Pesa count never reached balanceFor and the shift could never
+ * be closed once an online order was settled by M-Pesa.
+ */
 export async function getBalanceHandler(req: Request, res: Response) {
-  const entered: Partial<Record<(typeof COUNT_PARAMS)[number], number>> = {};
-  for (const key of COUNT_PARAMS) {
+  const entered: Partial<Record<ShiftCountField, number>> = {};
+  for (const key of SHIFT_COUNT_FIELDS) {
     const raw = req.query[key];
     if (raw === undefined || raw === "") continue;
     const parsed = Number(raw);

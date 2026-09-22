@@ -381,13 +381,21 @@ describe("Payment Balances", () => {
   async function getBalances() {
     const res = await request(app).get("/api/v1/finance/payment-balances").set("Authorization", `Bearer ${managerToken}`);
     expect(res.status).toBe(200);
-    // Internal consistency: total must always equal cash + mpesa + card.
-    const sum = Number(res.body.data.cash) + Number(res.body.data.mpesa) + Number(res.body.data.card);
+    // Internal consistency: Total Revenue is every completed payment —
+    // cash + mpesa + card + paid online (§ Total Revenue, 2026-09-19; it
+    // used to stop at the three drawer rails, which left Paid Online out and
+    // understated revenue by exactly that figure).
+    const sum =
+      Number(res.body.data.cash) +
+      Number(res.body.data.mpesa) +
+      Number(res.body.data.card) +
+      Number(res.body.data.onlinePaid);
     expect(Number(res.body.data.total)).toBeCloseTo(sum, 2);
     return {
       cash: Number(res.body.data.cash),
       mpesa: Number(res.body.data.mpesa),
       card: Number(res.body.data.card),
+      onlinePaid: Number(res.body.data.onlinePaid),
       total: Number(res.body.data.total),
     };
   }

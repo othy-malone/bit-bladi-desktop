@@ -33,6 +33,11 @@ export function streamShiftReportPdf(res: Response, report: ShiftReportDto) {
   doc.text(`M-Pesa Paybill:    ${formatMoney(report.mpesaPaybill)}`);
   doc.text(`M-Pesa Send Money: ${formatMoney(report.mpesaSendMoney)}`);
   doc.text(`M-Pesa Pochi:      ${formatMoney(report.mpesaPochi)}`);
+  // Ordinary M-Pesa, on its own rail because it is counted separately
+  // (§ online settlement, 2026-09-19). Always shown, like the three above:
+  // a zero here says the rail took nothing, and leaving it out would make
+  // the M-Pesa lines short of the M-Pesa inside Total Sales.
+  doc.text(`Online M-Pesa:     ${formatMoney(report.mpesaOnline)}`);
   doc.text(`Card Sales:        ${formatMoney(report.cardSales)}`);
   // Shown only when there were any, and labelled as not-in-the-drawer:
   // this money was collected by the delivery platform, so it is part of

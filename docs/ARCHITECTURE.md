@@ -372,12 +372,38 @@ bill and receipt print through exactly the same document builder. Nothing in
 printing, stock deduction, the bill lock, shifts, discrepancies or shortage
 accountability distinguishes an online order from a table.
 
-Online settlement uses a fourth `PaymentMethod` (`ONLINE`, "Paid Online")
-for money the delivery platform already collected. It is revenue — business
-day, daily summary, every sales report — but deliberately not one of the
-five reconciliation rails in `domain/paymentRails.ts`, because none of it
-ever reaches the drawer. `DRAWER_PAYMENT_METHOD_CODES` is the narrower set
-that expenses, withdrawals and shortage recoveries use.
+A fourth `PaymentMethod` (`ONLINE`, "Paid Online") records money the
+delivery platform already collected. It is revenue — business day, daily
+summary, every sales report — but deliberately not one of the reconciliation
+rails in `domain/paymentRails.ts`, because none of it ever reaches the
+drawer. `DRAWER_PAYMENT_METHOD_CODES` is the narrower set that expenses,
+withdrawals and shortage recoveries use.
+
+### 7b. Online settlement (2026-09-19)
+
+`ONLINE` says where the **order** came from, not where the **money** went.
+An online order settled at the counter is an ordinary `CASH`/`MPESA`/`CARD`
+payment carrying an `"Online ..."` `Payment.channel`, so its money lands in
+the ordinary Cash, M-Pesa and Card accounts. There is no separate financial
+"Online" account, and the online bill offers exactly three buttons — Online
+Cash, Online M-Pesa, Online Card. Dine-in is untouched.
+
+"Paid Online" is therefore a payment *state*, not a settlement button: it
+has its own *Mark as paid online* action on the online bill.
+
+`domain/paymentRails.ts` gains a sixth rail, `MPESA_ONLINE`, with
+`CashierShift.mpesaOnlineCounted` to count it. Without it `railForPayment`
+returned null for the `"Online M-Pesa"` channel and every close raised a
+false overage. `SHIFT_COUNT_FIELD_BY_RAIL` (`packages/types/src/enums.ts`)
+is now the single source tying rail keys to counted columns, and
+`PaymentRail["key"]` derives from it, so a rail without a counted column
+does not compile.
+
+Total Revenue on the manager dashboard is `Cash + M-Pesa + Card + Paid
+Online`; it previously stopped at the three drawer rails. Each bucket is
+summed from the payment records, and a payment has exactly one `methodCode`,
+so counter-settled online money sits inside Cash/M-Pesa/Card and is never
+added twice.
 
 ---
 

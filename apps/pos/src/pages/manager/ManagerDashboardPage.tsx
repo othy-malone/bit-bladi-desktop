@@ -154,16 +154,20 @@ function BreakdownRow({ label, amount, percentage }: { label: string; amount: st
  * Balances) — deliberately independent of the Today/Week/Month/Year period
  * tabs above/below it (see usePaymentBalancesQuery/PaymentBalancesDto):
  * this is "what the business actually has right now," not a per-period
- * figure. Total Revenue = Cash + M-Pesa + Card, exactly (product decision
- * 2026-09-07 — replaces the old "Owner Balance"/"Remaining Business
- * Earnings" card, which is removed entirely; this is now the one headline
- * "how much does the business actually have" figure on the dashboard).
+ * figure (product decision 2026-09-07 — replaces the old "Owner
+ * Balance"/"Remaining Business Earnings" card, which is removed entirely).
  *
- * Paid Online sits beside them and stays OUT of that total (§ Online payment
- * tracking, 2026-09-18): the delivery platform holds that money, so it is
- * not something the restaurant can count or spend, and no expense or
- * withdrawal comes out of it. An online order paid in cash at the door is
- * not here — it is ordinary cash and is already inside the Cash tile.
+ * Total Revenue = Cash + M-Pesa + Card + Paid Online — the four tiles added
+ * up (§ 2026-09-19; it used to stop at the three drawer rails, leaving Paid
+ * Online off the headline figure entirely). The name is looser than it
+ * sounds: the three drawer tiles are already net of every expense and
+ * withdrawal, so this is what the business holds plus what the platform
+ * holds, not gross takings. See PaymentBalancesDto.
+ *
+ * Nothing is double-counted: the server sums the payment records, and each
+ * payment lands in exactly one of the four. An online order settled in cash
+ * at the door is an ordinary CASH payment carrying an "Online Cash" channel
+ * — already inside the Cash tile, never added again.
  */
 function PaymentBalancesCard() {
   const balances = usePaymentBalancesQuery();
@@ -182,9 +186,8 @@ function PaymentBalancesCard() {
         <KpiTile icon="total" tone="burgundy" label="Total Revenue" value={formatMoney(balances.data.total)} />
       </div>
       <p className="mt-2 text-xs text-neutral-400">
-        Total Revenue is Cash + M-Pesa + Card — the money you actually hold. Paid Online is held by the
-        delivery platform, so it is shown on its own. Online orders paid in cash, M-Pesa or card at the
-        counter are already inside those three.
+        Total Revenue is Cash + M-Pesa + Card + Paid Online. Online orders settled at the counter are
+        already inside Cash, M-Pesa or Card — they are not counted again.
       </p>
     </div>
   );

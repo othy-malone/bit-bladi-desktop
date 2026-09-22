@@ -244,7 +244,19 @@ function formatShiftReportTicket(report: ShiftReportDto): string {
     `M-Pesa Paybill:    ${formatMoney(report.mpesaPaybill, { withSymbol: false })}`,
     `M-Pesa Send Money: ${formatMoney(report.mpesaSendMoney, { withSymbol: false })}`,
     `M-Pesa Pochi:      ${formatMoney(report.mpesaPochi, { withSymbol: false })}`,
+    // Ordinary M-Pesa on its own counted rail (§ online settlement,
+    // 2026-09-19) — always printed, like the three above, so the M-Pesa
+    // lines still add up to the M-Pesa inside Total Sales.
+    `Online M-Pesa:     ${formatMoney(report.mpesaOnline, { withSymbol: false })}`,
     `Card Sales:        ${formatMoney(report.cardSales, { withSymbol: false })}`,
+    // Shown only when there were any, and labelled as not-in-the-drawer —
+    // the same line the PDF and the on-screen report have carried since
+    // 2026-09-18. Without it this ticket's Total Sales was larger than the
+    // lines above it with nothing to account for the difference, because
+    // Paid Online is inside Total Sales but reaches no rail and no drawer.
+    ...(Number(report.onlineSales) > 0
+      ? [`Paid Online:       ${formatMoney(report.onlineSales, { withSymbol: false })}  (not in drawer)`]
+      : []),
     `Total Sales:       ${formatMoney(report.totalSales, { withSymbol: false })}`,
     "--------------------------",
     `Expected Cash:     ${formatMoney(String(Number(shift.openingCash) + Number(report.cashSales)), { withSymbol: false })}`,

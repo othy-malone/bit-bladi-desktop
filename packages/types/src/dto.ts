@@ -16,6 +16,7 @@ import type {
   PrinterType,
   RefundStatus,
   Role,
+  ShiftRailKey,
   ShiftStatus,
   ShortageRecoverySource,
   ShortageStage,
@@ -147,7 +148,7 @@ export interface ManagedCategoryDto {
 // ── Tables & Orders ──────────────────────────────────────────────────
 
 /** This build's version — shown by /health and in the release notes (docs/RELEASE.md). */
-export const APP_VERSION = "0.6.0";
+export const APP_VERSION = "0.7.0";
 
 /**
  * The most of one dish a single order line can ask for (production hardening
@@ -873,20 +874,30 @@ export interface PaymentBalancesDto {
   mpesa: string;
   card: string;
   /**
-   * Online orders the customer paid for on the delivery platform, all time
-   * (§ Online payment tracking, 2026-09-18). Deliberately its own figure and
-   * never folded into cash/mpesa/card: the platform holds this money, so it
-   * can never be counted at close or spent from, and an expense or
-   * withdrawal can never be drawn against it.
+   * Orders the delivery platform already collected for, all time. Its own
+   * figure and never folded into cash/mpesa/card: that money never reached a
+   * till, so it can't be counted at close or spent from, and no expense or
+   * withdrawal is drawn against it.
    *
    * An online order settled AT THE COUNTER is not here — it is an ordinary
-   * Cash/M-Pesa/Card payment and lands in that balance, which is the whole
-   * point of letting the cashier record how an online order was really paid.
+   * Cash/M-Pesa/Card payment carrying an "Online ..." channel and sits in
+   * that balance, which is the whole point of recording how it was really
+   * paid. There is no separate financial "Online" account.
    */
   onlinePaid: string;
   /**
-   * cash + mpesa + card — unchanged. What the business actually holds and
-   * can spend, which is why onlinePaid stays out of it.
+   * cash + mpesa + card + onlinePaid, shown as "Total Revenue" on the
+   * dashboard (§ 2026-09-19; it previously stopped at the three drawer
+   * rails, leaving Paid Online off the headline figure).
+   *
+   * The name is older than the figure and is looser than it sounds: the
+   * three drawer balances are already net of every expense and withdrawal,
+   * so this is what the business holds plus what the platform holds — not
+   * gross takings. Renaming the card is a product call, not a code one.
+   *
+   * Each of the four is summed from the payment records rather than from the
+   * rendered cards, so nothing is counted twice: a payment has one
+   * methodCode and lands in exactly one of them.
    */
   total: string;
 }
@@ -1088,8 +1099,13 @@ export interface ReconciliationTransactionRow {
 
 /** Expected vs actual for one payment rail at shift close. */
 export interface MethodReconciliationRow {
-  /** CASH | MPESA_PAYBILL | MPESA_SEND_MONEY | MPESA_POCHI | CARD */
-  key: string;
+  /**
+   * Which rail this row reconciles. Typed rather than a bare string so the
+   * screens can look the row's counted field up in SHIFT_COUNT_FIELD_BY_RAIL
+   * without a cast — the lookup that silently returned undefined for
+   * MPESA_ONLINE while this was `string`.
+   */
+  key: ShiftRailKey;
   label: string;
   expected: string;
   /** Null until someone counts/enters it. */
@@ -1274,12 +1290,23 @@ export interface ShiftReportDto {
   mpesaPaybill: string;
   mpesaSendMoney: string;
   mpesaPochi: string;
+  /**
+   * M-Pesa taken at the counter for an online order (§ online settlement,
+   * 2026-09-19). Ordinary M-Pesa money on a rail of its own, listed here
+   * for the same reason the other three are: without it the four M-Pesa
+   * lines would not add up to the M-Pesa inside Total Sales, and the
+   * difference would read as money gone missing.
+   */
+  mpesaOnline: string;
   cardSales: string;
   /**
    * Online orders settled on this shift that were already paid on the
    * platform. Included in totalSales because the cashier really did ring
    * them up, but excluded from every reconciliation rail — none of that
    * money was ever in the drawer to count.
+   *
+   * Not to be confused with mpesaOnline (or Online Cash / Online Card),
+   * which IS money the cashier took at the counter for an online order.
    */
   onlineSales: string;
   totalSales: string;

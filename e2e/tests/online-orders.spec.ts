@@ -72,24 +72,33 @@ test("two online orders stay separate from floor grid to payment", async ({ brow
   await login(cashierPage, CASHIER);
   await cashierPage.goto(`/bills/session/${first}`);
   await expect(cashierPage.getByText("Orders on this bill")).toBeVisible();
-  // An online order can be settled any of the four ways, so the cashier can
-  // record how it was really paid (§ Online payment tracking, 2026-09-18).
-  // "Paid Online" is merely the starting selection, not the only option.
-  for (const method of ["Cash", "M-Pesa Paybill", "Card", "Paid Online"]) {
+  // An online order offers exactly three ways to take money, and they are
+  // the ONLINE ones (§ online settlement, 2026-09-19).
+  for (const method of ["Online Cash", "Online M-Pesa", "Online Card"]) {
     await expect(cashierPage.getByRole("button", { name: method, exact: true })).toBeVisible();
   }
-  await expect(cashierPage.getByText(/Already paid on the platform/)).toBeVisible();
+  // The dine-in buttons are not offered here, and neither is "Paid Online":
+  // that is the state of an order the platform already collected for, not a
+  // method a cashier picks while taking money.
+  for (const method of ["Cash", "M-Pesa Paybill", "Send Money", "Pochi", "Card", "Paid Online"]) {
+    await expect(cashierPage.getByRole("button", { name: method, exact: true })).toHaveCount(0);
+  }
 
-  // Tapping Cash says so plainly — this money IS counted in the drawer.
-  await cashierPage.getByRole("button", { name: "Cash", exact: true }).click();
-  await expect(cashierPage.getByText(/Counts as Cash at the counter/)).toBeVisible();
+  // Whichever is chosen, the screen says which normal account it lands in —
+  // there is no separate Online account.
+  await cashierPage.getByRole("button", { name: "Online M-Pesa", exact: true }).click();
+  await expect(cashierPage.getByText(/normal M-Pesa balance/)).toBeVisible();
+  await cashierPage.getByRole("button", { name: "Online Cash", exact: true }).click();
+  await expect(cashierPage.getByText(/normal Cash balance/)).toBeVisible();
 
-  // Settle it as paid on the platform, which is what this order was.
-  await cashierPage.getByRole("button", { name: "Paid Online", exact: true }).click();
+  // An order the platform already paid for is still closable — by its own
+  // action, deliberately outside the method buttons.
+  await expect(cashierPage.getByRole("button", { name: "Mark as paid online" })).toBeVisible();
+
   await cashierPage.getByRole("button", { name: "Confirm Payment" }).click();
   await expect(cashierPage.getByText(/Bill settled/)).toBeVisible();
-  // The receipt records how it was paid.
-  await expect(cashierPage.getByText(/Paid Online/).first()).toBeVisible();
+  // The receipt records the channel it was settled on.
+  await expect(cashierPage.getByText(/Online Cash/).first()).toBeVisible();
 
   // The second order is untouched and still open.
   await waiterPage.goto("/online");
@@ -118,4 +127,41 @@ test("an online order carries optional delivery details", async ({ browser }) =>
   // The details survived onto the created order.
   await waiterPage.reload();
   await expect(waiterPage.getByText(/Achol/)).toBeVisible();
+});
+
+test("a normal table bill keeps exactly its five original payment options", async ({ browser }) => {
+  const waiterPage = await (await browser.newContext()).newPage();
+  const cashierPage = await (await browser.newContext()).newPage();
+
+  // A plain dine-in order on a real table, settled the way it always was
+  // (§ online settlement, 2026-09-19 — dine-in must be untouched).
+  await login(waiterPage, WAITER);
+  await waiterPage.goto("/tables");
+  await waiterPage.getByRole("button", { name: /T03/ }).click();
+  await waiterPage.getByRole("button", { name: /^Chicken /, exact: false }).first().click();
+  await waiterPage.getByRole("button", { name: "Send Order" }).click();
+  await expect(waiterPage.getByText(/sent to the kitchen/)).toBeVisible();
+  await waiterPage.getByRole("button", { name: "Print Bill" }).click();
+  await expect(waiterPage.getByText(/Bill printed by/)).toBeVisible();
+
+  await login(cashierPage, CASHIER);
+  await cashierPage.getByRole("button", { name: /T03/ }).click();
+  await expect(cashierPage.getByText("Orders on this bill")).toBeVisible();
+
+  // The five it has always had — no more, no fewer.
+  for (const method of ["Cash", "M-Pesa Paybill", "Send Money", "Pochi", "Card"]) {
+    await expect(cashierPage.getByRole("button", { name: method, exact: true })).toBeVisible();
+  }
+  // And nothing online: a customer at a table did not order through a
+  // delivery platform, so neither the Online channels nor Paid Online
+  // appear, and there is no "mark as paid online" action either.
+  for (const method of ["Online Cash", "Online M-Pesa", "Online Card", "Paid Online"]) {
+    await expect(cashierPage.getByRole("button", { name: method, exact: true })).toHaveCount(0);
+  }
+  await expect(cashierPage.getByRole("button", { name: "Mark as paid online" })).toHaveCount(0);
+
+  // Settling still works exactly as before.
+  await expect(cashierPage.locator("#amount")).not.toHaveValue("");
+  await cashierPage.getByRole("button", { name: "Confirm Payment" }).click();
+  await expect(cashierPage.getByText(/Bill settled/)).toBeVisible();
 });

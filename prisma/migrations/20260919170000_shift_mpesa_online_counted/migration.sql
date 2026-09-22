@@ -1,0 +1,15 @@
+-- Online M-Pesa gets its own reconciliation rail (2026-09-19).
+--
+-- Settling an online order by M-Pesa records an ordinary MPESA payment with
+-- channel "Online M-Pesa", so its money lands in the M-Pesa account like any
+-- other. But a shift is reconciled per channel, and a channel with no rail
+-- is skipped entirely by railForPayment — the expected M-Pesa figure would
+-- be short by that amount while the cashier's statement included it, raising
+-- a false overage at every close. This column is where the cashier records
+-- what actually arrived on that rail.
+--
+-- Additive only: one nullable column, no table rebuild, so the integrity
+-- guards of 20260911230000 are untouched. Null on every shift closed before
+-- now, which reads correctly as "not counted" — the same meaning the three
+-- existing M-Pesa counted columns carry for shifts older than they are.
+ALTER TABLE "CashierShift" ADD COLUMN "mpesaOnlineCounted" DECIMAL;

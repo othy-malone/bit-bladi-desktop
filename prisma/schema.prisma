@@ -688,6 +688,12 @@ model CashierShift {
   mpesaPaybillCounted   Decimal?
   mpesaSendMoneyCounted Decimal?
   mpesaPochiCounted     Decimal?
+  // M-Pesa taken for online orders (§ online settlement, 2026-09-19) — its
+  // own rail so the cashier can count it, though the money itself is
+  // ordinary M-Pesa and sits in the M-Pesa account with the rest. Null on
+  // every shift closed before this existed, which reads correctly as
+  // "not counted", exactly like the three above.
+  mpesaOnlineCounted    Decimal?
   cardCounted           Decimal?
 
   // A manager/owner may force a close over an unresolved balance or

@@ -280,7 +280,18 @@ describe("Shift reconciliation", () => {
       .set("Authorization", `Bearer ${cashierToken}`);
     expect(balance.status).toBe(200);
     const keys = balance.body.data.reconciliation.map((r: { key: string }) => r.key);
-    expect(keys).toEqual(["CASH", "MPESA_PAYBILL", "MPESA_SEND_MONEY", "MPESA_POCHI", "CARD"]);
+    // MPESA_ONLINE joined the list with online settlement (2026-09-19): an
+    // online order paid by M-Pesa is ordinary M-Pesa money, but it needs a
+    // rail of its own to be counted, or the expected figure would be short
+    // by that amount while the cashier's statement included it.
+    expect(keys).toEqual([
+      "CASH",
+      "MPESA_PAYBILL",
+      "MPESA_SEND_MONEY",
+      "MPESA_POCHI",
+      "MPESA_ONLINE",
+      "CARD",
+    ]);
     for (const row of balance.body.data.reconciliation) {
       expect(row).toHaveProperty("expected");
       expect(row).toHaveProperty("actual");

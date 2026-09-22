@@ -75,6 +75,37 @@ export const DRAWER_PAYMENT_METHOD_CODES = ["CASH", "MPESA", "CARD"] as const;
 export type DrawerPaymentMethodCode = (typeof DRAWER_PAYMENT_METHOD_CODES)[number];
 
 /**
+ * The counted figure each reconciliation rail is settled against — the one
+ * place the rail keys and the CashierShift count columns are tied together
+ * (§ online settlement, 2026-09-19).
+ *
+ * Every list of counted fields derives from this: the close-preview query
+ * whitelist in shiftController, ShiftCounts in the POS, and the rail→input
+ * mapping on both the cashier's ShiftPage and the manager's override form.
+ * It lives here rather than in the server's paymentRails because the POS
+ * needs the same mapping and had drifted from it twice — adding
+ * MPESA_ONLINE to one copy of the map and not the other silently dropped
+ * the cashier's count and left the shift unclosable.
+ *
+ * PaymentRail["key"] is typed from this, so a new rail will not compile
+ * until it has a counted column here.
+ */
+export const SHIFT_COUNT_FIELD_BY_RAIL = {
+  CASH: "cashCounted",
+  MPESA_PAYBILL: "mpesaPaybillCounted",
+  MPESA_SEND_MONEY: "mpesaSendMoneyCounted",
+  MPESA_POCHI: "mpesaPochiCounted",
+  MPESA_ONLINE: "mpesaOnlineCounted",
+  CARD: "cardCounted",
+} as const;
+
+export type ShiftRailKey = keyof typeof SHIFT_COUNT_FIELD_BY_RAIL;
+export type ShiftCountField = (typeof SHIFT_COUNT_FIELD_BY_RAIL)[ShiftRailKey];
+
+/** Every counted field, for the callers that need the list rather than the mapping. */
+export const SHIFT_COUNT_FIELDS = Object.values(SHIFT_COUNT_FIELD_BY_RAIL) as readonly ShiftCountField[];
+
+/**
  * How an order reached the restaurant. DINE_IN is every table that existed
  * before this was added, which is why it is the column default — no
  * historical row changes meaning.
@@ -96,6 +127,30 @@ export const ORDER_TYPE_LABELS: Record<OrderType, string> = {
   DINE_IN: "Dine-In",
   ONLINE: "Online",
 };
+
+/**
+ * How an online order was settled at the counter (§ online settlement,
+ * 2026-09-19). These are Payment.channel values on the ORDINARY Cash,
+ * M-Pesa and Card methods — not methods of their own — which is the whole
+ * point: money from an online order lands in the same Cash/M-Pesa/Card
+ * account as everything else, because every total groups by methodCode and
+ * has no idea the order came from the Online tile. There is deliberately no
+ * separate financial "Online" account.
+ *
+ * The channel is what the receipt, the bill screen and the payment history
+ * show (`payment.channel ?? method.label`), so a line reads "Online Cash"
+ * while its money sits in Cash — exactly how the three M-Pesa channels
+ * already work.
+ *
+ * "Paid Online" is NOT here. It is a payment state for an order the delivery
+ * platform already collected for, never one of the buttons a cashier picks
+ * when taking money at settlement.
+ */
+export const ONLINE_PAYMENT_CHANNELS = {
+  CASH: "Online Cash",
+  MPESA: "Online M-Pesa",
+  CARD: "Online Card",
+} as const satisfies Record<DrawerPaymentMethodCode, string>;
 
 /**
  * The RestaurantTable.number of the one controlled pseudo-table that

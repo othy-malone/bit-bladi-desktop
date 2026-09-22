@@ -15,6 +15,18 @@ all of these, in one commit:
 | `apps/pos/src-tauri/tauri.conf.json` | `version` (becomes the installer's version and file name) |
 | `apps/pos/src-tauri/Cargo.toml` | `version` |
 | `packages/types/src/dto.ts` | `APP_VERSION` (reported by `/api/v1/health`) |
+| `package-lock.json` (root) | the `version` npm records for the root, `apps/server` and `apps/pos` — do not hand-edit: bump the five files above, then run `npm install --package-lock-only`, which rewrites exactly those three fields and touches no dependency |
+
+The five `packages/*` and `e2e` workspaces keep their own `0.1.0` and are
+deliberately NOT part of this set — they are internal and unpublished, and the
+lockfile mirrors whatever their own `package.json` says.
+
+`package-lock.json` was added to this list on 2026-09-22 because it had been
+left out of it: it still recorded `0.1.0` from before the 0.2.0 release and so
+never matched any tagged release from 0.2.0 through 0.6.0. It is cosmetic — npm
+does not resolve dependencies from the root version — but a lockfile that
+disagrees with the tag it is committed under is a trap for anyone auditing a
+release later.
 
 The release commit is tagged `vMAJOR.MINOR.PATCH` (e.g. `v0.2.0`). What is
 installed at the restaurant must always be a tagged commit — never uncommitted
@@ -42,6 +54,23 @@ work.
 | 0.5.2 | Everything in 0.5.1, plus **the owner can permanently delete a stock item**, and a stock item is no longer held hostage by a dish that is already off the menu. Deleting is owner-only (managers keep every reversible action — record movement, rename, re-categorise, merge, deactivate) and stands behind an explicit "Delete permanently?" confirmation naming what goes. It removes the item, its whole movement ledger and any dormant recipe lines in one transaction. It cannot touch order history: nothing in the order → bill → payment → receipt chain references a stock item (an order line points at a menu item and carries its own name/price snapshot), so past orders still read back in full, receipts still reprint and revenue is unchanged; cancelling such an order afterwards is a clean no-op. Since nothing is recoverable, the audit entry records the name, unit, quantity on hand, how many ledger rows were destroyed and which dishes lost a recipe line. Deleting and deactivating are now both blocked only by a dish that is **still on the menu** — a disabled dish's recipe is dormant and cannot under-deduct, which is what previously trapped a prepared dish's stock item with no duplicate to merge it into ("Kuku Soup"). No schema change and no migration. |
 
 | 0.6.0 | Everything in 0.5.2, plus **a dish that has already been sold can be deleted**. It never could before: `OrderItem.menuItemId` was a NOT NULL foreign key, so the menu row had to stay alive purely to satisfy it, and a dish mistyped once and sold once could never be removed. Nothing in the server ever reads through that link — every receipt, bill, KOT, report and API response renders from the order line's own `nameSnapshot`/`priceSnapshot` — so the column is now nullable with `ON DELETE SET NULL`. Deleting the dish clears the link and leaves the order line whole: past orders still total the same, receipts still reprint, and the dish still appears by name in the product report. Deleting a **sold** dish is owner-only, matching stock items; a dish nobody ever ordered stays deletable by any manager, and a dish still on the menu must be disabled first. |
+
+| 0.7.0 | Everything in 0.6.0, plus **online settlement**: where an online order's money actually goes. The rule is that `ONLINE` says where the *order* came from, not where the *money* went. An online order settled at the counter is now an ordinary Cash, M-Pesa or Card payment carrying an "Online Cash"/"Online M-Pesa"/"Online Card" channel, so its money lands in the ordinary Cash, M-Pesa and Card balances — there is no separate financial "Online" account. The online bill offers exactly those three buttons; a dine-in bill keeps exactly the five it has always had (Cash, the three M-Pesa rails, Card) and no "Online ..." option ever appears on it. **"Paid Online" stops being a settlement button and becomes a state**: money the delivery platform already collected is recorded by its own *Mark as paid online* action on the online bill, not picked from the method list, and every payment already recorded against it is untouched. **Shift close gains a sixth reconciliation rail**, `MPESA_ONLINE`, with a counted column of its own: before this, M-Pesa taken for an online order was on no rail at all, so the expected M-Pesa figure was short by exactly that amount while the cashier's statement included it, and every close raised a false overage against whichever rail the money really arrived on. The final shift report gains a matching **Online M-Pesa** line on screen, in the PDF and on the printed ticket, so the four M-Pesa lines still add up to the M-Pesa inside Total Sales; the printed ticket also gains the **Paid Online ... (not in drawer)** line the PDF and screen already had, which it had been missing since 0.5.0. **Total Revenue on the manager dashboard now includes Paid Online** (`Cash + M-Pesa + Card + Paid Online`) — it previously stopped at the three drawer rails, which left Paid Online off the headline figure entirely and supersedes what the 0.5.1 row says about it. Internally, `SHIFT_COUNT_FIELD_BY_RAIL` becomes the single place rail keys and counted columns are tied together and `PaymentRail["key"]` derives from it, so a rail added without a counted column no longer compiles; it replaced four hand-kept copies of that map, two of which had already drifted. Dine-in settlement, KOT/bill/receipt printing, stock deduction, discrepancies and shortage accountability are all unchanged. |
+
+> **0.7.0 adds one database migration**
+> (`20260919170000_shift_mpesa_online_counted`). It is additive only — a
+> single nullable column, `CashierShift.mpesaOnlineCounted`, with no table
+> rebuild — so the integrity guards of `20260911230000` are untouched and
+> nothing can be silently dropped. It reads as NULL ("not counted") on every
+> shift closed before it existed, exactly as the three existing M-Pesa
+> counted columns do for shifts older than they are.
+>
+> **BACK UP THE LIVE DATABASE IMMEDIATELY BEFORE INSTALLING 0.7.0.** The
+> migration runs automatically on first launch of the new version and cannot
+> be undone in place: rolling 0.7.0 back means restoring that backup (section
+> 5). Take it after the last shift is closed and before the installer runs,
+> and verify the copy opens before proceeding — an additive migration is
+> still a one-way door on a database with no backup.
 
 > **0.6.0 adds one database migration**
 > (`20260919140000_order_item_menu_item_nullable`). It is the first migration
@@ -108,6 +137,17 @@ C:\Users\Poth\Bit Bladi Releases\<version>\
 ```
 
 Never delete an archived installer that is, or was recently, installed.
+
+**A build whose source commit no longer exists must never be shipped**, even
+if it is archived and correctly named. Rename its folder to
+`<version>-superseded-<YYYYMMDD>`, prepend a `*** SUPERSEDED - DO NOT
+INSTALL ***` block to its `NOTES.txt` saying why and what replaces it, and
+leave the installer itself untouched so its checksum still matches its
+`SHA256SUMS.txt`. The plain `<version>` folder then belongs to the build that
+can actually be traced to a tag. This happened once: `0.7.0` was built and
+tagged on 2026-09-19, never installed, and its commit
+(`c5fe35d2042321230725230 76bf426eb203b96e`) was later lost from the
+repository; it is kept as `0.7.0-superseded-20260919`.
 
 ## 4. Installing at the restaurant (the safe procedure)
 

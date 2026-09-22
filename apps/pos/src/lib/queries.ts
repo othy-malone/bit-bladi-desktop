@@ -23,6 +23,7 @@ import type {
   ShiftReportDto,
   OnlineOrderDto,
   OnlineOrderSummaryDto,
+  ShiftCountField,
   TableDto,
   UnconfirmedPaymentDto,
   VoidPaymentResponseBody,
@@ -301,10 +302,8 @@ export function useOpenShiftMutation() {
  * Report", but the backend re-checks everything itself on close/report
  * (§ security rule: never enforce this in the UI alone).
  */
-/** The five counted figures entered at close — cash plus every non-cash rail. */
-export type ShiftCounts = Partial<
-  Record<"cashCounted" | "mpesaPaybillCounted" | "mpesaSendMoneyCounted" | "mpesaPochiCounted" | "cardCounted", number>
->;
+/** The counted figures entered at close — cash plus every non-cash rail. */
+export type ShiftCounts = Partial<Record<ShiftCountField, number>>;
 
 export function useShiftBalanceQuery(shiftId: string | null, counts: ShiftCounts = {}) {
   const request = useAuthedRequest();

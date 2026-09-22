@@ -11,6 +11,7 @@ export const closeShiftSchema = z.object({
   mpesaPaybillCounted: z.number().min(0).optional(),
   mpesaSendMoneyCounted: z.number().min(0).optional(),
   mpesaPochiCounted: z.number().min(0).optional(),
+  mpesaOnlineCounted: z.number().min(0).optional(),
   cardCounted: z.number().min(0).optional(),
 });
 
@@ -22,6 +23,7 @@ export const overrideCloseShiftSchema = z.object({
   mpesaPaybillCounted: z.number().min(0).optional(),
   mpesaSendMoneyCounted: z.number().min(0).optional(),
   mpesaPochiCounted: z.number().min(0).optional(),
+  mpesaOnlineCounted: z.number().min(0).optional(),
   cardCounted: z.number().min(0).optional(),
   reason: z.string().trim().min(3).max(300),
 });

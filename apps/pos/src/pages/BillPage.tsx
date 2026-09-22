@@ -5,6 +5,7 @@ import {
   formatMoney,
   hasPermission,
   moneyToDisplayNumber,
+  ONLINE_PAYMENT_CHANNELS,
   type DiscountType,
   type OrderType,
   type PaymentMethodCode,
@@ -82,25 +83,46 @@ const PAYMENT_OPTIONS: PaymentOption[] = [
   // arrived at the counter — it is on no reconciliation rail, so it can't
   // inflate expected cash or create an M-Pesa/card shortage
   // (domain/paymentRails.ts).
+  // Online orders settled AT THE COUNTER (§ online settlement, 2026-09-19).
+  // Ordinary Cash/M-Pesa/Card payments carrying an "Online ..." channel,
+  // exactly like the three M-Pesa rails above: the money lands in the normal
+  // Cash, M-Pesa and Card accounts, and the channel is what the receipt and
+  // the payment history show. There is no separate financial "Online"
+  // account — ONLINE says where the order came from, not where the money
+  // went.
+  { key: "ONLINE_CASH", methodCode: "CASH", channel: ONLINE_PAYMENT_CHANNELS.CASH, label: "Online Cash" },
+  { key: "ONLINE_MPESA", methodCode: "MPESA", channel: ONLINE_PAYMENT_CHANNELS.MPESA, label: "Online M-Pesa" },
+  { key: "ONLINE_CARD", methodCode: "CARD", channel: ONLINE_PAYMENT_CHANNELS.CARD, label: "Online Card" },
+  // Deliberately in NO selector: "Paid Online" is the state of an order the
+  // delivery platform already collected for, not money a cashier takes at
+  // settlement. It has its own action on the bill — the "Mark as paid
+  // online" button above the method buttons — and every historical payment
+  // recorded against it stays as it is.
   { key: "ONLINE", methodCode: "ONLINE", channel: null, label: "Paid Online" },
 ];
 
 /**
- * An online order can be settled ANY of the four ways (§ Online payment
- * tracking, 2026-09-18): the customer pays the rider in cash, sends M-Pesa,
- * taps a card at the counter, or the platform already took the money. The
- * cashier records which actually happened, and that choice alone decides
- * which balance the money lands in — cash into Cash, M-Pesa into M-Pesa,
- * card into Card, and only "Paid Online" into its own off-counter total.
+ * Which buttons the cashier sees — and that is the only thing that differs
+ * between the two (§ online settlement, 2026-09-19).
  *
- * "Paid Online" stays off a dine-in bill: a customer sitting at a table did
- * not pay a delivery platform, and offering it there would let real counter
- * money vanish from the drawer count. Dine-in behaviour is otherwise
- * untouched — the same five buttons it has always had.
+ * DINE-IN keeps exactly the five it has always had: Cash, the three M-Pesa
+ * rails, Card. No "Online ..." option ever appears on a table bill — a
+ * customer sitting at T07 did not order through a delivery platform.
+ *
+ * ONLINE gets three: Online Cash, Online M-Pesa, Online Card. All three are
+ * ordinary Cash/M-Pesa/Card payments, so the money lands in the normal
+ * accounts; only the channel recorded against them says the order came from
+ * the Online tile.
+ *
+ * "Paid Online" is in neither list. It is a payment STATE for an order the
+ * platform already collected for, not a method taken at the counter.
  */
+const ONLINE_OPTION_KEYS = ["ONLINE_CASH", "ONLINE_MPESA", "ONLINE_CARD"];
+const DINE_IN_OPTION_KEYS = ["CASH", "MPESA_PAYBILL", "MPESA_SEND", "MPESA_POCHI", "CARD"];
+
 function availableOptions(kind: OrderType | undefined): PaymentOption[] {
-  if (kind === "ONLINE") return PAYMENT_OPTIONS;
-  return PAYMENT_OPTIONS.filter((o) => o.key !== "ONLINE");
+  const keys = kind === "ONLINE" ? ONLINE_OPTION_KEYS : DINE_IN_OPTION_KEYS;
+  return PAYMENT_OPTIONS.filter((o) => keys.includes(o.key));
 }
 
 const NON_DISCOUNTABLE_STATUSES = new Set(["PAID", "CANCELLED", "VOIDED"]);
@@ -424,16 +446,15 @@ export function BillPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tableId, sessionId, canSettle]);
 
-  // An online order most often arrives already paid, so "Paid Online" is the
-  // starting selection there — but every other method is right beside it and
-  // the cashier changes it with one tap when the customer actually paid the
-  // rider in cash, sent M-Pesa or used a card. Only the first load sets it,
-  // so a cashier who has chosen a method never has it moved underneath them.
+  // Cash is the starting selection on a table bill, Online Cash on an online
+  // one — the first button in each list, so the default is never a hidden
+  // option. Only the first load sets it, so a cashier who has already chosen
+  // never has it moved underneath them.
   const defaultedForKind = useRef(false);
   useEffect(() => {
     if (defaultedForKind.current || !bill.data) return;
     defaultedForKind.current = true;
-    if (bill.data.kind === "ONLINE") setSelectedOptionKey("ONLINE");
+    if (bill.data.kind === "ONLINE") setSelectedOptionKey("ONLINE_CASH");
   }, [bill.data]);
 
   useEffect(() => {
@@ -690,6 +711,38 @@ export function BillPage() {
               Take payment
             </h2>
 
+            {/* An order the platform already collected for needs closing
+                without any money changing hands here. It is deliberately NOT
+                one of the method buttons below — those are for money the
+                cashier is taking right now — but it still has to be
+                recordable, or such an order could never be settled at all. */}
+            {billData.kind === "ONLINE" && (
+              <div className="mb-4 rounded-lg border border-dashed border-soft-sage bg-neutral-50 p-3">
+                <p className="mb-2 text-xs text-neutral-600">
+                  Already paid on the delivery platform? No money is taken at the counter — it is recorded
+                  as <span className="font-medium">Paid Online</span> and stays out of your Cash, M-Pesa
+                  and Card balances.
+                </p>
+                <Button
+                  variant="secondary"
+                  disabled={recordPayment.isPending}
+                  onClick={() =>
+                    recordPayment.mutate(
+                      {
+                        billId: billData.id,
+                        methodCode: "ONLINE",
+                        amount: moneyToDisplayNumber(billData.balance),
+                        idempotencyKey: crypto.randomUUID(),
+                      },
+                      { onSuccess: (data) => setLastResult({ change: data.change, receiptId: data.receipt.id }) }
+                    )
+                  }
+                >
+                  Mark as paid online
+                </Button>
+              </div>
+            )}
+
             {recordPayment.isError && (
               <p className="mb-3 rounded-md bg-red-50 p-3 text-sm text-red-700" role="alert">
                 {recordPayment.error instanceof ApiError
@@ -709,9 +762,8 @@ export function BillPage() {
                 infer it. */}
             {billData.kind === "ONLINE" && (
               <p className="mb-2 text-xs text-neutral-500">
-                {selectedOption.methodCode === "ONLINE"
-                  ? "Already paid on the platform — recorded as revenue, and not counted in the drawer at shift close."
-                  : `Counts as ${METHOD_LABELS[selectedOption.methodCode]} at the counter — it will be part of your ${METHOD_LABELS[selectedOption.methodCode]} balance and shift count.`}
+                Goes into your normal {METHOD_LABELS[selectedOption.methodCode]} balance and shift count —
+                there is no separate Online account.
               </p>
             )}
             <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-3">

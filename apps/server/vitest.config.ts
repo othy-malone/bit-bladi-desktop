@@ -20,7 +20,18 @@ export default defineConfig({
     // vitest's recently-changed-file-first run order, not a hung/broken
     // test. Generous headroom on both regardless of where in the run a
     // file lands.
-    hookTimeout: 60_000,
-    testTimeout: 30_000,
+    // Raised again 2026-09-19, same cause, more files: the scan is O(users),
+    // and every file adds its own. At 42 files a login costs roughly a
+    // hundred bcrypt compares, so a beforeAll doing three of them was
+    // overrunning 60s and taking the whole file down with it (documents and
+    // finance, both of which pass on their own). The fix for the cause
+    // belongs in findUserByPin — logging in should not depend on how many
+    // staff exist — but that is production sign-in behaviour and not
+    // something to change from inside a test config.
+    hookTimeout: 180_000,
+    // Individual tests sign in too, so they pay the same O(users) cost: the
+    // one-printer KOT test took 114s in a full run purely getting through
+    // logins, against a 60s limit, while passing in seconds on its own.
+    testTimeout: 180_000,
   },
 });

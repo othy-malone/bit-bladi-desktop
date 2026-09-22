@@ -56,7 +56,7 @@ describe("ESC/POS raster image (the printed logo)", () => {
         overrideReason: null, overrideByName: null, overrideAt: null, reportPrintedAt: null, reportPrintFailedAt: null,
       },
       status: "BALANCED", cashSales: "2000.00", mpesaPaybill: "0.00", mpesaSendMoney: "0.00", mpesaPochi: "0.00",
-      cardSales: "0.00", totalSales: "2000.00", paidOrders: 2, cancelledOrders: 0, discountsTotal: "0.00",
+      mpesaOnline: "0.00", cardSales: "0.00", totalSales: "2000.00", paidOrders: 2, cancelledOrders: 0, discountsTotal: "0.00",
       pendingBillsCount: 0, reconciliation: [], refundsTotal: "0.00", openDiscrepanciesCount: 0,
     } as ShiftReportDto;
     const lines = buildShiftReportTicketLines(report);

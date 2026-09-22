@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { ReactNode } from "react";
 import { Navigate } from "react-router-dom";
 import { Button } from "@bit-bladi/ui";
-import { formatMoney } from "@bit-bladi/types";
+import { formatMoney, SHIFT_COUNT_FIELD_BY_RAIL } from "@bit-bladi/types";
 import type { MethodReconciliationRow } from "@bit-bladi/types";
 import { PageContainer } from "../components/PageContainer";
 import { ReconciliationTable } from "../components/ReconciliationTable";
@@ -111,15 +111,6 @@ function OpenShiftForm({ onOpened }: { onOpened: () => void }) {
   );
 }
 
-/** Which count field feeds which rail. Cash is required to close; the others only when that rail took money. */
-const COUNT_FIELD_BY_RAIL: Record<string, keyof ShiftCounts> = {
-  CASH: "cashCounted",
-  MPESA_PAYBILL: "mpesaPaybillCounted",
-  MPESA_SEND_MONEY: "mpesaSendMoneyCounted",
-  MPESA_POCHI: "mpesaPochiCounted",
-  CARD: "cardCounted",
-};
-
 function parseCounts(inputs: Record<string, string>): ShiftCounts {
   const counts: ShiftCounts = {};
   for (const [field, raw] of Object.entries(inputs)) {
@@ -160,7 +151,7 @@ function OpenShiftPanel({ shift }: { shift: { id: string; shiftNumber: number; o
   }
 
   function renderActual(row: MethodReconciliationRow) {
-    const field = COUNT_FIELD_BY_RAIL[row.key]!;
+    const field = SHIFT_COUNT_FIELD_BY_RAIL[row.key];
     return (
       <input
         type="number"
@@ -318,6 +309,10 @@ function ClosedShiftPanel({
           <p>M-Pesa Paybill: {formatMoney(data.mpesaPaybill)}</p>
           <p>M-Pesa Send Money: {formatMoney(data.mpesaSendMoney)}</p>
           <p>M-Pesa Pochi: {formatMoney(data.mpesaPochi)}</p>
+          {/* Ordinary M-Pesa on its own counted rail (§ online settlement,
+              2026-09-19). Always shown, like the three above, so these
+              lines still add up to the M-Pesa inside Total Sales. */}
+          <p>Online M-Pesa: {formatMoney(data.mpesaOnline)}</p>
           <p>Card Sales: {formatMoney(data.cardSales)}</p>
           {Number(data.onlineSales) > 0 && (
             <p>Paid Online: {formatMoney(data.onlineSales)} (not in drawer)</p>

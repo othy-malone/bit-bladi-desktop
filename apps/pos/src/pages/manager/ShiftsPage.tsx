@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Button, StatusBadge } from "@bit-bladi/ui";
-import { formatMoney } from "@bit-bladi/types";
+import { formatMoney, SHIFT_COUNT_FIELD_BY_RAIL } from "@bit-bladi/types";
 import type { MethodReconciliationRow, ShiftDto } from "@bit-bladi/types";
 import { PageContainer } from "../../components/PageContainer";
 import { ReconciliationTable } from "../../components/ReconciliationTable";
@@ -113,14 +113,6 @@ function ShiftRow({ shift, accessToken }: { shift: ShiftDto; accessToken: string
   );
 }
 
-const COUNT_FIELD_BY_RAIL: Record<string, keyof ShiftCounts> = {
-  CASH: "cashCounted",
-  MPESA_PAYBILL: "mpesaPaybillCounted",
-  MPESA_SEND_MONEY: "mpesaSendMoneyCounted",
-  MPESA_POCHI: "mpesaPochiCounted",
-  CARD: "cardCounted",
-};
-
 function OverrideCloseForm({ shift, onDone }: { shift: ShiftDto; onDone: () => void }) {
   const { user } = useAuth();
   const [inputs, setInputs] = useState<Record<string, string>>({});
@@ -141,7 +133,7 @@ function OverrideCloseForm({ shift, onDone }: { shift: ShiftDto; onDone: () => v
   }
 
   function renderActual(row: MethodReconciliationRow) {
-    const field = COUNT_FIELD_BY_RAIL[row.key]!;
+    const field = SHIFT_COUNT_FIELD_BY_RAIL[row.key];
     return (
       <input
         type="number"

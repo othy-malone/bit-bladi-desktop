@@ -261,15 +261,30 @@ export async function paymentBalances(): Promise<PaymentBalancesDto> {
     if (code in balances) balances[code] -= Number(withdrawal.amount);
   }
 
-  const total = DRAWER_PAYMENT_METHOD_CODES.reduce((sum, code) => sum + balances[code], 0);
+  const onlinePaid = money.ONLINE.net;
+
+  // The card's four figures added up: the three drawer balances plus Paid
+  // Online (§ Total Revenue, 2026-09-19 — it used to stop at the drawer
+  // rails, leaving Paid Online off the headline figure entirely).
+  //
+  // Note what the three drawer figures already are: money received on that
+  // method MINUS every expense and withdrawal taken from it. So this is
+  // "held + held by the platform", not gross takings — despite the card
+  // being labelled Total Revenue on the dashboard (a name that predates
+  // this change; see PaymentBalancesDto).
+  //
+  // Each bucket comes from the payment records, not from the rendered
+  // cards, so nothing is counted twice: a payment has exactly one
+  // methodCode and lands in exactly one of the four. Online Cash/M-Pesa/
+  // Card are CASH/MPESA/CARD payments carrying an "Online ..." channel, so
+  // they are already inside those three and are never added again here.
+  const total = DRAWER_PAYMENT_METHOD_CODES.reduce((sum, code) => sum + balances[code], 0) + onlinePaid;
 
   return {
     cash: balances.CASH.toFixed(2),
     mpesa: balances.MPESA.toFixed(2),
     card: balances.CARD.toFixed(2),
-    // Its own line, never inside total: the platform holds it, and no
-    // expense or withdrawal can be drawn against it.
-    onlinePaid: money.ONLINE.net.toFixed(2),
+    onlinePaid: onlinePaid.toFixed(2),
     total: total.toFixed(2),
   };
 }

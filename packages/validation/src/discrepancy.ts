@@ -135,6 +135,7 @@ export const shiftActualsSchema = z.object({
   mpesaPaybillCounted: z.number().nonnegative().optional(),
   mpesaSendMoneyCounted: z.number().nonnegative().optional(),
   mpesaPochiCounted: z.number().nonnegative().optional(),
+  mpesaOnlineCounted: z.number().nonnegative().optional(),
   cardCounted: z.number().nonnegative().optional(),
 });
 
