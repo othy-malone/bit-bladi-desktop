@@ -7,6 +7,7 @@ import {
   buildBillDocument,
   buildKotDocument,
   buildReceiptDocument,
+  type DeliveryDetails,
   type DocumentBranding,
   type DocumentLine,
 } from "../printing/documents.js";
@@ -36,6 +37,22 @@ type OrderForDocument = {
 };
 
 const isLive = (order: { status: string }) => order.status !== "CANCELLED" && order.status !== "VOIDED";
+
+/**
+ * Delivery details for the printed bill and receipt, and only for an order
+ * that actually came from the Online tile (§ 2026-09-22). Gated on the
+ * table's kind rather than on the fields being non-null, so a dine-in
+ * session can never grow a "Deliver to:" line however its columns were
+ * filled in.
+ */
+function deliveryFor(session: {
+  table: { kind: string };
+  customerName: string | null;
+  deliveryAddress: string | null;
+}): DeliveryDetails | null {
+  if (session.table.kind !== "ONLINE") return null;
+  return { customerName: session.customerName, deliveryAddress: session.deliveryAddress };
+}
 
 export async function loadBranding(): Promise<DocumentBranding> {
   const settings = await prisma.restaurantSettings.findUnique({ where: { id: "default" } });
@@ -123,6 +140,7 @@ export async function getReceiptDocument(receiptId: string): Promise<PrintDocume
       amountTendered: Number(payment.amount),
       change: Number(payment.change),
       amountPaid: netPaymentAmount(payment),
+      delivery: deliveryFor(payment.bill.tableSession),
     },
     await loadBranding()
   );
@@ -168,6 +186,7 @@ export async function getBillDocumentForSession(sessionId: string): Promise<Prin
         change: Number(p.change),
       })),
       amountPaid: sumNetPayments(payments),
+      delivery: deliveryFor(session),
     },
     await loadBranding()
   );

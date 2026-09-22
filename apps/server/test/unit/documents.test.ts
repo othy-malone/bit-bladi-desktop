@@ -230,3 +230,74 @@ describe("KOT", () => {
     expect(buildFormattedTicketPayload(ticket(doc)).includes(Buffer.from([0x1d, 0x76, 0x30]))).toBe(false);
   });
 });
+
+/**
+ * Delivery details on the bill and the receipt (§ 2026-09-22). The rider
+ * reads the address off the paper, so it has to survive the 48-column
+ * ticket intact — and a table bill must not grow a "Deliver to:" line.
+ */
+describe("Online delivery details", () => {
+  const delivery = { customerName: "Akon Wol", deliveryAddress: "Hai Malakal, Juba" };
+
+  it("prints customer and address on an online bill, under the table line", () => {
+    const doc = buildBillDocument({ ...billInput, tableNumber: "ONLINE", delivery }, brand);
+    expectPair(doc, "Customer:", "Akon Wol");
+    expectPair(doc, "Deliver to:", "Hai Malakal, Juba");
+    const t = texts(doc);
+    // Directly under Table:, where someone picking the order up will look.
+    expect(t.findIndex((l) => l.startsWith("Customer:"))).toBe(t.findIndex((l) => l.startsWith("Table:")) + 1);
+    expect(t.findIndex((l) => l.startsWith("Deliver to:"))).toBe(t.findIndex((l) => l.startsWith("Customer:")) + 1);
+  });
+
+  it("prints them on the receipt too", () => {
+    const doc = buildReceiptDocument({ ...receiptInput, tableNumber: "ONLINE", delivery }, brand);
+    expectPair(doc, "Customer:", "Akon Wol");
+    expectPair(doc, "Deliver to:", "Hai Malakal, Juba");
+  });
+
+  it("prints nothing at all for a dine-in table", () => {
+    for (const doc of [buildBillDocument(billInput, brand), buildReceiptDocument(receiptInput, brand)]) {
+      const joined = texts(doc).join("\n");
+      expect(joined).not.toContain("Customer:");
+      expect(joined).not.toContain("Deliver to:");
+    }
+  });
+
+  it("omits whichever field the order does not have", () => {
+    const onlyName = buildBillDocument(
+      { ...billInput, tableNumber: "ONLINE", delivery: { customerName: "Akon Wol", deliveryAddress: null } },
+      brand
+    );
+    expect(texts(onlyName).join("\n")).toContain("Customer:");
+    expect(texts(onlyName).join("\n")).not.toContain("Deliver to:");
+
+    const neither = buildBillDocument(
+      { ...billInput, tableNumber: "ONLINE", delivery: { customerName: "   ", deliveryAddress: null } },
+      brand
+    );
+    expect(texts(neither).join("\n")).not.toContain("Customer:");
+  });
+
+  it("wraps a long address instead of running off the paper", () => {
+    const long =
+      "Hai Malakal, off Airport Road, third gate past the blue water tank, ask for Mama Rose compound";
+    const doc = buildBillDocument({ ...billInput, tableNumber: "ONLINE", delivery: { customerName: null, deliveryAddress: long } }, brand);
+    const t = texts(doc);
+    for (const l of t) expect(l.length, `line over ${DOCUMENT_COLUMNS} cols: "${l}"`).toBeLessThanOrEqual(DOCUMENT_COLUMNS);
+    // The label keeps its own line and the address wraps underneath it,
+    // with every word preserved across the wrap.
+    const start = t.findIndex((l) => l.startsWith("Deliver to:"));
+    expect(start).toBeGreaterThan(-1);
+    expect(t[start]).toBe("Deliver to:");
+    const wrapped = t.slice(start + 1).join(" ").replace(/\s+/g, " ").trim();
+    expect(wrapped.startsWith(long)).toBe(true);
+  });
+
+  it("sends no trailing whitespace to the printer for the label-only line", () => {
+    const doc = buildBillDocument(
+      { ...billInput, tableNumber: "ONLINE", delivery: { customerName: null, deliveryAddress: "x".repeat(60) } },
+      brand
+    );
+    for (const l of texts(doc)) expect(l).toBe(l.trimEnd());
+  });
+});

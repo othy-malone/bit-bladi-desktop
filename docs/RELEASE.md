@@ -81,6 +81,12 @@ work.
 > as `0.7.0-superseded-20260919` with a correction at the top of its notes,
 > because it is the provenance record for what ran in production.
 
+| 0.8.0 | Everything in 0.7.1, plus **the customer's name and delivery address on the printed bill and receipt**. An online order's delivery details existed only on screen; whoever carried the food out had nothing on paper. They now print directly under the `Table:` line on both documents, where the person picking the order up looks first. A long address wraps onto its own lines instead of running off the 48-column ticket — the label keeps its line and the address is indented underneath — and because it reuses the existing document rows, the thermal ticket, the receipt PDF and the on-screen preview all show the same thing. Either field prints only if the order actually has it, and a **dine-in bill is untouched**: the block is keyed off the table being an ONLINE one, so a table bill can never grow a "Deliver to:" line however those columns were filled in. The **KOT deliberately carries no customer details** (product decision, 2026-09-22) — the kitchen cooks from the items and the note, exactly as it always has. **No schema change and no migration.** |
+
+> **0.8.0 adds no migration.** It changes printed output only; no schema, no
+> data, no rows touched. Rolling back to 0.7.1 needs only the 0.7.1
+> installer. Take the pre-install backup anyway, per section 4.
+
 > **0.7.1 adds no migration.** Upgrading from 0.7.0 changes no schema and no
 > data: the only migration involved shipped in 0.7.0 and is already applied.
 > Take a pre-install backup anyway, per section 4 — the rule does not bend for

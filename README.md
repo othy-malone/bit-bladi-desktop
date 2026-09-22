@@ -233,6 +233,25 @@ the counter is inside Cash/M-Pesa/Card and is never counted twice. Paid
 Online keeps its own tile: it is revenue, but it is not money the restaurant
 holds, so no expense or withdrawal is ever drawn against it.
 
+## Delivery details on the printed bill and receipt (2026-09-22)
+
+An online order's **customer name and delivery address now print**, directly
+under the `Table:` line on both the bill and the receipt. Before this they
+lived only on screen, so whoever carried the food out had nothing on paper.
+
+A long address wraps onto its own indented lines rather than running off the
+48-column ticket, and the same block appears on the thermal ticket, the
+receipt PDF and the on-screen preview — it reuses the existing document rows
+rather than adding a new kind, so all three renderers got it for free.
+
+Either field prints only when the order has it. **Dine-in is untouched**:
+the block is keyed off the table being the ONLINE one, so a table bill can
+never grow a "Deliver to:" line however those columns were filled in.
+
+The **KOT deliberately carries none of this** (product decision) — it has no
+prices, totals or payment either. The kitchen cooks from the items and the
+kitchen note; the bill and the receipt are what travel with the food.
+
 ## Menu ↔ stock linking (2026-09-12)
 
 Selling a dish has deducted stock since 2026-09-10 and cancelling has put

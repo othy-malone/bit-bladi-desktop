@@ -407,6 +407,29 @@ added twice.
 
 ---
 
+### 7c. Delivery details on printed documents (2026-09-22)
+
+An online order's customer name and delivery address print on the **bill and
+the receipt**, directly under the `Table:` line. They are carried as an
+optional `DeliveryDetails` on `ReceiptDocumentInput`/`BillDocumentInput` and
+gated in `documentService.deliveryFor` on the table's `kind` being `ONLINE`,
+not on the fields being non-null — so a dine-in session can never grow a
+"Deliver to:" line however its columns were filled in.
+
+A value too long to sit beside its label gets the label on its own line and
+wraps underneath as a `note` row. This matters because `formatPairLines`
+right-aligns a pair's value at full length and wraps only the LABEL, so an
+address in a `pair` row would run past the 48-column ticket. Reusing the
+existing row kinds means the thermal ticket, the receipt PDF and the
+on-screen preview render it identically, with no new renderer branches.
+
+The **KOT carries no customer or delivery details** by decision, not
+oversight: it has no prices, no totals and no payment either. The kitchen
+cooks from the items and the kitchen note; the bill and receipt are what go
+out with the food.
+
+---
+
 ## 8. Website Architecture
 
 Fully separate SPA (or could be pre-rendered/SSG later for SEO — deferred), sharing only: brand tokens, and two read-only endpoints (`/menu`, `/settings`). No auth, no orders, no shared components beyond primitives in `packages/ui`. Deployed independently from the POS so a POS outage/update never touches the public site, and vice versa.

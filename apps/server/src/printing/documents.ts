@@ -39,6 +39,21 @@ export interface DocumentLine {
   unitPrice: number;
 }
 
+/**
+ * Who an online order is going to, printed on its bill and its receipt
+ * (§ delivery details on documents, 2026-09-22). The rider and the kitchen
+ * hand-off both need it on paper; before this it lived only on screen.
+ *
+ * Dine-in passes null and prints nothing: a customer sitting at T03 has no
+ * delivery address, and a blank "Customer:" line on every table bill would
+ * be noise. Both fields are optional on the order itself, so either may be
+ * missing and each prints only if it is actually there.
+ */
+export interface DeliveryDetails {
+  customerName: string | null;
+  deliveryAddress: string | null;
+}
+
 export interface ReceiptDocumentInput {
   receiptNumber: number;
   tableNumber: string;
@@ -56,6 +71,8 @@ export interface ReceiptDocumentInput {
   change: number;
   /** What this payment actually brought in (tendered − change). */
   amountPaid: number;
+  /** Online orders only; null for dine-in. */
+  delivery?: DeliveryDetails | null;
 }
 
 export interface BillDocumentInput {
@@ -72,6 +89,8 @@ export interface BillDocumentInput {
   /** Payments already recorded against this bill (none before the cashier takes money). */
   payments: { methodLabel: string; reference: string | null; amountTendered: number; change: number }[];
   amountPaid: number;
+  /** Online orders only; null for dine-in. */
+  delivery?: DeliveryDetails | null;
 }
 
 export interface KotDocumentInput {
@@ -108,6 +127,33 @@ export const kotDocumentNumber = (orderNumber: number) => `K${orderNumber}`;
 // ── Shared blocks ────────────────────────────────────────────────────
 
 const pair = (label: string, value: string): PrintDocumentRow => ({ kind: "pair", label, value });
+
+/**
+ * A label and its value, dropping the row entirely when there is no value.
+ *
+ * A long value gets a wrapped line of its own under the label rather than
+ * being crammed beside it: formatPairLines right-aligns the value at its
+ * full length and wraps only the LABEL, so a delivery address in a pair row
+ * would run straight past the 48-column ticket. A "note" row wraps properly
+ * on all three surfaces — thermal, PDF and the on-screen preview.
+ */
+function labelledText(label: string, value: string | null): PrintDocumentRow[] {
+  // Staff type addresses across several lines; collapse to one run of words
+  // so the wrapping is the document's decision, not the typing's.
+  const text = (value ?? "").replace(/\s+/g, " ").trim();
+  if (!text) return [];
+  if (label.length + 1 + text.length <= DOCUMENT_COLUMNS) return [pair(label, text)];
+  return [pair(label, ""), { kind: "note", text }];
+}
+
+/** Customer and delivery address for an online order; nothing at all for dine-in. */
+function deliveryRows(delivery: DeliveryDetails | null | undefined): PrintDocumentRow[] {
+  if (!delivery) return [];
+  return [
+    ...labelledText("Customer:", delivery.customerName),
+    ...labelledText("Deliver to:", delivery.deliveryAddress),
+  ];
+}
 
 function header(branding: DocumentBranding, waiterNames: string[], showLogo: boolean): PrintDocumentRow[] {
   const rows: PrintDocumentRow[] = [];
@@ -165,6 +211,7 @@ export function buildReceiptDocument(input: ReceiptDocumentInput, branding: Docu
     rows: [
       ...header(branding, input.waiterNames, true),
       pair("Table:", input.tableNumber),
+      ...deliveryRows(input.delivery),
       pair("Date:", formatDocumentDate(input.paidAt)),
       pair("Time:", formatDocumentTime(input.paidAt)),
       pair("Receipt #:", receiptDocumentNumber(input.receiptNumber)),
@@ -210,6 +257,7 @@ export function buildBillDocument(input: BillDocumentInput, branding: DocumentBr
     rows: [
       ...header(branding, input.waiterNames, true),
       pair("Table:", input.tableNumber),
+      ...deliveryRows(input.delivery),
       pair("Date:", formatDocumentDate(input.at)),
       pair("Time:", formatDocumentTime(input.at)),
       pair("Bill #:", input.billNumber !== null ? billDocumentNumber(input.billNumber) : "(given when printed)"),
@@ -231,6 +279,12 @@ export function buildBillDocument(input: BillDocumentInput, branding: DocumentBr
  * KOT — the kitchen's preparation ticket for ONE sent order. No prices, no
  * totals, no payment: item names are bold capitals so the kitchen can read
  * them at a glance, with any note written under its item.
+ *
+ * And deliberately NO customer or delivery details, even for an online
+ * order (product decision, 2026-09-22). The bill and the receipt carry the
+ * name and address for whoever takes the food out; the kitchen cooks from
+ * the items and the note, and nothing here should be read as an oversight
+ * to be helpfully filled in later.
  */
 export function buildKotDocument(input: KotDocumentInput, branding: DocumentBranding): PrintDocumentDto {
   const splitLines = (text: string | null) =>
@@ -445,7 +499,10 @@ export function formatPairLines(label: string, value: string, width = DOCUMENT_C
   const indent = "   ";
   const [firstLabel, ...more] = wrapWords(label, Math.max(1, room), width - indent.length);
   return [
-    firstLabel! + " ".repeat(Math.max(1, width - firstLabel!.length - value.length)) + value,
+    // trimEnd: a label with no value (the first line of a wrapped address
+    // block) must not send a line of trailing spaces to the printer. A
+    // non-empty value already ends the line, so this changes nothing else.
+    (firstLabel! + " ".repeat(Math.max(1, width - firstLabel!.length - value.length)) + value).trimEnd(),
     ...more.map((line) => indent + line),
   ];
 }
