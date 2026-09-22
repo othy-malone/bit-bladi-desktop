@@ -57,6 +57,8 @@ work.
 
 | 0.7.0 | Everything in 0.6.0, plus **online settlement**: where an online order's money actually goes. The rule is that `ONLINE` says where the *order* came from, not where the *money* went. An online order settled at the counter is now an ordinary Cash, M-Pesa or Card payment carrying an "Online Cash"/"Online M-Pesa"/"Online Card" channel, so its money lands in the ordinary Cash, M-Pesa and Card balances — there is no separate financial "Online" account. The online bill offers exactly those three buttons; a dine-in bill keeps exactly the five it has always had (Cash, the three M-Pesa rails, Card) and no "Online ..." option ever appears on it. **"Paid Online" stops being a settlement button and becomes a state**: money the delivery platform already collected is recorded by its own *Mark as paid online* action on the online bill, not picked from the method list, and every payment already recorded against it is untouched. **Shift close gains a sixth reconciliation rail**, `MPESA_ONLINE`, with a counted column of its own: before this, M-Pesa taken for an online order was on no rail at all, so the expected M-Pesa figure was short by exactly that amount while the cashier's statement included it, and every close raised a false overage against whichever rail the money really arrived on. The final shift report gains a matching **Online M-Pesa** line on screen, in the PDF and on the printed ticket, so the four M-Pesa lines still add up to the M-Pesa inside Total Sales; the printed ticket also gains the **Paid Online ... (not in drawer)** line the PDF and screen already had, which it had been missing since 0.5.0. **Total Revenue on the manager dashboard now includes Paid Online** (`Cash + M-Pesa + Card + Paid Online`) — it previously stopped at the three drawer rails, which left Paid Online off the headline figure entirely and supersedes what the 0.5.1 row says about it. Internally, `SHIFT_COUNT_FIELD_BY_RAIL` becomes the single place rail keys and counted columns are tied together and `PaymentRail["key"]` derives from it, so a rail added without a counted column no longer compiles; it replaced four hand-kept copies of that map, two of which had already drifted. Dine-in settlement, KOT/bill/receipt printing, stock deduction, discrepancies and shortage accountability are all unchanged. |
 
+| 0.7.1 | The **traceable rebuild of 0.7.0** — same behaviour, a source you can actually check. 0.7.0 shipped from commit `c5fe35d2...`, which was later lost from the repository along with its tag, so nothing could verify what was inside the binary running at the restaurant. The whole feature set was rebuilt from scratch, re-verified, and committed; this release exists to replace that untraceable binary with one built from a commit that exists. It also carries the fixes found while rebuilding: the printed shift ticket gains the **Paid Online ... (not in drawer)** line, `railForPayment`/`railForDiscrepancy` stop looking the cash rail up by list position, the unused counted field is added to `shiftActualsSchema`, and `package-lock.json` joins the release-file checklist (section 1) after recording `0.1.0` since before 0.2.0. **No schema change and NO new migration** — `20260919170000_shift_mpesa_online_counted` shipped in 0.7.0 and is already applied on the restaurant database, so upgrading 0.7.0 → 0.7.1 touches no data at all. |
+
 > **0.7.0 adds one database migration**
 > (`20260919170000_shift_mpesa_online_counted`). It is additive only — a
 > single nullable column, `CashierShift.mpesaOnlineCounted`, with no table
@@ -71,6 +73,18 @@ work.
 > 5). Take it after the last shift is closed and before the installer runs,
 > and verify the copy opens before proceeding — an additive migration is
 > still a one-way door on a database with no backup.
+>
+> **0.7.0 was installed on 2026-09-19 at 23:05** and the migration ran on
+> first launch at 23:06:01, recorded in `_prisma_migrations` and never rolled
+> back. Its `NOTES.txt` says "NOT INSTALLED" — that line was written at 23:01,
+> four minutes before the install, and was never updated. The archive is kept
+> as `0.7.0-superseded-20260919` with a correction at the top of its notes,
+> because it is the provenance record for what ran in production.
+
+> **0.7.1 adds no migration.** Upgrading from 0.7.0 changes no schema and no
+> data: the only migration involved shipped in 0.7.0 and is already applied.
+> Take a pre-install backup anyway, per section 4 — the rule does not bend for
+> a release that looks safe.
 
 > **0.6.0 adds one database migration**
 > (`20260919140000_order_item_menu_item_nullable`). It is the first migration
