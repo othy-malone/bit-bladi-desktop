@@ -376,7 +376,7 @@ export function ManagerDashboardPage() {
   const shownDate = salesDate ?? (period === "DAILY" ? sales.data?.startDate : undefined) ?? "";
 
   // A payment, void, refund or cancellation refreshes the figures at once;
-  // the queries' own 10 s polling covers a dropped socket (§11).
+  // the queries' own once-a-minute polling covers a dropped socket (§11).
   useRefreshOnSalesEvents([["finance"]]);
 
   const choosePeriod = (value: AnalyticsPeriod) => {

@@ -323,8 +323,12 @@ export function useCashBalanceQuery() {
 // Daily sales summary lives in queries.ts — a cashier can see it too (VIEW_DAILY_SALES).
 
 // Each report covers one restaurant-local date (YYYY-MM-DD); null = today,
-// live. Polled while open so a sale shows up without a reload.
-const REPORT_REFRESH_MS = 10_000;
+// live. A sale, payment or cancellation refreshes it at once (the page's
+// socket listener); this once-a-minute poll is only the fallback for a
+// dropped socket. Kept gentle on purpose: the server allows 600 requests per
+// 15 minutes for the whole PC, and polling Reports' 8 sections every 10 s
+// used all of it on its own (2026-10-04) — then even sign-in was refused.
+const REPORT_REFRESH_MS = 60_000;
 
 function useDatedReport<T>(name: string, date: string | null) {
   const request = useAuthedRequest();
@@ -658,9 +662,10 @@ export function useCreateBackupMutation() {
 
 // ── Financial analytics (Manager Dashboard) ─────────────────────────
 
-// Polled while the Dashboard is open so a sale shows up without a reload;
-// the Dashboard's socket listener refreshes them at once when it can.
-const ANALYTICS_REFRESH_MS = 10_000;
+// The Dashboard's socket listener refreshes these at once on a sale; this
+// once-a-minute poll is the fallback for a dropped socket — see
+// REPORT_REFRESH_MS for why it must stay gentle.
+const ANALYTICS_REFRESH_MS = 60_000;
 
 function analyticsPath(kind: "sales-analytics" | "expense-analytics", period: AnalyticsPeriod, date: string | null) {
   return `/finance/${kind}?period=${period}${date ? `&date=${date}` : ""}`;
