@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Button, StatusBadge } from "@bit-bladi/ui";
-import { DISCREPANCY_ACCOUNTABILITY, formatMoney, hasPermission } from "@bit-bladi/types";
+import { DISCREPANCY_ACCOUNTABILITY, formatMoney, hasPermission, staffRoleLabel } from "@bit-bladi/types";
 import type {
   BillLedgerRow,
   DiscrepancyAccountability,
@@ -197,7 +197,7 @@ function AssignResponsibility({ d, onDone }: { d: PaymentDiscrepancyDto; onDone:
             <option value="">Choose a person...</option>
             {active.map((u) => (
               <option key={u.id} value={u.id}>
-                {u.name} — {u.role}
+                {u.name} — {staffRoleLabel(u.role, u.title)}
               </option>
             ))}
           </select>

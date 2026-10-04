@@ -573,7 +573,7 @@ describe("Table management (owner only)", () => {
     expect(res.status).toBe(409);
   });
 
-  it("lets an owner remove a table, which hides it from the staff grid but keeps it (and its history) reachable directly", async () => {
+  it("lets an owner remove a table permanently: gone from the floor grid and All tables, and it can't be restored", async () => {
     const created = await request(app)
       .post("/api/v1/tables")
       .set("Authorization", `Bearer ${ownerToken}`)
@@ -589,19 +589,61 @@ describe("Table management (owner only)", () => {
 
     const grid = await request(app).get("/api/v1/tables").set("Authorization", `Bearer ${waiterToken}`);
     expect(grid.body.data.some((t: { id: string }) => t.id === tableId)).toBe(false);
+    const allTables = await request(app).get("/api/v1/tables/manage").set("Authorization", `Bearer ${ownerToken}`);
+    expect(allTables.status).toBe(200);
+    expect(allTables.body.data.some((t: { id: string }) => t.id === tableId)).toBe(false);
 
-    // Still directly reachable by id (a historical order could still reference it).
-    const direct = await request(app).get(`/api/v1/tables/${tableId}`).set("Authorization", `Bearer ${waiterToken}`);
-    expect(direct.status).toBe(200);
-    expect(direct.body.data.isActive).toBe(false);
-
-    const restored = await request(app)
+    // No restoring, no editing.
+    const restore = await request(app)
       .patch(`/api/v1/tables/${tableId}`)
       .set("Authorization", `Bearer ${ownerToken}`)
       .send({ isActive: true });
-    expect(restored.body.data.isActive).toBe(true);
-    const gridAfterRestore = await request(app).get("/api/v1/tables").set("Authorization", `Bearer ${waiterToken}`);
-    expect(gridAfterRestore.body.data.some((t: { id: string }) => t.id === tableId)).toBe(true);
+    expect(restore.status).toBe(404);
+    expect((await prisma.restaurantTable.findUniqueOrThrow({ where: { id: tableId } })).isActive).toBe(false);
+
+    // Its number stays with its history, so it can't be re-added either.
+    const readd = await request(app)
+      .post("/api/v1/tables")
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .send({ number: "MGR-REMOVE-01", capacity: 2 });
+    expect(readd.status).toBe(409);
+    expect(readd.body.error.message).toMatch(/was removed/);
+  });
+
+  it("keeps a removed table's paid orders, bill and payment, still showing its table number", async () => {
+    // An earlier test in this file closed the business day; sending an order needs one open.
+    await prisma.businessDay.updateMany({ where: { isClosed: false }, data: { isClosed: true, closedAt: new Date() } });
+    const owner = await prisma.user.findUniqueOrThrow({ where: { email: OWNER.email } });
+    await prisma.businessDay.create({ data: { openedById: owner.id } });
+    const created = await request(app)
+      .post("/api/v1/tables")
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .send({ number: "MGR-REMOVE-HIST", capacity: 2 });
+    const tableId = created.body.data.id;
+    const order = await sendOrder(tableId);
+    const bill = (await request(app).post("/api/v1/bills").set("Authorization", `Bearer ${managerToken}`).send({ tableId })).body
+      .data.bill;
+    await request(app).post(`/api/v1/tables/${tableId}/bill/print`).set("Authorization", `Bearer ${waiterToken}`);
+    const pay = await request(app)
+      .post("/api/v1/payments")
+      .set("Authorization", `Bearer ${managerToken}`)
+      .send({ billId: bill.id, amount: Number(bill.total), methodCode: "CASH" });
+    expect(pay.status).toBe(201);
+
+    const removed = await request(app)
+      .patch(`/api/v1/tables/${tableId}`)
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .send({ isActive: false });
+    expect(removed.status).toBe(200);
+
+    const kept = await prisma.order.findUniqueOrThrow({
+      where: { id: order.id },
+      include: { tableSession: { include: { table: true, bills: { include: { payments: { include: { receipt: true } } } } } } },
+    });
+    expect(kept.status).toBe("PAID");
+    expect(kept.tableSession.table.number).toBe("MGR-REMOVE-HIST");
+    expect(kept.tableSession.bills[0]!.payments).toHaveLength(1);
+    expect(kept.tableSession.bills[0]!.payments[0]!.receipt).not.toBeNull();
   });
 
   it("refuses to remove a table that is currently occupied", async () => {
@@ -623,5 +665,159 @@ describe("Table management (owner only)", () => {
       .set("Authorization", `Bearer ${ownerToken}`)
       .send({ isActive: false });
     expect(res.status).toBe(409);
+    expect((await prisma.restaurantTable.findUniqueOrThrow({ where: { id: tableId } })).isActive).toBe(true);
+  });
+
+  it("refuses to remove a table whose session is still open, even if its status isn't OCCUPIED", async () => {
+    const created = await request(app)
+      .post("/api/v1/tables")
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .send({ number: "MGR-OPEN-SESSION-01", capacity: 2 });
+    const tableId = created.body.data.id;
+    await sendOrder(tableId);
+    // A status that has drifted out of step with the open session must not let it through.
+    await prisma.restaurantTable.update({ where: { id: tableId }, data: { status: "AVAILABLE" } });
+
+    const res = await request(app)
+      .patch(`/api/v1/tables/${tableId}`)
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .send({ isActive: false });
+    expect(res.status).toBe(409);
+    expect(res.body.error.message).toMatch(/open order or bill/);
+  });
+});
+
+describe("Delete user permanently", () => {
+  const auth = (token: string) => ({ Authorization: `Bearer ${token}` });
+
+  it("removes the account for good while every historical record keeps the person's name", async () => {
+    await prisma.businessDay.updateMany({ where: { isClosed: false }, data: { isClosed: true, closedAt: new Date() } });
+    const owner = await prisma.user.findUniqueOrThrow({ where: { email: OWNER.email } });
+    await prisma.businessDay.create({ data: { openedById: owner.id } });
+
+    const leaver = await prisma.user.create({
+      data: { name: "Leaving Waiter", email: "leaving-waiter@bitbladi.dev", pinHash: await bcrypt.hash("6173", 10), role: "WAITER" },
+    });
+    const login = await request(app).post("/api/v1/auth/login").send({ email: "leaving-waiter@bitbladi.dev", pin: "6173" });
+    expect(login.status).toBe(200);
+    // Some history of their own: an order they served.
+    const tableId = await createTable("USER-DELETE-01");
+    const order = await request(app)
+      .post("/api/v1/orders")
+      .set(auth(login.body.data.accessToken))
+      .send({ tableId, items: [{ menuItemId, quantity: 1 }] });
+    expect(order.status).toBe(201);
+
+    const res = await request(app).delete(`/api/v1/users/${leaver.id}`).set(auth(managerToken));
+    expect(res.status).toBe(204);
+
+    // Gone from Users, can't sign in, can't be enabled or edited, can't be deleted twice.
+    const users = await request(app).get("/api/v1/users").set(auth(managerToken));
+    expect(users.body.data.some((u: { id: string }) => u.id === leaver.id)).toBe(false);
+    expect((await request(app).post("/api/v1/auth/login").send({ email: "leaving-waiter@bitbladi.dev", pin: "6173" })).status).toBe(401);
+    const enable = await request(app).patch(`/api/v1/users/${leaver.id}`).set(auth(managerToken)).send({ isActive: true });
+    expect(enable.status).toBe(404);
+    expect((await request(app).delete(`/api/v1/users/${leaver.id}`).set(auth(managerToken))).status).toBe(404);
+
+    // History intact, under their name.
+    const kept = await prisma.order.findUniqueOrThrow({ where: { id: order.body.data.order.id }, include: { waiter: true } });
+    expect(kept.waiter.name).toBe("Leaving Waiter");
+    expect(await prisma.auditLog.count({ where: { action: "USER_DELETED", entityId: leaver.id } })).toBe(1);
+
+    // Their PIN is free for someone new.
+    const newcomer = await request(app)
+      .post("/api/v1/users")
+      .set(auth(managerToken))
+      .send({ name: "New Hire", pin: "6173", role: "WAITER" });
+    expect(newcomer.status).toBe(201);
+  });
+
+  it("refuses to delete yourself, an owner (as a manager), or someone with an open cashier shift", async () => {
+    const me = await prisma.user.findUniqueOrThrow({ where: { email: MANAGER.email } });
+    expect((await request(app).delete(`/api/v1/users/${me.id}`).set(auth(managerToken))).status).toBe(409);
+
+    const owner = await prisma.user.findUniqueOrThrow({ where: { email: OWNER.email } });
+    expect((await request(app).delete(`/api/v1/users/${owner.id}`).set(auth(managerToken))).status).toBe(403);
+
+    const cashier = await prisma.user.create({
+      data: { name: "On Shift Cashier", email: "on-shift-cashier@bitbladi.dev", pinHash: await bcrypt.hash("6174", 10), role: "CASHIER" },
+    });
+    const day = await prisma.businessDay.findFirstOrThrow({ where: { isClosed: false } });
+    await prisma.cashierShift.create({
+      data: { shiftNumber: 960_000 + Math.floor(Math.random() * 30_000), businessDayId: day.id, cashierId: cashier.id },
+    });
+    const res = await request(app).delete(`/api/v1/users/${cashier.id}`).set(auth(managerToken));
+    expect(res.status).toBe(409);
+    expect(res.body.error.message).toMatch(/open cashier shift/);
+    expect((await prisma.user.findUniqueOrThrow({ where: { id: cashier.id } })).deletedAt).toBeNull();
+  });
+});
+
+describe("Waitress", () => {
+  const auth = (token: string) => ({ Authorization: `Bearer ${token}` });
+
+  it("creates a waitress: a WAITER titled Waitress, with a waiter's permissions", async () => {
+    const res = await request(app)
+      .post("/api/v1/users")
+      .set(auth(managerToken))
+      .send({ name: "Amina", pin: "6181", role: "WAITER", title: "WAITRESS" });
+    expect(res.status).toBe(201);
+    expect(res.body.data.role).toBe("WAITER");
+    expect(res.body.data.title).toBe("WAITRESS");
+
+    // Same work as any waiter: she can take an order.
+    await prisma.user.update({ where: { id: res.body.data.id }, data: { mustChangePin: false } });
+    const login = await request(app).post("/api/v1/auth/login").send({ pin: "6181" });
+    expect(login.status).toBe(200);
+    expect(login.body.data.user.title).toBe("WAITRESS");
+    if (!(await prisma.businessDay.findFirst({ where: { isClosed: false } }))) {
+      const owner = await prisma.user.findUniqueOrThrow({ where: { email: OWNER.email } });
+      await prisma.businessDay.create({ data: { openedById: owner.id } });
+    }
+    const tableId = await createTable("WAITRESS-01");
+    const order = await request(app)
+      .post("/api/v1/orders")
+      .set(auth(login.body.data.accessToken))
+      .send({ tableId, items: [{ menuItemId, quantity: 1 }] });
+    expect(order.status).toBe(201);
+  });
+
+  it("switches an existing waiter to waitress and back, and refuses the title on other roles", async () => {
+    const waiter = await request(app).post("/api/v1/users").set(auth(managerToken)).send({ name: "Sam", pin: "6182", role: "WAITER" });
+    expect(waiter.body.data.title).toBeNull();
+    const id = waiter.body.data.id;
+
+    const toWaitress = await request(app).patch(`/api/v1/users/${id}`).set(auth(managerToken)).send({ title: "WAITRESS" });
+    expect(toWaitress.body.data.title).toBe("WAITRESS");
+    const back = await request(app).patch(`/api/v1/users/${id}`).set(auth(managerToken)).send({ title: null });
+    expect(back.body.data.title).toBeNull();
+
+    const cashierWaitress = await request(app)
+      .post("/api/v1/users")
+      .set(auth(managerToken))
+      .send({ name: "Wrong", pin: "6183", role: "CASHIER", title: "WAITRESS" });
+    expect(cashierWaitress.status).toBe(400);
+
+    // Moving a waitress to another role drops the title.
+    await request(app).patch(`/api/v1/users/${id}`).set(auth(managerToken)).send({ title: "WAITRESS" });
+    const moved = await request(app).patch(`/api/v1/users/${id}`).set(auth(managerToken)).send({ role: "CASHIER" });
+    expect(moved.body.data.role).toBe("CASHIER");
+    expect(moved.body.data.title).toBeNull();
+  });
+});
+
+describe("The online-orders table", () => {
+  it("can't be removed through table management", async () => {
+    const online = await prisma.restaurantTable.upsert({
+      where: { number: "ONLINE" },
+      update: {},
+      create: { number: "ONLINE", capacity: 0, kind: "ONLINE" },
+    });
+    const res = await request(app)
+      .patch(`/api/v1/tables/${online.id}`)
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .send({ isActive: false });
+    expect(res.status).toBe(409);
+    expect((await prisma.restaurantTable.findUniqueOrThrow({ where: { id: online.id } })).isActive).toBe(true);
   });
 });

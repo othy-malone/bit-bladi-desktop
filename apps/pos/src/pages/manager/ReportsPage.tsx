@@ -1,13 +1,17 @@
-import type { ReactNode } from "react";
-import { formatMoney } from "@bit-bladi/types";
+import { useState, type ReactNode } from "react";
+import { formatMoney, staffRoleLabel } from "@bit-bladi/types";
 import { Button, StatusBadge } from "@bit-bladi/ui";
 import { PageContainer } from "../../components/PageContainer";
+import { SalesDatePicker } from "../../components/SalesDatePicker";
 import { usePageHeader } from "../../lib/PageHeaderContext";
+import { useRefreshOnSalesEvents } from "../../lib/useRefreshOnSalesEvents";
 import {
   useCancellationReportQuery,
+  useExpenseAnalyticsQuery,
   usePaymentReportQuery,
   useOnlinePaymentsQuery,
   useProductReportQuery,
+  useSalesAnalyticsQuery,
   useSalesByOrderTypeQuery,
   useStaffReportQuery,
 } from "../../lib/managerQueries";
@@ -38,6 +42,22 @@ function SectionBody({
   return <>{children}</>;
 }
 
+function Figure({ label, value }: { label: string; value: string | number }) {
+  return (
+    <div>
+      <div className="text-xs uppercase tracking-wide text-neutral-500">{label}</div>
+      <div className="text-lg font-semibold text-neutral-800">{value}</div>
+    </div>
+  );
+}
+
+const PAYMENT_METHOD_LABELS: Record<string, string> = { CASH: "Cash", MPESA: "M-Pesa", CARD: "Card" };
+
+/**
+ * One calendar date's report (Nairobi), rebuilt from the saved orders,
+ * payments, expenses and cancellation requests. Today is the live view of
+ * the same report; any earlier date can be picked from the calendar.
+ */
 export function ReportsPage() {
   usePageHeader(
     <div className="flex w-full items-center justify-between">
@@ -47,12 +67,32 @@ export function ReportsPage() {
       </Button>
     </div>
   );
-  const orderTypes = useSalesByOrderTypeQuery();
-  const onlinePayments = useOnlinePaymentsQuery();
-  const products = useProductReportQuery();
-  const staff = useStaffReportQuery();
-  const payments = usePaymentReportQuery();
-  const cancellations = useCancellationReportQuery();
+  // null = today, live (rolls over at midnight by itself); otherwise a past date.
+  const [date, setDate] = useState<string | null>(null);
+  const summary = useSalesAnalyticsQuery("DAILY", date);
+  const expenses = useExpenseAnalyticsQuery("DAILY", date);
+  const orderTypes = useSalesByOrderTypeQuery(date);
+  const onlinePayments = useOnlinePaymentsQuery(date);
+  const products = useProductReportQuery(date);
+  const staff = useStaffReportQuery(date);
+  const payments = usePaymentReportQuery(date);
+  const cancellations = useCancellationReportQuery(date);
+  useRefreshOnSalesEvents([["reports"], ["finance"]]);
+
+  const today = summary.data?.today;
+  const isToday = date === null || date === today;
+  const shownDate = date ?? today ?? "";
+  const dayLabel = summary.data?.rangeLabel ?? "";
+  const onThisDate = isToday ? "today" : `on ${dayLabel}`;
+
+  const bestSeller = products.data?.[0];
+  const topRevenue = products.data?.length
+    ? [...products.data].sort((a, b) => Number(b.revenue) - Number(a.revenue))[0]
+    : undefined;
+  const topOf = (role: string) =>
+    staff.data?.filter((r) => r.role === role).sort((a, b) => Number(b.totalAmount) - Number(a.totalAmount))[0];
+  const topWaiter = topOf("WAITER");
+  const topCashier = topOf("CASHIER");
 
   // Both rows are always present (Dine-In / Online), including the zeroes:
   // "no online orders today" is a real answer a manager wants, and a row
@@ -63,6 +103,74 @@ export function ReportsPage() {
 
   return (
     <PageContainer wide>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-soft-sage bg-white shadow-sm p-3">
+        <div>
+          <div className="text-xs font-semibold uppercase tracking-wide text-neutral-500">Report for</div>
+          <div className="text-lg font-semibold text-neutral-800">
+            {dayLabel}
+            {isToday && dayLabel && (
+              <span className="ml-2 rounded-full bg-soft-sage/60 px-2 py-0.5 align-middle text-xs font-medium text-sage-green">
+                Today · live
+              </span>
+            )}
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 print:hidden">
+          <Button variant={isToday ? "primary" : "secondary"} onClick={() => setDate(null)}>
+            Today
+          </Button>
+          <SalesDatePicker
+            value={shownDate}
+            today={today}
+            active={!isToday}
+            onChange={(value) => setDate(value === today ? null : value)}
+          />
+        </div>
+      </div>
+
+      <section className="mb-6 rounded-lg border border-soft-sage bg-white shadow-sm p-4">
+        <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-neutral-500">Sales Summary</h2>
+        <SectionBody isLoading={summary.isLoading} isError={summary.isError} isEmpty={false} emptyMessage="">
+          {summary.data && (
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+              <Figure label="Gross Sales" value={formatMoney(summary.data.grossSales)} />
+              <Figure label="Discounts" value={formatMoney(summary.data.discounts)} />
+              <Figure label="Net Sales" value={formatMoney(summary.data.netSales)} />
+              <Figure label="Transactions" value={summary.data.transactions} />
+              <Figure label="Average Transaction" value={formatMoney(summary.data.averageTransaction)} />
+              <Figure label="Cancelled Orders" value={summary.data.cancelledOrders} />
+              <Figure label="Expenses" value={formatMoney(summary.data.expenses)} />
+              <Figure label="Cash Withdrawals" value={formatMoney(summary.data.cashWithdrawals)} />
+            </div>
+          )}
+        </SectionBody>
+      </section>
+
+      <section className="mb-6 rounded-lg border border-soft-sage bg-white shadow-sm p-4">
+        <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-neutral-500">Top Performance</h2>
+        <SectionBody
+          isLoading={products.isLoading || staff.isLoading}
+          isError={products.isError || staff.isError}
+          isEmpty={!bestSeller && !topWaiter && !topCashier}
+          emptyMessage={`No sales ${onThisDate}.`}
+        >
+          <div className="grid grid-cols-1 gap-4 text-sm sm:grid-cols-2 lg:grid-cols-4">
+            {bestSeller && (
+              <Figure label="Best Seller" value={`${bestSeller.name} × ${bestSeller.quantitySold}`} />
+            )}
+            {topRevenue && (
+              <Figure label="Top Revenue Item" value={`${topRevenue.name} · ${formatMoney(topRevenue.revenue)}`} />
+            )}
+            {topWaiter && (
+              <Figure label="Top Waiter / Waitress" value={`${topWaiter.name} · ${formatMoney(topWaiter.totalAmount)}`} />
+            )}
+            {topCashier && (
+              <Figure label="Top Cashier" value={`${topCashier.name} · ${formatMoney(topCashier.totalAmount)}`} />
+            )}
+          </div>
+        </SectionBody>
+      </section>
+
       <section className="mb-6 rounded-lg border border-soft-sage bg-white shadow-sm p-4">
         <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-neutral-500">
           Sales by Order Type
@@ -71,7 +179,7 @@ export function ReportsPage() {
           isLoading={orderTypes.isLoading}
           isError={orderTypes.isError}
           isEmpty={!orderTypes.data?.length}
-          emptyMessage="No sales yet today."
+          emptyMessage={`No sales ${onThisDate}.`}
         >
           <table className="w-full text-sm">
             <thead>
@@ -113,7 +221,7 @@ export function ReportsPage() {
           isLoading={onlinePayments.isLoading}
           isError={onlinePayments.isError}
           isEmpty={!onlinePayments.data?.length}
-          emptyMessage="No online orders have been paid yet today."
+          emptyMessage={`No online orders were paid ${onThisDate}.`}
         >
           <table className="w-full text-sm">
             <thead>
@@ -158,7 +266,7 @@ export function ReportsPage() {
           isLoading={products.isLoading}
           isError={products.isError}
           isEmpty={!products.data?.length}
-          emptyMessage="No sales yet today."
+          emptyMessage={`No sales ${onThisDate}.`}
         >
           <div className="overflow-x-auto print:overflow-visible">
             <table className="w-full min-w-[420px] text-sm">
@@ -189,7 +297,7 @@ export function ReportsPage() {
           isLoading={staff.isLoading}
           isError={staff.isError}
           isEmpty={!staff.data?.length}
-          emptyMessage="No activity yet today."
+          emptyMessage={`No activity ${onThisDate}.`}
         >
           <table className="w-full text-sm">
             <thead>
@@ -204,13 +312,14 @@ export function ReportsPage() {
               {staff.data?.map((row) => (
                 <tr key={`${row.role}-${row.userId}`} className="border-t border-soft-sage/60">
                   <td className="py-1">{row.name}</td>
-                  <td className="py-1">{row.role}</td>
+                  <td className="py-1">{staffRoleLabel(row.role, row.title)}</td>
                   <td className="py-1 text-right">{row.count}</td>
                   <td className="py-1 text-right">{formatMoney(row.totalAmount)}</td>
                 </tr>
               ))}
             </tbody>
           </table>
+          <p className="mt-2 text-xs text-neutral-400">Waiters and waitresses: paid orders served. Cashiers: payments taken.</p>
         </SectionBody>
       </section>
 
@@ -220,15 +329,37 @@ export function ReportsPage() {
           isLoading={payments.isLoading}
           isError={payments.isError}
           isEmpty={!payments.data?.length}
-          emptyMessage="No payments yet today."
+          emptyMessage={`No payments ${onThisDate}.`}
         >
           <ul className="text-sm">
             {payments.data?.map((row) => (
               <li key={row.methodCode} className="flex justify-between border-t border-soft-sage/60 py-1">
                 <span>
-                  {row.methodCode} ({row.count})
+                  {PAYMENT_METHOD_LABELS[row.methodCode] ?? row.methodCode} ({row.count})
                 </span>
                 <span>{formatMoney(row.total)}</span>
+              </li>
+            ))}
+          </ul>
+        </SectionBody>
+      </section>
+
+      <section className="mb-6 rounded-lg border border-soft-sage bg-white shadow-sm p-4">
+        <div className="mb-2 flex items-center justify-between">
+          <h2 className="text-sm font-semibold uppercase tracking-wide text-neutral-500">Expenses</h2>
+          {expenses.data && <span className="text-sm font-semibold text-neutral-800">{formatMoney(expenses.data.totalExpenses)}</span>}
+        </div>
+        <SectionBody
+          isLoading={expenses.isLoading}
+          isError={expenses.isError}
+          isEmpty={!expenses.data?.byCategory.length}
+          emptyMessage={`No expenses ${onThisDate}.`}
+        >
+          <ul className="text-sm">
+            {expenses.data?.byCategory.map((row) => (
+              <li key={row.categoryName} className="flex justify-between border-t border-soft-sage/60 py-1">
+                <span>{row.categoryName}</span>
+                <span>{formatMoney(row.amount)}</span>
               </li>
             ))}
           </ul>
@@ -243,7 +374,7 @@ export function ReportsPage() {
           isLoading={cancellations.isLoading}
           isError={cancellations.isError}
           isEmpty={!cancellations.data?.length}
-          emptyMessage="No cancellation requests recorded."
+          emptyMessage={`No cancellation requests ${onThisDate}.`}
         >
           <div className="space-y-2 text-sm">
             {cancellations.data?.map((row, i) => (

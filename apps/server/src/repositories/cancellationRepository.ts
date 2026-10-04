@@ -30,8 +30,10 @@ export function decideCancellation(id: string, status: "APPROVED" | "REJECTED", 
   });
 }
 
-export function findAllCancellations() {
+/** Every cancellation request, or only those requested within [from, to) when given. */
+export function findAllCancellations(window?: { from: Date; to: Date }) {
   return prisma.cancellationRequest.findMany({
+    where: window ? { createdAt: { gte: window.from, lt: window.to } } : undefined,
     orderBy: { createdAt: "desc" },
     include: cancellationInclude,
   });

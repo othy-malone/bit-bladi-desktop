@@ -56,6 +56,8 @@ export async function createUser(
       email: `${randomUUID()}@staff.local`,
       pinHash,
       role: input.role,
+      // "Waitress" is a title on a WAITER (validated in createUserSchema).
+      staffTitle: input.role === "WAITER" ? (input.title ?? null) : null,
       mustChangePin: true,
     },
   });
@@ -65,7 +67,7 @@ export async function createUser(
     action: "USER_CREATED",
     entityType: "User",
     entityId: user.id,
-    newValue: { name: user.name, email: user.email, role: user.role },
+    newValue: { name: user.name, email: user.email, role: user.role, title: user.staffTitle },
     ip: ctx.ip,
     userAgent: ctx.userAgent,
   });
@@ -80,7 +82,8 @@ export async function updateUser(
   ctx: RequestContext
 ) {
   const existing = await userRepository.findUserById(id);
-  if (!existing) {
+  // A deleted account can't be enabled, renamed or given a new PIN.
+  if (!existing || existing.deletedAt) {
     throw AppError.notFound("User not found");
   }
 
@@ -89,11 +92,29 @@ export async function updateUser(
     assertCanTargetRole(actor.role, input.role);
   }
 
-  const { pin, ...rest } = input;
+  const { pin, title, ...rest } = input;
   const targetRole = (input.role ?? existing.role) as Role;
-  const data: { name?: string; role?: string; isActive?: boolean; pinHash?: string; mustChangePin?: boolean } = {
+  const data: {
+    name?: string;
+    role?: string;
+    isActive?: boolean;
+    pinHash?: string;
+    mustChangePin?: boolean;
+    staffTitle?: string | null;
+  } = {
     ...rest,
   };
+
+  // Waiter <-> Waitress. A title only ever sits on a WAITER, so moving
+  // someone to another role drops it.
+  if (title !== undefined) {
+    if (title !== null && targetRole !== "WAITER") {
+      throw AppError.badRequest("Only a waiter can be titled Waitress");
+    }
+    data.staffTitle = title;
+  } else if (input.role && input.role !== "WAITER" && existing.staffTitle) {
+    data.staffTitle = null;
+  }
 
   if (pin) {
     assertPinPolicy(pin, targetRole);
@@ -123,11 +144,61 @@ export async function updateUser(
     action: "USER_UPDATED",
     entityType: "User",
     entityId: id,
-    oldValue: { name: existing.name, role: existing.role, isActive: existing.isActive },
-    newValue: { ...rest, pinChanged: Boolean(pin), mustChangePin: data.mustChangePin },
+    oldValue: { name: existing.name, role: existing.role, title: existing.staffTitle, isActive: existing.isActive },
+    newValue: {
+      ...rest,
+      ...(data.staffTitle !== undefined ? { title: data.staffTitle } : {}),
+      pinChanged: Boolean(pin),
+      mustChangePin: data.mustChangePin,
+    },
     ip: ctx.ip,
     userAgent: ctx.userAgent,
   });
 
   return toPublicUser(updated);
+}
+
+/**
+ * "Delete permanently" (product decision 2026-10-04). Unlike Disable, which
+ * a manager can undo, the account leaves Users for good: no Enable/Restore,
+ * no sign-in (isActive false, sessions revoked — and an inactive user's PIN
+ * is free for someone else), and nobody can assign them new work. The row
+ * itself stays, name unchanged: every order, bill, payment, receipt, KOT,
+ * cancellation, shift, accountability record and audit entry they took part
+ * in points at it and keeps showing who it was.
+ */
+export async function deleteUser(id: string, actor: { id: string; role: Role }, ctx: RequestContext) {
+  const existing = await userRepository.findUserById(id);
+  if (!existing || existing.deletedAt) {
+    throw AppError.notFound("User not found");
+  }
+  assertCanTargetRole(actor.role, existing.role as Role);
+  if (id === actor.id) {
+    throw AppError.conflict("You can't delete your own account");
+  }
+  if (existing.role === "OWNER" && existing.isActive) {
+    const otherOwners = await prisma.user.count({
+      where: { role: "OWNER", isActive: true, deletedAt: null, id: { not: id } },
+    });
+    if (otherOwners === 0) {
+      throw AppError.conflict("This is the only active Owner account, so it can't be deleted");
+    }
+  }
+  const openShift = await prisma.cashierShift.findFirst({ where: { cashierId: id, status: "OPEN" } });
+  if (openShift) {
+    throw AppError.conflict(`${existing.name} still has an open cashier shift. Close it before deleting the account.`);
+  }
+
+  await prisma.user.update({ where: { id }, data: { deletedAt: new Date(), isActive: false } });
+  await revokeAllUserRefreshTokens(id);
+
+  await recordAuditLog({
+    userId: actor.id,
+    action: "USER_DELETED",
+    entityType: "User",
+    entityId: id,
+    oldValue: { name: existing.name, role: existing.role, isActive: existing.isActive },
+    ip: ctx.ip,
+    userAgent: ctx.userAgent,
+  });
 }

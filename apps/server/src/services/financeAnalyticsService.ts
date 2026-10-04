@@ -1,6 +1,6 @@
 import { prisma } from "../lib/prisma.js";
 import * as businessDayRepository from "../repositories/businessDayRepository.js";
-import { periodRangeFor } from "../domain/periodRanges.js";
+import { periodRangeFor, toDateKey } from "../domain/periodRanges.js";
 import { moneyReceivedByMethod } from "./paymentTotals.js";
 import { DRAWER_PAYMENT_METHOD_CODES, PAYMENT_METHOD_CODES } from "@bit-bladi/types";
 import type {
@@ -13,25 +13,53 @@ import type {
 } from "@bit-bladi/types";
 
 /**
- * "Sales" here is accrual-based (what was ordered/billed, via the Order
- * table) rather than cash-received-based, so a period's Gross/Net Sales
- * are stable regardless of when a bill actually got paid — the same
- * convention reportService.dailySummary already half-uses (it separately
- * pulls discountsTotal from Order rows). CANCELLED/VOIDED orders earned no
- * revenue and are excluded from every sales figure, but CANCELLED is still
- * counted for the "Cancelled Orders" stat.
+ * The sales a window contains: PAID orders, each dated by the moment its
+ * bill was settled — the latest non-voided payment on it. An order is PAID
+ * only once its bill is fully paid (paymentService.recordPayment), and
+ * voiding a payment moves it back, so an unpaid, cancelled or voided order
+ * is never a sale, and a 23:50 order paid at 00:10 is a sale of the day it
+ * was paid. Each order appears once, however many payments its bill took.
+ * Shared with the Reports page (reportService) so both count the same sales.
+ */
+export async function salesSettledIn(start: Date, end: Date) {
+  const orders = await prisma.order.findMany({
+    where: {
+      status: "PAID",
+      billOrders: { some: { bill: { payments: { some: { voidedAt: null, createdAt: { gte: start, lt: end } } } } } },
+    },
+    include: {
+      items: true,
+      waiter: true,
+      // Dine-In vs Online (reportService.salesByOrderType).
+      tableSession: { select: { table: { select: { kind: true } } } },
+      billOrders: { select: { bill: { select: { payments: { where: { voidedAt: null }, select: { createdAt: true } } } } } },
+    },
+  });
+  return orders.flatMap((order) => {
+    const paidAt = Math.max(...order.billOrders.flatMap((bo) => bo.bill.payments.map((p) => p.createdAt.getTime())));
+    return paidAt >= start.getTime() && paidAt < end.getTime() ? [{ ...order, settledAt: new Date(paidAt) }] : [];
+  });
+}
+
+/**
+ * "Sales" (Gross/Discounts/Net, Top Selling Items, the chart) are PAID
+ * orders dated by when their bill was settled — see salesSettledIn — so
+ * an order still sitting unpaid is not a sale yet, and a period's sales
+ * line up with the money taken in that period. CANCELLED orders are counted
+ * for the "Cancelled Orders" stat by the date they were placed.
  *
  * "Transactions"/"Average Transaction" and the payment breakdown are
  * cash-received-based (via Payment), matching the existing dashboard's
  * established meaning of "Transactions" = number of payments taken.
+ *
+ * `ref` is any moment inside the period wanted: now for Today, or noon of
+ * the manager's chosen sales date.
  */
 export async function salesAnalytics(period: AnalyticsPeriod, ref: Date = new Date()): Promise<SalesAnalyticsDto> {
   const { start, end, rangeLabel, buckets } = periodRangeFor(period, ref);
 
-  const orders = await prisma.order.findMany({
-    where: { createdAt: { gte: start, lt: end } },
-    include: { items: true },
-  });
+  const salesOrders = await salesSettledIn(start, end);
+  const cancelledOrders = await prisma.order.count({ where: { status: "CANCELLED", createdAt: { gte: start, lt: end } } });
   // Money received per method: tendered − change, less completed refunds.
   const money = await moneyReceivedByMethod({ gte: start, lt: end });
   const expenses = await prisma.expense.findMany({
@@ -40,9 +68,6 @@ export async function salesAnalytics(period: AnalyticsPeriod, ref: Date = new Da
   const withdrawals = await prisma.cashWithdrawal.findMany({
     where: { createdAt: { gte: start, lt: end }, voidedAt: null },
   });
-
-  const salesOrders = orders.filter((o) => o.status !== "CANCELLED" && o.status !== "VOIDED");
-  const cancelledOrders = orders.filter((o) => o.status === "CANCELLED").length;
 
   const grossSales = salesOrders.reduce((sum, o) => sum + Number(o.subtotal) + Number(o.taxTotal), 0);
   const discounts = salesOrders.reduce((sum, o) => sum + Number(o.discountTotal), 0);
@@ -56,12 +81,13 @@ export async function salesAnalytics(period: AnalyticsPeriod, ref: Date = new Da
   const expensesTotal = expenses.reduce((sum, e) => sum + Number(e.amount), 0);
   const withdrawalsTotal = withdrawals.reduce((sum, w) => sum + Number(w.amount), 0);
 
-  // Series buckets net sales by the order's createdAt — one pass per order
-  // is enough since buckets are contiguous and non-overlapping.
+  // Series buckets each sale by when it was paid — one pass per order is
+  // enough since buckets are contiguous and non-overlapping. Every bucket is
+  // kept, so a date with no sales shows KES 0 rather than disappearing.
   const grossByBucket = new Array(buckets.length).fill(0);
   const netByBucket = new Array(buckets.length).fill(0);
   for (const order of salesOrders) {
-    const idx = buckets.findIndex((b) => order.createdAt >= b.start && order.createdAt < b.end);
+    const idx = buckets.findIndex((b) => order.settledAt >= b.start && order.settledAt < b.end);
     if (idx === -1) continue;
     grossByBucket[idx] += Number(order.subtotal) + Number(order.taxTotal);
     netByBucket[idx] += Number(order.subtotal) + Number(order.taxTotal) - Number(order.discountTotal);
@@ -104,6 +130,8 @@ export async function salesAnalytics(period: AnalyticsPeriod, ref: Date = new Da
   return {
     period,
     rangeLabel,
+    startDate: toDateKey(start),
+    today: toDateKey(new Date()),
     grossSales: grossSales.toFixed(2),
     discounts: discounts.toFixed(2),
     netSales: netSales.toFixed(2),

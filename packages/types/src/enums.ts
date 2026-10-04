@@ -14,6 +14,17 @@
 export const ROLES = ["OWNER", "MANAGER", "CASHIER", "WAITER"] as const;
 export type Role = (typeof ROLES)[number];
 
+// A title shown in place of the role (product decision 2026-10-04): a
+// WAITRESS is a WAITER — identical permissions, orders, bills and reports —
+// named for a woman. Only a WAITER can carry it.
+export const STAFF_TITLES = ["WAITRESS"] as const;
+export type StaffTitle = (typeof STAFF_TITLES)[number];
+
+/** The word shown for someone's job: their title if they have one, otherwise their role. */
+export function staffRoleLabel(role: string, title?: string | null): string {
+  return title ?? role;
+}
+
 export const TABLE_STATUSES = ["AVAILABLE", "OCCUPIED", "RESERVED", "NEEDS_ATTENTION"] as const;
 export type TableStatus = (typeof TABLE_STATUSES)[number];
 

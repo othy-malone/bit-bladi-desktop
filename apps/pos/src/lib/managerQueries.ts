@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
   AnalyticsPeriod,
   AuditLogDto,
@@ -108,7 +108,11 @@ export function useUpdateMenuItemMutation() {
   return useMutation({
     mutationFn: ({ id, input }: { id: string; input: UpdateMenuItemInput }) =>
       request<MenuItemDto>(`/menu/items/${id}`, { method: "PATCH", body: input }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["menu"] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["menu"] });
+      // A rename carries over to the dish's own stock item.
+      queryClient.invalidateQueries({ queryKey: ["inventory"] });
+    },
   });
 }
 
@@ -123,13 +127,16 @@ export function useSetMenuItemRecipeMutation() {
   });
 }
 
-/** Only ever succeeds for an already-disabled item with no order history — see menuService.deleteMenuItem for why. */
+/** Permanent: removes the dish (and its own stock item) from Menu Management and Stock; history is kept — see menuService.deleteMenuItem. */
 export function useDeleteMenuItemMutation() {
   const request = useAuthedRequest();
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => request<void>(`/menu/items/${id}`, { method: "DELETE" }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["menu"] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["menu"] });
+      queryClient.invalidateQueries({ queryKey: ["inventory"] });
+    },
   });
 }
 
@@ -184,6 +191,16 @@ export function useUpdateUserMutation() {
   return useMutation({
     mutationFn: ({ id, input }: { id: string; input: UpdateUserInput }) =>
       request<PublicUser>(`/users/${id}`, { method: "PATCH", body: input }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["users"] }),
+  });
+}
+
+/** Permanent — unlike Disable there is no undo; history keeps the person's name (see userService.deleteUser). */
+export function useDeleteUserMutation() {
+  const request = useAuthedRequest();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => request<void>(`/users/${id}`, { method: "DELETE" }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["users"] }),
   });
 }
@@ -305,51 +322,44 @@ export function useCashBalanceQuery() {
 // ── Reports (manager/owner-only: staff/product/cancellation detail) ────
 // Daily sales summary lives in queries.ts — a cashier can see it too (VIEW_DAILY_SALES).
 
-export function useProductReportQuery() {
+// Each report covers one restaurant-local date (YYYY-MM-DD); null = today,
+// live. Polled while open so a sale shows up without a reload.
+const REPORT_REFRESH_MS = 10_000;
+
+function useDatedReport<T>(name: string, date: string | null) {
   const request = useAuthedRequest();
   return useQuery({
-    queryKey: ["reports", "products"],
-    queryFn: () => request<ProductReportRow[]>("/reports/products"),
+    queryKey: ["reports", name, date],
+    queryFn: () => request<T>(`/reports/${name}${date ? `?date=${date}` : ""}`),
+    refetchInterval: REPORT_REFRESH_MS,
+    placeholderData: keepPreviousData,
   });
 }
 
-export function useStaffReportQuery() {
-  const request = useAuthedRequest();
-  return useQuery({ queryKey: ["reports", "staff"], queryFn: () => request<StaffReportRow[]>("/reports/staff") });
+export function useProductReportQuery(date: string | null = null) {
+  return useDatedReport<ProductReportRow[]>("products", date);
 }
 
-export function usePaymentReportQuery() {
-  const request = useAuthedRequest();
-  return useQuery({
-    queryKey: ["reports", "payments"],
-    queryFn: () => request<PaymentReportRow[]>("/reports/payments"),
-  });
+export function useStaffReportQuery(date: string | null = null) {
+  return useDatedReport<StaffReportRow[]>("staff", date);
 }
 
-/** Sales split by Dine-In / Online for the open business day. */
-export function useSalesByOrderTypeQuery() {
-  const request = useAuthedRequest();
-  return useQuery({
-    queryKey: ["reports", "order-types"],
-    queryFn: () => request<SalesByOrderTypeRow[]>("/reports/order-types"),
-  });
+export function usePaymentReportQuery(date: string | null = null) {
+  return useDatedReport<PaymentReportRow[]>("payments", date);
 }
 
-/** Where the money for online orders actually arrived, by method. */
-export function useOnlinePaymentsQuery() {
-  const request = useAuthedRequest();
-  return useQuery({
-    queryKey: ["reports", "online-payments"],
-    queryFn: () => request<OnlinePaymentMethodRow[]>("/reports/online-payments"),
-  });
+/** Sales split by Dine-In / Online for the selected date. */
+export function useSalesByOrderTypeQuery(date: string | null = null) {
+  return useDatedReport<SalesByOrderTypeRow[]>("order-types", date);
 }
 
-export function useCancellationReportQuery() {
-  const request = useAuthedRequest();
-  return useQuery({
-    queryKey: ["reports", "cancellations"],
-    queryFn: () => request<CancellationReportRow[]>("/reports/cancellations"),
-  });
+/** Where the money for online orders actually arrived, by method, on the selected date. */
+export function useOnlinePaymentsQuery(date: string | null = null) {
+  return useDatedReport<OnlinePaymentMethodRow[]>("online-payments", date);
+}
+
+export function useCancellationReportQuery(date: string | null = null) {
+  return useDatedReport<CancellationReportRow[]>("cancellations", date);
 }
 
 // ── Printers ─────────────────────────────────────────────────────────
@@ -648,19 +658,32 @@ export function useCreateBackupMutation() {
 
 // ── Financial analytics (Manager Dashboard) ─────────────────────────
 
-export function useSalesAnalyticsQuery(period: AnalyticsPeriod) {
+// Polled while the Dashboard is open so a sale shows up without a reload;
+// the Dashboard's socket listener refreshes them at once when it can.
+const ANALYTICS_REFRESH_MS = 10_000;
+
+function analyticsPath(kind: "sales-analytics" | "expense-analytics", period: AnalyticsPeriod, date: string | null) {
+  return `/finance/${kind}?period=${period}${date ? `&date=${date}` : ""}`;
+}
+
+/** `date` (YYYY-MM-DD) picks the period containing that restaurant-local date; null = the current one, live. */
+export function useSalesAnalyticsQuery(period: AnalyticsPeriod, date: string | null = null) {
   const request = useAuthedRequest();
   return useQuery({
-    queryKey: ["finance", "sales-analytics", period],
-    queryFn: () => request<SalesAnalyticsDto>(`/finance/sales-analytics?period=${period}`),
+    queryKey: ["finance", "sales-analytics", period, date],
+    queryFn: () => request<SalesAnalyticsDto>(analyticsPath("sales-analytics", period, date)),
+    refetchInterval: ANALYTICS_REFRESH_MS,
+    placeholderData: keepPreviousData,
   });
 }
 
-export function useExpenseAnalyticsQuery(period: AnalyticsPeriod) {
+export function useExpenseAnalyticsQuery(period: AnalyticsPeriod, date: string | null = null) {
   const request = useAuthedRequest();
   return useQuery({
-    queryKey: ["finance", "expense-analytics", period],
-    queryFn: () => request<ExpenseAnalyticsDto>(`/finance/expense-analytics?period=${period}`),
+    queryKey: ["finance", "expense-analytics", period, date],
+    queryFn: () => request<ExpenseAnalyticsDto>(analyticsPath("expense-analytics", period, date)),
+    refetchInterval: ANALYTICS_REFRESH_MS,
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -670,6 +693,7 @@ export function usePaymentBalancesQuery() {
   return useQuery({
     queryKey: ["finance", "payment-balances"],
     queryFn: () => request<PaymentBalancesDto>("/finance/payment-balances"),
+    refetchInterval: ANALYTICS_REFRESH_MS,
   });
 }
 

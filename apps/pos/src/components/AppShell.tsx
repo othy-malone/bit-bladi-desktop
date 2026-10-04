@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { NavLink, useNavigate } from "react-router-dom";
-import { hasPermission } from "@bit-bladi/types";
+import { hasPermission, staffRoleLabel } from "@bit-bladi/types";
 import type { Permission, Role } from "@bit-bladi/types";
 import { useAuth } from "../lib/AuthContext";
 import { PageHeaderProvider, usePageHeaderValue } from "../lib/PageHeaderContext";
@@ -153,7 +153,7 @@ function TopBar() {
         </div>
         <div className="leading-tight">
           <div className="text-sm font-medium text-neutral-800">{user?.name}</div>
-          <div className="text-xs text-neutral-500">{user?.role}</div>
+          <div className="text-xs text-neutral-500">{user ? staffRoleLabel(user.role, user.title) : null}</div>
         </div>
       </div>
     </header>

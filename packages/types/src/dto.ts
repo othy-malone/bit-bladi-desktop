@@ -17,6 +17,7 @@ import type {
   RefundStatus,
   Role,
   ShiftRailKey,
+  StaffTitle,
   ShiftStatus,
   ShortageRecoverySource,
   ShortageStage,
@@ -36,6 +37,8 @@ export interface PublicUser {
    * refuses every other action until they do (middleware/auth.ts).
    */
   mustChangePin: boolean;
+  /** "WAITRESS" for a waitress (role stays WAITER); null otherwise. Show staffRoleLabel(role, title). */
+  title: StaffTitle | null;
 }
 
 /** Staff sign in with a PIN, not an email/password — see authService.loginWithPin. */
@@ -657,6 +660,8 @@ export interface StaffReportRow {
   userId: string;
   name: string;
   role: Role;
+  /** "WAITRESS" for a waitress; null otherwise. */
+  title: StaffTitle | null;
   count: number;
   totalAmount: string;
 }
@@ -810,6 +815,10 @@ export interface PaymentBreakdownRowDto {
 export interface SalesAnalyticsDto {
   period: AnalyticsPeriod;
   rangeLabel: string;
+  /** "YYYY-MM-DD": the first restaurant-local calendar date of the range (the selected date, for DAILY). */
+  startDate: string;
+  /** "YYYY-MM-DD": today's restaurant-local date, as the server sees it — the date picker's default and upper bound. */
+  today: string;
   grossSales: string;
   discounts: string;
   netSales: string;

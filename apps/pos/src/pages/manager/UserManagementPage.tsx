@@ -1,13 +1,82 @@
 import { useState } from "react";
-import { ROLES } from "@bit-bladi/types";
+import { staffRoleLabel } from "@bit-bladi/types";
 import type { Role } from "@bit-bladi/types";
+
+// What the role picker offers: the four roles, with Waitress beside Waiter.
+const ROLE_CHOICES = ["OWNER", "MANAGER", "CASHIER", "WAITER", "WAITRESS"] as const;
+type RoleChoice = (typeof ROLE_CHOICES)[number];
+const roleOfChoice = (choice: RoleChoice): Role => (choice === "WAITRESS" ? "WAITER" : choice);
 import { PIN_MAX_LENGTH, isPrivilegedRole, pinPolicyError } from "@bit-bladi/validation";
 import { Button, StatusBadge } from "@bit-bladi/ui";
 import { PageContainer } from "../../components/PageContainer";
 import { usePageHeader } from "../../lib/PageHeaderContext";
 import { useAuth } from "../../lib/AuthContext";
 import { ApiError } from "../../lib/apiClient";
-import { useCreateUserMutation, useUpdateUserMutation, useUsersQuery } from "../../lib/managerQueries";
+import {
+  useCreateUserMutation,
+  useDeleteUserMutation,
+  useUpdateUserMutation,
+  useUsersQuery,
+} from "../../lib/managerQueries";
+
+/**
+ * Permanent, unlike Disable: the account leaves this list for good and can
+ * never sign in again, while every order, bill, payment, shift and audit
+ * record they took part in keeps their name.
+ */
+function DeleteUserControl({ userId, name }: { userId: string; name: string }) {
+  const deleteUser = useDeleteUserMutation();
+  const [confirming, setConfirming] = useState(false);
+
+  return (
+    <>
+      <button
+        className="text-sm text-red-600 underline"
+        onClick={() => {
+          deleteUser.reset();
+          setConfirming(true);
+        }}
+      >
+        Delete permanently
+      </button>
+      {confirming && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/40 px-4"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label={`Delete ${name} permanently`}
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-2xl">
+            <p className="text-lg font-semibold text-neutral-800">Delete user permanently?</p>
+            <p className="mt-1 text-sm font-medium text-neutral-700">{name}</p>
+            <p className="mt-2 text-sm text-neutral-600">
+              This permanently removes the user account. Historical orders, bills, payments, receipts, audit records,
+              accountability records, and other historical activity will be preserved.
+            </p>
+            {deleteUser.isError && (
+              <p className="mt-3 rounded-lg bg-red-50 p-2 text-sm text-red-700" role="alert">
+                {deleteUser.error instanceof ApiError ? deleteUser.error.message : "Couldn't delete this user."}
+              </p>
+            )}
+            <div className="mt-5 flex gap-2">
+              <Button variant="ghost" className="flex-1" onClick={() => setConfirming(false)} disabled={deleteUser.isPending}>
+                Cancel
+              </Button>
+              <Button
+                variant="danger"
+                className="flex-1"
+                disabled={deleteUser.isPending}
+                onClick={() => deleteUser.mutate(userId, { onSuccess: () => setConfirming(false) })}
+              >
+                {deleteUser.isPending ? "Deleting..." : "Confirm Delete"}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
 
 function digitsOnly(value: string) {
   return value.replace(/\D/g, "").slice(0, PIN_MAX_LENGTH);
@@ -137,14 +206,18 @@ export function UserManagementPage() {
   const createUser = useCreateUserMutation();
   const updateUser = useUpdateUserMutation();
 
-  const [form, setForm] = useState({ name: "", pin: "", role: "WAITER" as Role });
-  const policyError = form.pin.length >= 4 ? pinPolicyError(form.pin, form.role) : null;
+  // The picker offers Waitress next to Waiter; it is saved as role WAITER
+  // with the title WAITRESS (same permissions — see STAFF_TITLES).
+  const [form, setForm] = useState({ name: "", pin: "", choice: "WAITER" as RoleChoice });
+  const role = roleOfChoice(form.choice);
+  const policyError = form.pin.length >= 4 ? pinPolicyError(form.pin, role) : null;
 
   function handleCreate() {
     if (!form.name.trim() || form.pin.length < 4 || policyError) return;
-    createUser.mutate(form, {
-      onSuccess: () => setForm({ name: "", pin: "", role: "WAITER" }),
-    });
+    createUser.mutate(
+      { name: form.name, pin: form.pin, role, title: form.choice === "WAITRESS" ? "WAITRESS" : null },
+      { onSuccess: () => setForm({ name: "", pin: "", choice: "WAITER" }) }
+    );
   }
 
   usePageHeader(<h1 className="text-base font-semibold text-neutral-800">Users</h1>);
@@ -166,7 +239,7 @@ export function UserManagementPage() {
           />
           <input
             type="password"
-            placeholder={`Starting ${pinHint(form.role)}`}
+            placeholder={`Starting ${pinHint(role)}`}
             inputMode="numeric"
             autoComplete="off"
             value={form.pin}
@@ -174,13 +247,14 @@ export function UserManagementPage() {
             className="min-h-11 rounded-lg border border-soft-sage px-3 py-2"
           />
           <select
-            value={form.role}
-            onChange={(e) => setForm({ ...form, role: e.target.value as Role })}
+            value={form.choice}
+            onChange={(e) => setForm({ ...form, choice: e.target.value as RoleChoice })}
             className="min-h-11 rounded-lg border border-soft-sage px-3 py-2"
+            aria-label="Role"
           >
-            {ROLES.filter((role) => role !== "OWNER" || actor?.role === "OWNER").map((role) => (
-              <option key={role} value={role}>
-                {role}
+            {ROLE_CHOICES.filter((choice) => choice !== "OWNER" || actor?.role === "OWNER").map((choice) => (
+              <option key={choice} value={choice}>
+                {choice}
               </option>
             ))}
           </select>
@@ -212,7 +286,7 @@ export function UserManagementPage() {
               >
                 <div>
                   <div className="font-medium">
-                    {u.name} <span className="text-sm text-neutral-500">({u.role})</span>
+                    {u.name} <span className="text-sm text-neutral-500">({staffRoleLabel(u.role, u.title)})</span>
                   </div>
                   {u.isActive && u.mustChangePin && (
                     <div className="text-xs text-amber-700">Must choose a new PIN at next sign-in</div>
@@ -224,6 +298,17 @@ export function UserManagementPage() {
                     <EditNameControl userId={u.id} currentName={u.name} isSelf={u.id === actor?.id} />
                   )}
                   {!isOwnerAndActorIsManager && <ResetPinControl userId={u.id} role={u.role} />}
+                  {u.role === "WAITER" && (
+                    <button
+                      className="text-sm text-sage-green underline disabled:cursor-not-allowed disabled:text-neutral-300"
+                      disabled={updateUser.isPending}
+                      onClick={() =>
+                        updateUser.mutate({ id: u.id, input: { title: u.title === "WAITRESS" ? null : "WAITRESS" } })
+                      }
+                    >
+                      {u.title === "WAITRESS" ? "Make Waiter" : "Make Waitress"}
+                    </button>
+                  )}
                   <button
                     className="text-sm text-sage-green underline disabled:cursor-not-allowed disabled:text-neutral-300"
                     disabled={isOwnerAndActorIsManager || updateUser.isPending}
@@ -231,6 +316,7 @@ export function UserManagementPage() {
                   >
                     {u.isActive ? "Disable" : "Enable"}
                   </button>
+                  {!isOwnerAndActorIsManager && u.id !== actor?.id && <DeleteUserControl userId={u.id} name={u.name} />}
                 </div>
               </div>
             );

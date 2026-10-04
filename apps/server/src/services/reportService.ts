@@ -3,6 +3,8 @@ import * as businessDayRepository from "../repositories/businessDayRepository.js
 import * as cancellationRepository from "../repositories/cancellationRepository.js";
 import { toBusinessDayDto } from "./mappers.js";
 import { moneyReceivedByMethod } from "./paymentTotals.js";
+import { salesSettledIn } from "./financeAnalyticsService.js";
+import { periodRangeFor } from "../domain/periodRanges.js";
 import { netPaymentAmount } from "../domain/paymentMath.js";
 import {
   ORDER_TYPE_LABELS,
@@ -21,6 +23,7 @@ import type {
   ProductReportRow,
   SalesByOrderTypeRow,
   StaffReportRow,
+  StaffTitle,
 } from "@bit-bladi/types";
 
 /**
@@ -92,11 +95,22 @@ export async function dailySummary(): Promise<DailySummaryDto> {
   };
 }
 
-export async function productReport(): Promise<ProductReportRow[]> {
-  const { day } = await currentWindow();
-  const orders = day
-    ? await prisma.order.findMany({ where: { businessDayId: day.id }, include: { items: true } })
-    : [];
+/**
+ * The Product/Staff/Payment/Cancellation reports cover one restaurant-local
+ * calendar date — `ref`'s, or today's when omitted — rebuilt from the saved
+ * orders, payments and requests, never from a running total or the open
+ * business day (which can stay open for days). Today is just the live view
+ * of the same report, so nothing is lost when the date moves on. Sales are
+ * counted exactly as the Dashboard counts them (salesSettledIn).
+ */
+function dateWindow(ref?: Date) {
+  const { start, end } = periodRangeFor("DAILY", ref ?? new Date());
+  return { start, end };
+}
+
+export async function productReport(ref?: Date): Promise<ProductReportRow[]> {
+  const { start, end } = dateWindow(ref);
+  const orders = await salesSettledIn(start, end);
 
   const totals = new Map<string, { quantity: number; revenue: number }>();
   for (const order of orders) {
@@ -113,22 +127,27 @@ export async function productReport(): Promise<ProductReportRow[]> {
     .sort((a, b) => b.quantitySold - a.quantitySold);
 }
 
-export async function staffReport(): Promise<StaffReportRow[]> {
-  const { day, from } = await currentWindow();
+export async function staffReport(ref?: Date): Promise<StaffReportRow[]> {
+  const { start, end } = dateWindow(ref);
 
-  const waiterOrders = day
-    ? await prisma.order.findMany({ where: { businessDayId: day.id }, include: { waiter: true } })
-    : [];
-  const waiterTotals = new Map<string, { name: string; count: number; total: number }>();
+  // Waiters: the sales (paid orders) they served that date. Cashiers: the
+  // payments they took that date.
+  const waiterOrders = await salesSettledIn(start, end);
+  const waiterTotals = new Map<string, { name: string; title: StaffTitle | null; count: number; total: number }>();
   for (const order of waiterOrders) {
-    const existing = waiterTotals.get(order.waiterId) ?? { name: order.waiter.name, count: 0, total: 0 };
+    const existing = waiterTotals.get(order.waiterId) ?? {
+      name: order.waiter.name,
+      title: (order.waiter.staffTitle as StaffTitle | null) ?? null,
+      count: 0,
+      total: 0,
+    };
     existing.count += 1;
     existing.total += Number(order.total);
     waiterTotals.set(order.waiterId, existing);
   }
 
   const payments = await prisma.payment.findMany({
-    where: { createdAt: { gte: from }, voidedAt: null },
+    where: { createdAt: { gte: start, lt: end }, voidedAt: null },
     include: { cashier: true },
   });
   const cashierTotals = new Map<string, { name: string; count: number; total: number }>();
@@ -141,17 +160,17 @@ export async function staffReport(): Promise<StaffReportRow[]> {
 
   const rows: StaffReportRow[] = [];
   for (const [userId, v] of waiterTotals) {
-    rows.push({ userId, name: v.name, role: "WAITER", count: v.count, totalAmount: v.total.toString() });
+    rows.push({ userId, name: v.name, role: "WAITER", title: v.title, count: v.count, totalAmount: v.total.toString() });
   }
   for (const [userId, v] of cashierTotals) {
-    rows.push({ userId, name: v.name, role: "CASHIER", count: v.count, totalAmount: v.total.toString() });
+    rows.push({ userId, name: v.name, role: "CASHIER", title: null, count: v.count, totalAmount: v.total.toString() });
   }
   return rows;
 }
 
-export async function paymentReport(): Promise<PaymentReportRow[]> {
-  const { from } = await currentWindow();
-  const money = await moneyReceivedByMethod({ gte: from });
+export async function paymentReport(ref?: Date): Promise<PaymentReportRow[]> {
+  const { start, end } = dateWindow(ref);
+  const money = await moneyReceivedByMethod({ gte: start, lt: end });
 
   return PAYMENT_METHOD_CODES.filter((code) => money[code].count > 0 || money[code].refunded > 0).map((methodCode) => ({
     methodCode,
@@ -162,10 +181,10 @@ export async function paymentReport(): Promise<PaymentReportRow[]> {
 
 /**
  * Sales split by how the order reached the restaurant — Dine-In vs Online,
- * the only two order types that exist (§ Sales by Order Type). Computed from
- * the orders in the current business day — the same accrual basis
- * productReport and staffReport already use — so adding it changes no
- * existing total anywhere: it is a new way of grouping numbers that were
+ * the only two order types that exist (§ Sales by Order Type) — for one
+ * restaurant-local calendar date (today when omitted). Built from the same
+ * paid sales as every other report (salesSettledIn), so its two totals add
+ * up to that date's Gross Sales: a new way of grouping numbers that were
  * always there, not a new number.
  *
  * Takeaway is deliberately NOT a category here. A takeaway is sold as
@@ -174,17 +193,11 @@ export async function paymentReport(): Promise<PaymentReportRow[]> {
  * was rung up under — inventing a third bucket for it would double-count
  * the same sale in two different ways.
  *
- * Cancelled and voided orders are excluded, exactly as they are from a
- * bill's total: they are history, not sales.
+ * Unpaid, cancelled and voided orders are excluded: they are not sales.
  */
-export async function salesByOrderType(): Promise<SalesByOrderTypeRow[]> {
-  const { day } = await currentWindow();
-  const orders = day
-    ? await prisma.order.findMany({
-        where: { businessDayId: day.id, status: { notIn: ["CANCELLED", "VOIDED"] } },
-        include: { tableSession: { include: { table: { select: { kind: true } } } } },
-      })
-    : [];
+export async function salesByOrderType(ref?: Date): Promise<SalesByOrderTypeRow[]> {
+  const { start, end } = dateWindow(ref);
+  const orders = await salesSettledIn(start, end);
 
   const totals = new Map<OrderType, { orderCount: number; total: number }>(
     ORDER_TYPES.map((kind) => [kind, { orderCount: 0, total: 0 }])
@@ -221,18 +234,18 @@ export async function salesByOrderType(): Promise<SalesByOrderTypeRow[]> {
  * each in Sales, Transactions, Revenue, the Payment Breakdown and the
  * payment balances. This is a filtered view of them, never an addition —
  * it answers "of the money that came in, how much was for online orders and
- * on which rail", and its total is a subset of the day's takings.
+ * on which rail", and its total is a subset of that date's takings.
  *
- * Scoped to the open business day, like every other report here.
+ * Scoped to one restaurant-local calendar date (today when omitted), by when
+ * each payment was taken — like the Payment Report.
  */
-export async function onlinePaymentsByMethod(): Promise<OnlinePaymentMethodRow[]> {
-  const { day, from } = await currentWindow();
-  if (!day) return [];
+export async function onlinePaymentsByMethod(ref?: Date): Promise<OnlinePaymentMethodRow[]> {
+  const { start, end } = dateWindow(ref);
 
   const payments = await prisma.payment.findMany({
     where: {
       voidedAt: null,
-      createdAt: { gte: from },
+      createdAt: { gte: start, lt: end },
       bill: { tableSession: { table: { kind: "ONLINE" } } },
     },
     include: { method: true },
@@ -250,8 +263,8 @@ export async function onlinePaymentsByMethod(): Promise<OnlinePaymentMethodRow[]
   }
 
   // Every method, including the zeroes — "no online order was paid in cash
-  // today" is a real answer, and a row that vanishes is one the owner has to
-  // go looking for.
+  // that day" is a real answer, and a row that vanishes is one the owner has
+  // to go looking for.
   return PAYMENT_METHOD_CODES.map((methodCode) => ({
     methodCode,
     label: PAYMENT_METHOD_LABELS[methodCode],
@@ -261,8 +274,10 @@ export async function onlinePaymentsByMethod(): Promise<OnlinePaymentMethodRow[]
   }));
 }
 
-export async function cancellationReport(): Promise<CancellationReportRow[]> {
-  const requests = await cancellationRepository.findAllCancellations();
+/** Cancellation requests made on the date (any outcome). */
+export async function cancellationReport(ref?: Date): Promise<CancellationReportRow[]> {
+  const { start, end } = dateWindow(ref);
+  const requests = await cancellationRepository.findAllCancellations({ from: start, to: end });
   return requests.map((r) => ({
     orderNumber: r.order.orderNumber,
     tableNumber: r.order.tableSession.table.number,

@@ -33,9 +33,12 @@ export function findAllTables() {
   });
 }
 
-/** The owner's table management screen — includes removed tables too, so they can be restored. */
+/**
+ * The owner's table management screen ("All tables"). Removed tables are
+ * gone for good (tableService.updateTable), so they aren't listed here either.
+ */
 export function findAllTablesForManagement() {
-  return prisma.restaurantTable.findMany({ where: DINE_IN_ONLY, include: tableInclude, orderBy: { number: "asc" } });
+  return prisma.restaurantTable.findMany({ where: { isActive: true, ...DINE_IN_ONLY }, include: tableInclude, orderBy: { number: "asc" } });
 }
 
 /**

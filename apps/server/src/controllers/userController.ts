@@ -25,3 +25,8 @@ export async function updateUserHandler(req: Request, res: Response) {
   );
   res.json({ data: user });
 }
+
+export async function deleteUserHandler(req: Request, res: Response) {
+  await userService.deleteUser(req.params.id!, req.user!, requestContext(req));
+  res.status(204).end();
+}

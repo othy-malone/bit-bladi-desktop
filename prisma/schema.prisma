@@ -39,6 +39,14 @@ model User {
   mustChangePin Boolean @default(false)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  // Set by "Delete permanently" (2026-10-04): the account leaves Users for
+  // good — no Enable/Restore — and can never sign in (isActive is false too).
+  // The row and its name stay, because orders, bills, payments, shifts,
+  // accountability records and the audit log all point at it.
+  deletedAt DateTime?
+  // A title shown in place of the role (2026-10-04): "WAITRESS" on a WAITER
+  // — same permissions, named for a woman. null = the role's own name.
+  staffTitle String?
 
   waiterOrders           Order[]                @relation("OrderWaiter")
   cashierBills           Bill[]                 @relation("BillCashier")

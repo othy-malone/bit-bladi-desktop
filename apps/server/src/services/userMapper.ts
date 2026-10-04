@@ -1,5 +1,5 @@
 import type { User } from "@prisma/client";
-import type { PublicUser, Role } from "@bit-bladi/types";
+import type { PublicUser, Role, StaffTitle } from "@bit-bladi/types";
 
 /** Strips pinHash before a user ever reaches a response body. */
 export function toPublicUser(user: User): PublicUser {
@@ -10,5 +10,6 @@ export function toPublicUser(user: User): PublicUser {
     role: user.role as Role,
     isActive: user.isActive,
     mustChangePin: user.mustChangePin,
+    title: (user.staffTitle as StaffTitle | null) ?? null,
   };
 }

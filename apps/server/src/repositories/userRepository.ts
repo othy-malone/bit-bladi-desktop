@@ -4,8 +4,9 @@ export function findUserById(id: string) {
   return prisma.user.findUnique({ where: { id } });
 }
 
+/** Manager → Users. Permanently deleted accounts (deletedAt) are never listed. */
 export function findAllUsers() {
-  return prisma.user.findMany({ orderBy: { name: "asc" } });
+  return prisma.user.findMany({ where: { deletedAt: null }, orderBy: { name: "asc" } });
 }
 
 /** Only active staff can sign in or hold a PIN — used for both PIN login and PIN-uniqueness checks. */

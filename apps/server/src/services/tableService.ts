@@ -34,7 +34,11 @@ export async function getTable(id: string) {
 export async function createTable(input: CreateTableInput, actorId: string, ctx: RequestContext) {
   const existing = await tableRepository.findTableByNumber(input.number);
   if (existing) {
-    throw AppError.conflict(`Table ${input.number} already exists`);
+    throw AppError.conflict(
+      existing.isActive
+        ? `Table ${input.number} already exists`
+        : `Table ${input.number} was removed, and its number stays with its past bills. Choose a different number.`
+    );
   }
 
   const table = await tableRepository.createTable(input);
@@ -53,27 +57,39 @@ export async function createTable(input: CreateTableInput, actorId: string, ctx:
 }
 
 /**
- * "Removing" a table is always a deactivation (isActive: false), never a
- * delete — a table can have real order/session/bill history attached, and
- * hard-deleting it would corrupt that (§ financial records are never
- * simply deleted). A currently-occupied table can't be removed, so an
- * active session/order is never silently orphaned.
+ * Removing a table (isActive: false) is permanent: it leaves All tables and
+ * the staff floor grid for good and can't be restored (product decision
+ * 2026-10-03). The row itself is kept, never deleted, because every past
+ * session — and through it every order, bill, payment and receipt — points
+ * at it for its table number (§ financial records are never simply
+ * deleted). A table that is occupied or still has an open session (open
+ * orders/bill) can't be removed, so nothing active is ever orphaned.
  */
 export async function updateTable(id: string, input: UpdateTableInput, actorId: string, ctx: RequestContext) {
   const existing = await findTableById(id);
-  if (!existing) {
-    throw AppError.notFound("Table not found");
+  if (!existing || !existing.isActive) {
+    // Removed tables are gone: no restoring and no editing.
+    throw AppError.notFound(existing ? `Table ${existing.number} has been removed` : "Table not found");
   }
-  if (input.isActive === false && existing.status === "OCCUPIED") {
-    throw AppError.conflict("Cannot remove a table that is currently occupied");
+  // The ONLINE pseudo-table carries every online order; it is not a floor
+  // table and can never be removed or edited from table management.
+  if (existing.kind !== "DINE_IN") {
+    throw AppError.conflict("The online-orders table can't be changed here");
+  }
+  if (input.isActive === false) {
+    const openSessions = await prisma.tableSession.count({ where: { tableId: id, closedAt: null } });
+    if (existing.status === "OCCUPIED" || openSessions > 0) {
+      throw AppError.conflict(
+        `Table ${existing.number} still has an open order or bill. Settle or clear it before removing the table.`
+      );
+    }
   }
 
   const updated = await tableRepository.updateTable(id, input);
 
   await recordAuditLog({
     userId: actorId,
-    action:
-      input.isActive === false ? "TABLE_REMOVED" : input.isActive === true ? "TABLE_RESTORED" : "TABLE_UPDATED",
+    action: input.isActive === false ? "TABLE_REMOVED" : "TABLE_UPDATED",
     entityType: "RestaurantTable",
     entityId: id,
     oldValue: { capacity: existing.capacity, notes: existing.notes, isActive: existing.isActive },

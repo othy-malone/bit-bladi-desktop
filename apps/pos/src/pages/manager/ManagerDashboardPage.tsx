@@ -14,6 +14,8 @@ import { Button } from "@bit-bladi/ui";
 import { PageContainer } from "../../components/PageContainer";
 import { usePageHeader } from "../../lib/PageHeaderContext";
 import { useAuth } from "../../lib/AuthContext";
+import { useRefreshOnSalesEvents } from "../../lib/useRefreshOnSalesEvents";
+import { SalesDatePicker } from "../../components/SalesDatePicker";
 import { fetchBusinessDayPdf } from "../../lib/receiptPdf";
 import { usePdfPreview } from "../../lib/usePdfPreview";
 import { PdfPreviewOverlay } from "../../components/PdfPreviewOverlay";
@@ -363,10 +365,28 @@ function BusinessDayBar() {
 export function ManagerDashboardPage() {
   usePageHeader(<h1 className="text-base font-semibold text-neutral-800">Dashboard</h1>);
   const [period, setPeriod] = useState<AnalyticsPeriod>("DAILY");
-  const sales = useSalesAnalyticsQuery(period);
-  const expenseAnalytics = useExpenseAnalyticsQuery(period);
+  // A specific past sales date (YYYY-MM-DD, restaurant-local), or null for
+  // the live current period — so "Today" rolls over at midnight by itself.
+  const [salesDate, setSalesDate] = useState<string | null>(null);
+  const sales = useSalesAnalyticsQuery(period, salesDate);
+  const expenseAnalytics = useExpenseAnalyticsQuery(period, salesDate);
   const recentExpenses = useExpensesQuery({});
   const recentWithdrawals = useWithdrawalsQuery({});
+  const today = sales.data?.today;
+  const shownDate = salesDate ?? (period === "DAILY" ? sales.data?.startDate : undefined) ?? "";
+
+  // A payment, void, refund or cancellation refreshes the figures at once;
+  // the queries' own 10 s polling covers a dropped socket (§11).
+  useRefreshOnSalesEvents([["finance"]]);
+
+  const choosePeriod = (value: AnalyticsPeriod) => {
+    setPeriod(value);
+    setSalesDate(null);
+  };
+  const chooseDate = (value: string) => {
+    setPeriod("DAILY");
+    setSalesDate(value === today ? null : value);
+  };
 
   return (
     <PageContainer wide>
@@ -375,18 +395,24 @@ export function ManagerDashboardPage() {
       <PaymentBalancesCard />
 
       <h2 className="mb-2 text-xs font-semibold uppercase tracking-wide text-neutral-400">Analytics</h2>
-      <div className="mb-4 flex gap-1 rounded-lg border border-soft-sage bg-white shadow-sm p-1">
-        {PERIODS.map((p) => (
-          <button
-            key={p.value}
-            onClick={() => setPeriod(p.value)}
-            className={`min-h-9 flex-1 rounded-md text-sm font-medium transition ${
-              period === p.value ? "bg-sage-green text-white" : "text-neutral-600 hover:bg-soft-sage/40"
-            }`}
-          >
-            {p.label}
-          </button>
-        ))}
+      <div className="mb-4 flex flex-wrap items-stretch gap-2">
+        <div className="flex min-w-[16rem] flex-1 gap-1 rounded-lg border border-soft-sage bg-white shadow-sm p-1">
+          {PERIODS.map((p) => {
+            const active = period === p.value && salesDate === null;
+            return (
+              <button
+                key={p.value}
+                onClick={() => choosePeriod(p.value)}
+                className={`min-h-9 flex-1 rounded-md text-sm font-medium transition ${
+                  active ? "bg-sage-green text-white" : "text-neutral-600 hover:bg-soft-sage/40"
+                }`}
+              >
+                {p.label}
+              </button>
+            );
+          })}
+        </div>
+        <SalesDatePicker value={shownDate} today={today} active={salesDate !== null} onChange={chooseDate} />
       </div>
 
       {sales.isLoading && <p className="text-neutral-500">Loading sales analytics...</p>}
@@ -399,9 +425,22 @@ export function ManagerDashboardPage() {
       {sales.data && (
         <>
           <div className="mb-6 rounded-lg border border-soft-sage bg-white shadow-sm p-4">
-            <div className="mb-2 flex items-center justify-between">
-              <h2 className="text-sm font-semibold uppercase tracking-wide text-neutral-500">Sales</h2>
-              <span className="text-xs text-neutral-400">{sales.data.rangeLabel}</span>
+            <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold uppercase tracking-wide text-neutral-500">Sales</h2>
+                <div className="text-base font-semibold text-neutral-800">
+                  {sales.data.rangeLabel}
+                  {period === "DAILY" && sales.data.startDate === sales.data.today && (
+                    <span className="ml-2 rounded-full bg-soft-sage/60 px-2 py-0.5 align-middle text-xs font-medium text-sage-green">
+                      Today · live
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="text-right">
+                <div className="text-2xl font-bold text-neutral-800">{formatMoney(sales.data.netSales)}</div>
+                <div className="text-xs text-neutral-400">net sales</div>
+              </div>
             </div>
             <SalesChart series={sales.data.series} />
           </div>

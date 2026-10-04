@@ -6,8 +6,54 @@ import { usePageHeader } from "../../lib/PageHeaderContext";
 import { ApiError } from "../../lib/apiClient";
 import { useCreateTableMutation, useTablesForManagementQuery, useUpdateTableMutation } from "../../lib/managerQueries";
 
+/** "Remove table T05 permanently?" — removal can't be undone, so it always asks first. */
+function ConfirmRemoveDialog({
+  table,
+  isPending,
+  error,
+  onConfirm,
+  onCancel,
+}: {
+  table: TableDto;
+  isPending: boolean;
+  error: string | null;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <div
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/40 px-4"
+      role="alertdialog"
+      aria-modal="true"
+      aria-label={`Remove table ${table.number}`}
+    >
+      <div className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-2xl">
+        <p className="text-lg font-semibold text-neutral-800">Remove Table {table.number} permanently?</p>
+        <p className="mt-2 text-sm text-neutral-600">
+          It will disappear from All tables and the staff floor, and it can't be restored. Its past orders, bills,
+          payments and receipts are kept and still appear in reports.
+        </p>
+        {error && (
+          <p className="mt-3 rounded-lg bg-red-50 p-2 text-sm text-red-700" role="alert">
+            {error}
+          </p>
+        )}
+        <div className="mt-5 flex gap-2">
+          <Button variant="ghost" className="flex-1" onClick={onCancel} disabled={isPending}>
+            Cancel
+          </Button>
+          <Button variant="danger" className="flex-1" onClick={onConfirm} disabled={isPending}>
+            {isPending ? "Removing..." : "Remove permanently"}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function TableRow({ table }: { table: TableDto }) {
   const updateTable = useUpdateTableMutation();
+  const [confirming, setConfirming] = useState(false);
   const isOccupied = table.status === "OCCUPIED";
 
   return (
@@ -15,23 +61,36 @@ function TableRow({ table }: { table: TableDto }) {
       <div>
         <span className="font-medium">Table {table.number}</span>
         <span className="ml-2 text-sm text-neutral-500">Seats {table.capacity}</span>
-        {!table.isActive && <span className="ml-2"><StatusBadge status="Removed" tone="neutral" /></span>}
+        {isOccupied && <span className="ml-2"><StatusBadge status="Occupied" tone="neutral" /></span>}
       </div>
-      <div className="flex items-center gap-3">
-        {updateTable.isError && updateTable.variables?.id === table.id && (
-          <span className="text-xs text-red-700">
-            {updateTable.error instanceof ApiError ? updateTable.error.message : "Couldn't update table."}
-          </span>
-        )}
-        <button
-          className="text-sm text-sage-green underline disabled:cursor-not-allowed disabled:text-neutral-300"
-          disabled={updateTable.isPending || (table.isActive && isOccupied)}
-          title={table.isActive && isOccupied ? "Cannot remove a table that is currently occupied" : undefined}
-          onClick={() => updateTable.mutate({ id: table.id, input: { isActive: !table.isActive } })}
-        >
-          {table.isActive ? "Remove" : "Restore"}
-        </button>
-      </div>
+      <button
+        className="text-sm text-burgundy underline disabled:cursor-not-allowed disabled:text-neutral-300"
+        disabled={updateTable.isPending || isOccupied}
+        title={isOccupied ? "Settle or clear this table's order and bill before removing it" : undefined}
+        onClick={() => {
+          updateTable.reset();
+          setConfirming(true);
+        }}
+      >
+        Remove
+      </button>
+      {confirming && (
+        <ConfirmRemoveDialog
+          table={table}
+          isPending={updateTable.isPending}
+          error={
+            updateTable.isError
+              ? updateTable.error instanceof ApiError
+                ? updateTable.error.message
+                : "Couldn't remove the table."
+              : null
+          }
+          onCancel={() => setConfirming(false)}
+          onConfirm={() =>
+            updateTable.mutate({ id: table.id, input: { isActive: false } }, { onSuccess: () => setConfirming(false) })
+          }
+        />
+      )}
     </div>
   );
 }
@@ -54,9 +113,9 @@ export function TableManagementPage() {
   return (
     <PageContainer>
       <p className="mb-4 text-sm text-neutral-500">
-        Add or remove tables from the floor. Removing a table only hides it from the staff tables grid — its
-        past orders/bills are kept, and it can be restored any time. A currently-occupied table can't be
-        removed.
+        Add or remove tables from the floor. Removing a table is permanent: it disappears from this list and the
+        staff tables grid and can't be restored. Its past orders, bills and payments are kept for reports. A
+        table with an open order or bill can't be removed until it's settled or cleared.
       </p>
 
       <div className="mb-6 rounded-lg border border-soft-sage bg-white shadow-sm p-4">

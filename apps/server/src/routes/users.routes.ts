@@ -24,5 +24,6 @@ router.patch(
   validateBody(updateUserSchema),
   asyncHandler(userController.updateUserHandler)
 );
+router.delete("/:id", requireAuth, canManageUsers, asyncHandler(userController.deleteUserHandler));
 
 export default router;
