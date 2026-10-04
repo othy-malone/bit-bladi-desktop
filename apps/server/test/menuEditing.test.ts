@@ -79,13 +79,24 @@ beforeAll(async () => {
 describe("Renaming a menu item", () => {
   it("deletes a dish that has already been sold, keeping the order intact", async () => {
     const item = await addItem(categoryId, "Sold Then Deleted", 250);
+    const saleTableId = (await prisma.restaurantTable.create({ data: { number: "ME-SOLD", capacity: 2 } })).id;
     const order = await request(app)
       .post("/api/v1/orders")
       .set(auth(waiterToken))
-      .send({ tableId, items: [{ menuItemId: item.body.data.id, quantity: 2 }] });
+      .send({ tableId: saleTableId, items: [{ menuItemId: item.body.data.id, quantity: 2 }] });
     expect(order.status).toBe(201);
     const orderId = order.body.data.order.id;
     const orderNumber = order.body.data.order.orderNumber;
+    // Billed and paid, so it is a sale: reports count paid orders, by the
+    // date paid. Its own table, so the shared one stays as later tests expect.
+    await prisma.paymentMethod.upsert({ where: { code: "CASH" }, update: {}, create: { code: "CASH", label: "Cash" } });
+    const bill = (await request(app).post("/api/v1/bills").set(auth(managerToken)).send({ tableId: saleTableId })).body.data.bill;
+    await request(app).post(`/api/v1/tables/${saleTableId}/bill/print`).set(auth(waiterToken));
+    const paid = await request(app)
+      .post("/api/v1/payments")
+      .set(auth(managerToken))
+      .send({ billId: bill.id, amount: Number(bill.total), methodCode: "CASH" });
+    expect(paid.status).toBe(201);
 
     await patchItem(item.body.data.id, { isAvailable: false });
     const gone = await removeItem(item.body.data.id);

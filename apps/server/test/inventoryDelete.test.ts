@@ -198,15 +198,26 @@ describe("Order history survives the deletion", () => {
   });
 
   it("keeps sales reports correct after the deletion", async () => {
-    const before = await request(app).get("/api/v1/reports/daily").set(auth(ownerToken));
-    const beforeSales = Number(before.body.data.totalSales);
-
     const item = await makeStock("InvDel Report", 20);
     const dish = await makeDish("InvDel Report Dish", item.id, true);
+    const saleTableId = (await prisma.restaurantTable.create({ data: { number: "ID-SOLD", capacity: 2 } })).id;
     await request(app)
       .post("/api/v1/orders")
       .set(auth(waiterToken))
-      .send({ tableId, items: [{ menuItemId: dish.id, quantity: 1 }] });
+      .send({ tableId: saleTableId, items: [{ menuItemId: dish.id, quantity: 1 }] });
+    // Billed and paid, so it is a sale: reports count paid orders, by the
+    // date paid. Its own table, so the shared one stays as later tests expect.
+    await prisma.paymentMethod.upsert({ where: { code: "CASH" }, update: {}, create: { code: "CASH", label: "Cash" } });
+    const bill = (await request(app).post("/api/v1/bills").set(auth(managerToken)).send({ tableId: saleTableId })).body.data.bill;
+    await request(app).post(`/api/v1/tables/${saleTableId}/bill/print`).set(auth(waiterToken));
+    const paid = await request(app)
+      .post("/api/v1/payments")
+      .set(auth(managerToken))
+      .send({ billId: bill.id, amount: Number(bill.total), methodCode: "CASH" });
+    expect(paid.status).toBe(201);
+
+    const before = await request(app).get("/api/v1/reports/daily").set(auth(ownerToken));
+    const beforeSales = Number(before.body.data.totalSales);
 
     await request(app).patch(`/api/v1/menu/items/${dish.id}`).set(auth(ownerToken)).send({ isAvailable: false });
     expect((await deleteStock(item.id)).status).toBe(204);
