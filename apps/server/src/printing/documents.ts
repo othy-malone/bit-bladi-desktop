@@ -51,6 +51,8 @@ export interface DocumentLine {
  */
 export interface DeliveryDetails {
   customerName: string | null;
+  /** The number the rider actually calls when they cannot find the place. */
+  customerPhone: string | null;
   deliveryAddress: string | null;
 }
 
@@ -146,11 +148,16 @@ function labelledText(label: string, value: string | null): PrintDocumentRow[] {
   return [pair(label, ""), { kind: "note", text }];
 }
 
-/** Customer and delivery address for an online order; nothing at all for dine-in. */
+/**
+ * Customer, phone and delivery address for an online order; nothing at all
+ * for dine-in. In that order deliberately: who it is, how to reach them,
+ * then where it goes — the sequence a rider works through.
+ */
 function deliveryRows(delivery: DeliveryDetails | null | undefined): PrintDocumentRow[] {
   if (!delivery) return [];
   return [
     ...labelledText("Customer:", delivery.customerName),
+    ...labelledText("Phone:", delivery.customerPhone),
     ...labelledText("Deliver to:", delivery.deliveryAddress),
   ];
 }

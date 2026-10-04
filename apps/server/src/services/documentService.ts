@@ -48,10 +48,15 @@ const isLive = (order: { status: string }) => order.status !== "CANCELLED" && or
 function deliveryFor(session: {
   table: { kind: string };
   customerName: string | null;
+  customerPhone: string | null;
   deliveryAddress: string | null;
 }): DeliveryDetails | null {
   if (session.table.kind !== "ONLINE") return null;
-  return { customerName: session.customerName, deliveryAddress: session.deliveryAddress };
+  return {
+    customerName: session.customerName,
+    customerPhone: session.customerPhone,
+    deliveryAddress: session.deliveryAddress,
+  };
 }
 
 export async function loadBranding(): Promise<DocumentBranding> {
