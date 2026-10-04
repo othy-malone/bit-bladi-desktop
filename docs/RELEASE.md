@@ -16,6 +16,7 @@ all of these, in one commit:
 | `apps/pos/src-tauri/Cargo.toml` | `version` |
 | `packages/types/src/dto.ts` | `APP_VERSION` (reported by `/api/v1/health`) |
 | `package-lock.json` (root) | the `version` npm records for the root, `apps/server` and `apps/pos` — do not hand-edit: bump the five files above, then run `npm install --package-lock-only`, which rewrites exactly those three fields and touches no dependency |
+| `apps/pos/src-tauri/Cargo.lock` | the `version` of the `app` package — set it with the others; it had stayed at `0.6.0` since that release because a build rewrites it locally and the change was never committed (found and fixed in 0.9.0) |
 
 The five `packages/*` and `e2e` workspaces keep their own `0.1.0` and are
 deliberately NOT part of this set — they are internal and unpublished, and the
@@ -82,6 +83,20 @@ work.
 > because it is the provenance record for what ran in production.
 
 | 0.8.0 | Everything in 0.7.1, plus **the customer's name and delivery address on the printed bill and receipt**. An online order's delivery details existed only on screen; whoever carried the food out had nothing on paper. They now print directly under the `Table:` line on both documents, where the person picking the order up looks first. A long address wraps onto its own lines instead of running off the 48-column ticket — the label keeps its line and the address is indented underneath — and because it reuses the existing document rows, the thermal ticket, the receipt PDF and the on-screen preview all show the same thing. Either field prints only if the order actually has it, and a **dine-in bill is untouched**: the block is keyed off the table being an ONLINE one, so a table bill can never grow a "Deliver to:" line however those columns were filled in. The **KOT deliberately carries no customer details** (product decision, 2026-09-22) — the kitchen cooks from the items and the note, exactly as it always has. **No schema change and no migration.** |
+| 0.9.0 | Everything in 0.8.0, plus five changes. **Sales history by date**: Manager > Dashboard and Manager > Reports gain a *Sales date* calendar, and Today becomes the live view of the same report rather than a running total — so yesterday's report is never lost when the date moves on. Every figure (Gross/Discounts/Net Sales, transactions, payment breakdown, products, staff, cancellations, expenses, top performance, Sales by Order Type, Online Orders — Where the Money Arrived) is rebuilt for the chosen Nairobi calendar date from the saved orders and payments, instead of from the open business day (which can stay open for days). A sale is a PAID order dated by its bill's last non-voided payment, so unpaid orders are no longer counted as sales and a 23:50 order paid at 00:15 belongs to the day it was paid. Chart labels are exact dates, empty dates show KES 0, and the screens refresh every 10 s plus immediately on payment/order/cancellation events. **Permanent table Remove**: a removed table leaves All tables and the floor grid for good (no Restore), is refused while it has an open order or bill, and keeps its row so past bills still show its number; the ONLINE pseudo-table can no longer be changed from table management. **Staff accounts can be deleted permanently** (no sign-in, no Enable, PIN freed, history keeps the name; refused for yourself, an Owner as a manager, the last active Owner, or an open cashier shift). **Waitress**: offered beside Waiter when adding staff — a title on a WAITER with identical permissions. **The customer's phone prints on online bills and receipts**, between Customer and Deliver to (written 2026-09-22, released here). One migration — see below. |
+
+> **0.9.0 adds one database migration**
+> (`20261004000000_user_delete_and_waitress`). It is additive only — two
+> nullable columns, `User.deletedAt` and `User.staffTitle`, with no table
+> rebuild — so the 26 integrity triggers (including `User_role_check_*`) are
+> untouched. Both read as NULL ("not deleted", "no title") on every existing
+> account. Rehearsed on a read-only snapshot of the live database (2026-10-04,
+> 05:0x): 32 → 33 migrations, 26 triggers, `integrity_check` ok, no foreign-key
+> issues, every table count and the KES 78,050 of payments unchanged.
+>
+> **BACK UP THE LIVE DATABASE IMMEDIATELY BEFORE INSTALLING 0.9.0.** The
+> migration runs on first launch and rolling back to 0.8.0 needs that backup
+> restored (section 5).
 
 > **0.8.0 adds no migration.** It changes printed output only; no schema, no
 > data, no rows touched. Rolling back to 0.7.1 needs only the 0.7.1
