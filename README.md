@@ -112,8 +112,8 @@ use them: the owner creates their own account on first launch.
 
 ## Releases
 
-Windows installers are attached to each
-[GitHub release](https://github.com/othy-malone/bit-bladi-desktop/releases) with
-SHA-256 checksums. Versioning, the build checklist and rollback are documented in
+The current Windows installer is attached to the
+[latest release](https://github.com/othy-malone/bit-bladi-desktop/releases/latest), and
+every release lists its installer's SHA-256 checksum. Versioning, the build checklist and rollback are documented in
 [`docs/RELEASE.md`](docs/RELEASE.md). For backups, restores and moving to a new PC,
 see [`docs/OPERATIONS.md`](docs/OPERATIONS.md).
