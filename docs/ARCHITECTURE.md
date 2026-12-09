@@ -8,7 +8,7 @@ Locked decisions: currency **KES**, password hashing **bcrypt**, kitchen display
 > plan and is kept as historical context. Two of the decisions above no
 > longer hold: (1) `apps/web` / the "PUBLIC WEBSITE" half of the
 > architecture below is **not required and explicitly out of scope** —
-> see the main [README](../README.md#public-website--not-required); this
+> see the [engineering log](ENGINEERING-LOG.md#public-website--not-required); this
 > repo only contains `apps/pos` and `apps/server`. (2) The "kitchen
 > display browser kiosk tab" was removed by a 2026-09-03 product
 > decision — there is no KITCHEN role, login, or screen; the kitchen only
