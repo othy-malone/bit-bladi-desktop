@@ -18,6 +18,21 @@ It ships two ways from one codebase:
 - **LAN deployment**: one server (Postgres or SQLite) with any number of browser
   terminals on the restaurant network.
 
+![Manager dashboard with live sales and payment balances](docs/screenshots/05-dashboard.png)
+
+## Screenshots
+
+All screenshots use the development seed data (demo staff, menu and orders), not real sales.
+
+| | |
+|---|---|
+| ![PIN sign-in](docs/screenshots/01-sign-in.jpg) | ![Table map](docs/screenshots/02-tables.png) |
+| **PIN sign-in.** Staff sign in with a personal PIN on a touch-friendly pad. | **Table map.** Waiters see which tables are free or occupied at a glance. |
+| ![Taking an order](docs/screenshots/03-order.png) | ![Settling a bill](docs/screenshots/04-bill.png) |
+| **Taking an order.** Menu by category with search, a live cart and per-item notes. Sending creates the order and prints the kitchen ticket. | **Settling a bill.** Every order in the table's session on one bill, paid by cash, M-Pesa, card or a split. |
+| ![Daily reports](docs/screenshots/06-reports.png) | |
+| **Reports.** Sales, top sellers, staff performance and payment breakdown for any date. | |
+
 ## Highlights
 
 | Area | What it does |
