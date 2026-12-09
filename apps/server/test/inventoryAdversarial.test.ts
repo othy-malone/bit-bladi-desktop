@@ -383,6 +383,18 @@ describe("Concurrency: two movements at the same moment", () => {
     expect(results.every((r) => r.status === 201)).toBe(true);
     expect(await onHand(item)).toBe(100);
   });
+
+  // SQLite refuses a second writer outright instead of making it wait
+  // (Prisma P1008). Before lib/prisma.ts limited SQLite to one connection,
+  // a burst like this lost most of its movements to 500s on every run.
+  it("twelve movements at once all land, none lost to lock contention", async () => {
+    const item = await createItem(unique("Burst"), "kg", categories["Grains & Dry Foods"]!);
+    const quantities = Array.from({ length: 12 }, (_, i) => i + 1);
+    const results = await Promise.all(quantities.map((q) => move(item, "STOCK_IN", q)));
+    expect(results.map((r) => r.status)).toEqual(quantities.map(() => 201));
+    expect(await onHand(item)).toBe(78);
+    expect(await fromLedger(item)).toHaveLength(12);
+  });
 });
 
 describe("Permissions and attribution", () => {
